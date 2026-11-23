@@ -101,7 +101,7 @@ def test_mir_backend_grid_spec_passthrough():
 
     Converting a PROJ-source projected input grid into its unstructured lat/lon points
     is the job of the data handlers (see
-    :func:`earthkit.geo.grids._regrid.data.utils.scatter_projected_grid`), not of the
+    :func:`earthkit.geo.grids._data.utils.scatter_projected_grid`), not of the
     backend: :meth:`~earthkit.geo.grids._regrid.backends.mir.MirBackend.get_grid_spec`
     only extracts the spec from a ``Grid`` and passes a plain spec through unchanged.
     """

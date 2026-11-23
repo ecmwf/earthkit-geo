@@ -475,7 +475,7 @@ def test_regrid_xarray_laea_dataset_to_ll():
     detected on a ``regular_xy`` grid in the plane of the PROJ projection of that mapping.
     MIR cannot read that gridspec as an input grid, so the xarray regrid handler hands the
     backend the same points as an unstructured lat/lon grid (via
-    :func:`~earthkit.geo.grids._regrid.data.utils.scatter_projected_grid`). This checks
+    :func:`~earthkit.geo.grids._data.utils.scatter_projected_grid`). This checks
     that the scattered points are the grid of the data: every finite output point carries
     the value of its nearest input point, with the input points read from the file's own 2D
     coordinates, like the CORDEX test below. The output grid covers the area of the sample
@@ -483,7 +483,7 @@ def test_regrid_xarray_laea_dataset_to_ll():
     """
     ds = _open_xr("efas.nc")[["dis06", "upArea", "lambert_azimuthal_equal_area"]]
 
-    from earthkit.geo.grids._regrid.data.xarray.loader import variables
+    from earthkit.geo.grids._data.xarray.loader import variables
 
     # the fallback is only exercised when the input grid is the detected projected one
     assert [v.ek_grid.type for v in variables(ds)] == ["regular_xy", "regular_xy"]
@@ -530,7 +530,7 @@ def test_regrid_xarray_polar_stereo_north_to_ll():
     PROJ projection. Like the efas Dataset above, MIR cannot read that gridspec as an input
     grid, so the xarray regrid handler hands the backend the same points as an
     unstructured lat/lon grid (via
-    :func:`~earthkit.geo.grids._regrid.data.utils.scatter_projected_grid`). A
+    :func:`~earthkit.geo.grids._data.utils.scatter_projected_grid`). A
     ``xr.DataArray`` only keeps the grid when the mapping variable travels with it as a
     scalar coordinate: without it nothing interprets the projected axes any more and the
     detection raises ``NotImplementedError``, as it does for the x/y files with no grid
@@ -541,7 +541,7 @@ def test_regrid_xarray_polar_stereo_north_to_ll():
     """
     ds = _open_xr("polar_stereo_north_amsr2.nc")
 
-    from earthkit.geo.grids._regrid.data.xarray.loader import variables
+    from earthkit.geo.grids._data.xarray.loader import variables
 
     # the fallback is only exercised when the input grid is the detected projected one
     assert [v.ek_grid.type for v in variables(ds)] == ["regular_xy"]
@@ -653,11 +653,11 @@ def test_regrid_xarray_projected_explicit_grid_transposed_dims():
     reorders the (x, y) grid dimensions of the data to (y, x) before handing
     it to the backend; without that the transposed field is read point by
     point in the wrong order (see
-    :func:`earthkit.geo.grids._regrid.data.xarray.loader.adjust_variable_dim_order`).
+    :func:`earthkit.geo.grids._data.xarray.loader.adjust_variable_dim_order`).
     """
     ds = _synthetic_laea_dataset()
 
-    from earthkit.geo.grids._regrid.data.xarray.loader import variables
+    from earthkit.geo.grids._data.xarray.loader import variables
 
     # the detected projected grid, given explicitly as the input grid
     ek_grid = variables(ds)[0].ek_grid
@@ -685,11 +685,11 @@ def test_regrid_xarray_projected_unstructured_explicit_grid_transposed_dims():
     laid out, not the x-fastest order of a structured one, so the loader must
     leave the (x, y) dimensions of the variable alone when that is the given
     input grid (see
-    :func:`earthkit.geo.grids._regrid.data.xarray.loader.adjust_variable_dim_order`).
+    :func:`earthkit.geo.grids._data.xarray.loader.adjust_variable_dim_order`).
     """
     ds_t = _synthetic_laea_dataset().transpose("x", "y")
 
-    from earthkit.geo.grids._regrid.data.xarray.loader import variables
+    from earthkit.geo.grids._data.xarray.loader import variables
 
     auto = variables(ds_t)[0]
     assert auto.ek_grid.type == "unstructured_ll"
@@ -767,11 +767,11 @@ def test_regrid_xarray_rotated_explicit_outer_order_grid_transposed_dims():
     order that scans the longitude (the x of the rotation) outermost: the data
     already lies in that point order, so the loader must leave its (rlon,
     rlat) dimensions alone for that explicit grid too (see
-    :func:`earthkit.geo.grids._regrid.data.xarray.loader._scans_x_fastest`).
+    :func:`earthkit.geo.grids._data.xarray.loader._scans_x_fastest`).
     """
     ds_t = _synthetic_rotated_dataset().transpose("rlon", "rlat")
 
-    from earthkit.geo.grids._regrid.data.xarray.loader import variables
+    from earthkit.geo.grids._data.xarray.loader import variables
 
     auto = variables(ds_t)[0]
     assert auto.ek_grid.order == "j-i+"

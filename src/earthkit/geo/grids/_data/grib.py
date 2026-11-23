@@ -15,7 +15,7 @@ regrid a raw GRIB message given as ``bytes`` or a ``BytesIO``.
 
 import logging
 
-from earthkit.geo.grids._regrid.data.handler import DataHandler
+from earthkit.geo.grids._data.handler import DataHandler
 from earthkit.geo.utils import is_module_loaded
 
 LOG = logging.getLogger(__name__)
@@ -109,6 +109,98 @@ class GribMessageDataHandler(DataHandler):
             raise ValueError(
                 f"regrid() does not support GRIB message input for {backend=} when no earthkit.data is available!"
             )
+
+    def get_grid(self, data, in_grid=None, **kwargs):
+        """Return the grid a raw GRIB message is defined on.
+
+        The message is wrapped into an earthkit-data ``Field`` (as in the
+        :meth:`regrid` fallback) and its grid is determined via
+        :meth:`~.fieldlist.FieldDataHandler.get_grid`.
+
+        Parameters
+        ----------
+        data : bytes or io.BytesIO
+            The GRIB message to find the grid for.
+        in_grid : Any, optional
+            Input grid or grid spec. When given it takes precedence over the
+            grid of the message.
+        **kwargs : dict
+            Unused, accepted for the uniform handler interface.
+
+        Returns
+        -------
+        eckit.geo.Grid
+            The grid of the message, or ``in_grid`` when given.
+
+        Raises
+        ------
+        ValueError
+            If ``earthkit.data`` is not available to decode the message.
+        """
+        if not is_module_loaded("earthkit.data"):
+            raise ValueError("get_grid() cannot read a GRIB message when no earthkit.data is available!")
+
+        if not isinstance(data, bytes):
+            from io import BytesIO
+
+            if isinstance(data, BytesIO):
+                data = data.getvalue()
+
+        from earthkit.data.field.grib.create import create_grib_field_from_message
+
+        field = create_grib_field_from_message(data)
+
+        from .fieldlist import FieldDataHandler
+
+        return FieldDataHandler().get_grid(field, in_grid=in_grid, **kwargs)
+
+    def map_values(self, data, func, in_grid=None, **kwargs):
+        """Call ``func`` with the grid and the values of a raw GRIB message.
+
+        The message is wrapped into an earthkit-data ``Field`` (as in the
+        :meth:`regrid` fallback) and mapped via
+        :meth:`~.fieldlist.FieldDataHandler.map_values`, so ``func`` is called
+        once and its result is returned as it is.
+
+        Parameters
+        ----------
+        data : bytes or io.BytesIO
+            The GRIB message to take the grid and the values from.
+        func : callable
+            Called once as ``func(grid, values)``, with the grid of the message
+            and its values as a 1-D NumPy array.
+        in_grid : Any, optional
+            Input grid or grid spec. When given it takes precedence over the grid
+            of the message.
+        **kwargs : dict
+            Unused, accepted for the uniform handler interface.
+
+        Returns
+        -------
+        Any
+            Whatever ``func(grid, values)`` returned, unchanged.
+
+        Raises
+        ------
+        ValueError
+            If ``earthkit.data`` is not available to decode the message.
+        """
+        if not is_module_loaded("earthkit.data"):
+            raise ValueError("map_values() cannot read a GRIB message when no earthkit.data is available!")
+
+        if not isinstance(data, bytes):
+            from io import BytesIO
+
+            if isinstance(data, BytesIO):
+                data = data.getvalue()
+
+        from earthkit.data.field.grib.create import create_grib_field_from_message
+
+        field = create_grib_field_from_message(data)
+
+        from .fieldlist import FieldDataHandler
+
+        return FieldDataHandler().map_values(field, func, in_grid=in_grid, **kwargs)
 
 
 handler = GribMessageDataHandler

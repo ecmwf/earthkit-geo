@@ -176,7 +176,7 @@ from regrid_grib_cases import (
 )
 
 from earthkit.geo import regrid
-from earthkit.geo.grids._regrid.data.fieldlist.grib import PROJECTED_GRID_TYPES
+from earthkit.geo.grids._data.fieldlist.grib import PROJECTED_GRID_TYPES
 from earthkit.geo.utils.testing import NO_EKD
 
 if not NO_EKD:

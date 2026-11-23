@@ -14,12 +14,16 @@ The main entry point is :func:`variables`, which inspects an
 classify each variable's coordinates, and returns a :class:`Variable` for
 every 2D+ geographical variable, carrying its :class:`~.grid.XarrayGrid`,
 grid dimension names, and the corresponding ``eckit.geo.Grid`` used for
-regridding.
+regridding. The grid dimensions, and with them the selection of the
+variables, can also be given by the user instead of being detected (see the
+``user_geo_dims`` argument).
 """
 
 import itertools
 import logging
 from typing import Any
+
+from earthkit.geo.utils import ensure_list
 
 from ..utils import create_grid_object, create_unstructured_grid_object
 from .patch import patch_dataset
@@ -191,15 +195,23 @@ def adjust_variable_dim_order(variable_dims, coordinates, swap_xy=False):
     return variable_dims
 
 
-def variables(ds, user_ek_grid=None):
+def variables(ds, user_ek_grid=None, user_geo_dims=None):
     """Find the geographical data variables in a dataset and their grid.
 
-    Skips coordinate/auxiliary variables (referenced via ``coordinates``,
+    By default, coordinate/auxiliary variables (referenced via ``coordinates``,
     ``bounds``, ``climatology`` or ``grid_mapping`` attributes) and data
-    variables with fewer than two grid coordinates. For each remaining
-    variable, guesses its coordinates and grid via
-    :class:`~.guesser.DefaultCoordinateGuesser` and resolves the
-    corresponding eckit-geo grid.
+    variables with fewer than two grid coordinates are skipped. For each
+    remaining variable, its coordinates and grid are guessed via
+    :class:`~.guesser.DefaultCoordinateGuesser` and the corresponding eckit-geo
+    grid is resolved.
+
+    With ``user_geo_dims``, the grid dimensions are not guessed but taken from
+    the user: every non-auxiliary data variable defined on all of them becomes a
+    :class:`Variable` whose ``geo_dims`` are them, in the order given, even when
+    its coordinates cannot be guessed, and a variable missing any of them is
+    left out (which is not an error). Its grid is ``user_ek_grid`` when given,
+    otherwise the grid guessed from its coordinates, which is left None when
+    those coordinates cannot be guessed or cannot be turned into a grid at all.
 
     Parameters
     ----------
@@ -208,12 +220,20 @@ def variables(ds, user_ek_grid=None):
     user_ek_grid : Any, optional
         A user-provided grid spec or ``eckit.geo.Grid`` used as the input
         grid for every variable instead of guessing it from the dataset.
+    user_geo_dims : str or List[str], optional
+        User-provided geographical dimension names, as a single name or a list
+        of them, in the order the points of the grid are laid out in. None, or
+        an empty list, means the dimensions are detected from the data; the
+        validation of the names themselves is up to the caller.
 
     Returns
     -------
     List[Variable]
         The geographical variables found, each with its ``ek_grid``,
-        ``xr_grid`` and ``geo_dims`` populated.
+        ``xr_grid`` and ``geo_dims`` populated. With ``user_geo_dims``, the
+        ``xr_grid`` of a variable whose coordinates could not be guessed is
+        None, and its ``ek_grid`` too unless it comes from ``user_ek_grid`` or
+        the detected coordinates can be turned into a grid.
     """
     patch = {"latlon": None}
     ds = patch_dataset(ds, patch)
@@ -232,6 +252,11 @@ def variables(ds, user_ek_grid=None):
     if ek_grid is None:
         ek_grid = grid_from_earthkit(ds)
     swap_xy = _scans_x_fastest(ek_grid)
+
+    # the dimensions given by the user, normalised to a list of names, or None
+    # when they are not given (an empty list is treated as not given, so that
+    # nothing is matched by accident)
+    user_geo_dims = list(ensure_list(user_geo_dims)) if user_geo_dims else None
 
     skip = set()
 
@@ -259,14 +284,26 @@ def variables(ds, user_ek_grid=None):
         _skip_attr(variable, "climatology")
         _skip_attr(variable, "grid_mapping")
 
-    result = []
+    def _detect(variable):
+        """Guess the grid and the grid dimensions of a data variable.
 
-    # Select only geographical variables
-    for name in ds.data_vars:
-        if name in skip:
-            continue
+        Parameters
+        ----------
+        variable : xr.DataArray
+            The variable to inspect.
 
-        variable = ds[name]
+        Returns
+        -------
+        Optional[Tuple[XarrayGrid, List[str]]]
+            Its grid and grid dimensions, or None when it has fewer than two
+            grid coordinates, i.e. when it is not a geographical variable.
+
+        Raises
+        ------
+        Exception
+            Whatever the coordinate guesser raises when it cannot make sense of
+            the variable's coordinates.
+        """
         coordinates = []
 
         for coord in variable.coords:
@@ -281,7 +318,7 @@ def variables(ds, user_ek_grid=None):
 
         if grid_coords < 2:
             LOG.debug("Skipping %s (not 2D): %s", variable, [(c, c.is_grid, c.is_dim) for c in coordinates])
-            continue
+            return None
 
         xr_grid = guess.grid(coordinates, variable)
 
@@ -318,14 +355,59 @@ def variables(ds, user_ek_grid=None):
 
         _check_values_geo()
 
-        variable_ek_grid = ek_grid
-        if variable_ek_grid is None:
-            variable_ek_grid = grid_from_xr_grid(xr_grid)
+        return xr_grid, variable_dims
+
+    result = []
+
+    # Select only geographical variables
+    for name in ds.data_vars:
+        if name in skip:
+            continue
+
+        variable = ds[name]
+
+        # with the dimensions given by the user, only the variables defined on
+        # all of them are kept, and their grid dimensions are not detected but
+        # the ones given, in the order given
+        if user_geo_dims is not None and not set(user_geo_dims) <= set(variable.dims):
+            LOG.debug("Skipping %s: no dimension(s) %s", name, sorted(set(user_geo_dims) - set(variable.dims)))
+            continue
+
+        detected = None
+        if user_geo_dims is None:
+            detected = _detect(variable)
+        elif ek_grid is None:
+            # the user has said which dimensions hold the grid, so coordinates
+            # the guesser cannot make sense of must not defeat them: the grid of
+            # the variable is simply left unknown, and the caller decides what to
+            # make of that. With a grid given as well, nothing is guessed at all
+            try:
+                detected = _detect(variable)
+            except Exception as e:
+                LOG.debug("Could not detect the grid of %s (%s), leaving it unknown", name, e)
+
+        if detected is None and user_geo_dims is None:
+            continue
+
+        xr_grid, variable_dims = (None, None) if detected is None else detected
 
         v = Variable(variable)
-        v.ek_grid = variable_ek_grid
+        v.ek_grid = ek_grid
+        if v.ek_grid is None and xr_grid is not None:
+            if user_geo_dims is None:
+                v.ek_grid = grid_from_xr_grid(xr_grid)
+            else:
+                # as above: the user has named the dimensions, so a grid the
+                # detected coordinates cannot be turned into (an x/y grid
+                # without projection metadata, say) leaves the grid of the
+                # variable unknown instead of defeating them. Anything the
+                # conversion raises is caught here, in this mode only
+                try:
+                    v.ek_grid = grid_from_xr_grid(xr_grid)
+                except Exception as e:
+                    LOG.debug("Could not build the grid of %s (%s), leaving it unknown", name, e)
         v.xr_grid = xr_grid
-        v.geo_dims = variable_dims
+        v.geo_dims = list(user_geo_dims) if user_geo_dims is not None else variable_dims
 
         result.append(v)
 

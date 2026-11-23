@@ -94,14 +94,14 @@ autoapi_python_use_implicit_namespaces = True
 suppress_warnings = ["autoapi.python_import_resolution"]
 
 # ``handler`` is the name of both a submodule and the module level object that the
-# data handler plugin convention exposes (see earthkit/geo/grids/_regrid/data/__init__.py)
+# data handler plugin convention exposes (see earthkit/geo/grids/_data/__init__.py)
 # in these packages. sphinx-autoapi would document the object twice ("duplicate object
 # description"), so the attribute entries are left out here; the handler classes
 # themselves are documented by the submodules.
 _AUTOAPI_SKIP_MEMBERS = {
     "data": {
-        "earthkit.geo.grids._regrid.data.fieldlist.handler",
-        "earthkit.geo.grids._regrid.data.xarray.handler",
+        "earthkit.geo.grids._data.fieldlist.handler",
+        "earthkit.geo.grids._data.xarray.handler",
     },
 }
 

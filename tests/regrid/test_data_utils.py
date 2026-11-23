@@ -10,7 +10,7 @@
 
 Ported from ``tests/regrid/regrid_mir/test_mir_grid.py``: the conversion of a
 PROJ-source projected input grid into the unstructured lat/lon grid of its points
-now lives in :func:`earthkit.geo.grids._regrid.data.utils.scatter_projected_grid`,
+now lives in :func:`earthkit.geo.grids._data.utils.scatter_projected_grid`,
 which returns the ``Grid`` object itself instead of the uid dict the MIR backend
 wraps it in.
 """
@@ -18,7 +18,7 @@ wraps it in.
 import numpy as np
 from eckit.geo import Grid
 
-from earthkit.geo.grids._regrid.data.utils import scatter_projected_grid
+from earthkit.geo.grids._data.utils import scatter_projected_grid
 
 # The 3 x 3 grid of the tests below, in the plane of a LAEA projection centred on (52 N, 10 E).
 # PROJ_SOURCE_SPEC spells its projection the way the xarray loader detects it from a CF

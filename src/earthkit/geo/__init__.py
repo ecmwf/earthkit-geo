@@ -25,6 +25,7 @@ import earthkit.geo.gisco  # noqa: F401
 import earthkit.geo.grids  # noqa: F401
 import earthkit.geo.polyline  # noqa: F401
 import earthkit.geo.rotate  # noqa: F401
+import earthkit.geo.search  # noqa: F401
 from earthkit.geo.grids import regrid
 from earthkit.geo.utils.caching import CACHE as cache
 from earthkit.geo.utils.config import CONFIG as config
