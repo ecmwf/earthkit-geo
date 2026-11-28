@@ -17,8 +17,9 @@ common naming fallbacks) and classifies each one into a
 point, scalar, or unsupported). It also assembles the resulting
 coordinates into a :class:`~.grid.Grid`/:class:`~.grid.XarrayGrid` for a
 given variable; a variable whose points are not described by coordinates of
-their own, but numbered by a CF reduced Gaussian grid mapping, gets its grid
-from :meth:`CoordinateGuesser.reduced_gaussian_grid`.
+their own, but numbered by a CF reduced Gaussian or HEALPix grid mapping, gets
+its grid from :meth:`CoordinateGuesser.reduced_gaussian_grid` or
+:meth:`CoordinateGuesser.healpix_grid`.
 :class:`DefaultCoordinateGuesser` is the concrete
 implementation used by :mod:`~.loader`; :class:`RulesCoordinateGuesser`
 classifies the geography coordinates from user-supplied rules (the format
@@ -49,16 +50,20 @@ from .coordinates import (
 )
 from .grid import (
     Grid,
+    HealpixGrid,
     MeshedGrid,
     MeshedXYGrid,
     MeshProjectionGrid,
     ReducedGaussianGrid,
+    SelectiveHealpixGrid,
     SelectiveReducedGaussianGrid,
     UnstructuredGrid,
     UnstructuredProjectionGrid,
     UnstructuredXYGrid,
     XarrayGrid,
 )
+from .healpix import SUBSET as HEALPIX_SUBSET  # the subset kind of the HEALPix helpers
+from .healpix import cf_healpix_grid, cf_healpix_subset
 from .reduced_gaussian import SELECTIVE, cf_reduced_gaussian_grid_name, cf_reduced_gaussian_subset
 
 # CoordinateAttributes = namedtuple("CoordinateAttributes", ["axis", "name", "long_name", "standard_name", "units"])
@@ -70,6 +75,54 @@ LOG = logging.getLogger(__name__)
 # counting its points per latitude, and whether that variable holds the running
 # total of them rather than the counts themselves (Appendix F, "Reduced Gaussian")
 _POINTS_PER_LATITUDE = (("points_per_latitude", False), ("accumulated_points_per_latitude", True))
+
+
+def parse_grid_mapping(attr: str) -> list:
+    """Split a CF ``grid_mapping`` attribute into its mappings and their coordinates.
+
+    Parameters
+    ----------
+    attr : str
+        The value of a variable's ``grid_mapping`` attribute.
+
+    Returns
+    -------
+    list of tuple
+        ``(name, coordinates)`` pairs, in the order the attribute spells them:
+        the name of each grid mapping variable and the names of the coordinates
+        it locates. The plain form of the attribute (CF 1.6 and earlier, and what
+        almost every file still writes) is a single name and gives one pair with
+        an empty coordinate list.
+
+    Notes
+    -----
+    The expanded form of CF 5.6 ("Appendix H, Expanded form of grid_mapping
+    attribute") reads ``crsOSGB: x y crsWGS84: lat lon``: every mapping name is
+    the token ending in a colon, followed by the coordinates it describes. A
+    token which is not a name before any name has been opened makes the whole
+    attribute a single name, as it was before the expanded form existed: nothing
+    is guessed from a string which is no valid list of pairs.
+    """
+    tokens = attr.split()
+    if not tokens:
+        return []
+
+    if all(not token.endswith(":") for token in tokens):
+        return [(attr.strip(), ())]
+
+    entries = []
+    current = None
+    for token in tokens:
+        if token.endswith(":"):
+            current = (token[:-1], [])
+            entries.append(current)
+        elif current is None:
+            # coordinates before any mapping name: not the expanded form
+            return [(attr.strip(), ())]
+        else:
+            current[1].append(token)
+
+    return [(name, tuple(coords)) for name, coords in entries]
 
 
 class CoordinateAttributes(DotDict):
@@ -103,6 +156,9 @@ class CoordinateGuesser(ABC):
         # numbers, keyed the same way; a mapping is read and its point index
         # checked once, whatever number of variables sit on it
         self._reduced_gaussian_cache: Dict[Hashable, Optional[XarrayGrid]] = {}
+        # the grids of the variables whose points a HEALPix grid mapping numbers,
+        # keyed the same way, checked once each
+        self._healpix_cache: Dict[Hashable, Optional[XarrayGrid]] = {}
 
     def guess(self, c: xr.DataArray, coord: Hashable) -> Coordinate:
         """Guesses the type of a coordinate.
@@ -355,18 +411,28 @@ class CoordinateGuesser(ABC):
             f" {y_or_lat.name}{y_or_lat.variable.dims}"
         )
 
-    def _grid_mapping(self, variable: Any) -> Optional[Dict[str, Any]]:
+    def _grid_mapping(self, variable: Any, coord_names: Any = ()) -> Optional[Dict[str, Any]]:
         """Resolve the CF grid mapping attributes of a variable.
 
         The variable's ``grid_mapping`` attribute names the (scalar)
         variable in the dataset carrying the mapping's attributes, e.g. a
         ``rotated_latitude_longitude`` or a ``lambert_azimuthal_equal_area``
-        grid description.
+        grid description. The expanded form of the attribute (CF 5.6, e.g.
+        ``"crsOSGB: x y crsWGS84: lat lon"``) names several mappings and pairs
+        each with the coordinates it locates (see :func:`parse_grid_mapping`);
+        of those, the mapping returned is the one so paired with
+        ``coord_names``, failing that the one paired with a projection
+        coordinate, failing that the first which names a variable of the
+        dataset.
 
         Parameters
         ----------
         variable : Any
             The variable to inspect.
+        coord_names : Any, optional
+            Names of coordinates the resolved mapping should locate, used to
+            pick from an expanded attribute; empty, the default, when the
+            caller has none to offer.
 
         Returns
         -------
@@ -374,28 +440,62 @@ class CoordinateGuesser(ABC):
             The grid mapping attributes, or None if the variable carries no
             usable ``grid_mapping`` reference.
         """
-        name = variable.attrs.get("grid_mapping")
-        if not isinstance(name, str) or not name:
+        attr = variable.attrs.get("grid_mapping")
+        if not isinstance(attr, str) or not attr:
             return None
 
-        if name not in self.ds.variables:
-            LOG.debug(f"Grid mapping variable '{name}' not found in dataset")
+        found = [(name, coords) for name, coords in parse_grid_mapping(attr) if name in self.ds.variables]
+        if not found:
+            LOG.debug(f"Grid mapping variable '{attr.strip()}' not found in dataset")
             return None
 
+        name = self._pick_mapping(found, coord_names)
         return dict(self.ds[name].attrs)
 
+    def _pick_mapping(self, found: list, coord_names: Any) -> Hashable:
+        """The name of the mapping, from the entries of a resolved attribute, that locates ``coord_names``.
+
+        An entry names the coordinate when the coordinate appears under its own
+        name, or under a standard name which says it is a projection coordinate
+        (:meth:`_projection_coordinate`) — the expanded attribute describes where
+        the points are, and a projection coordinate is where a projection lands.
+        With no such match, the first entry, as the plain attribute has always
+        been read as one.
+        """
+        wanted = set(coord_names)
+
+        for name, coords in found:
+            if wanted & set(coords):
+                return name
+
+        for name, coords in found:
+            if any(self._is_projection_coordinate(coord) for coord in coords):
+                return name
+
+        return found[0][0]
+
+    def _is_projection_coordinate(self, name: Hashable) -> bool:
+        """Whether the dataset holds a coordinate so named carrying a projection standard name."""
+        if name not in self.ds.variables:
+            return False
+
+        standard_name = str(self.ds[name].attrs.get("standard_name", "")).strip().lower()
+        return standard_name.startswith("projection_x_") or standard_name.startswith("projection_y_")
+
     def _mapping_key(self, variable: Any) -> tuple:
-        """Hashable identity of the grid mapping a variable declares, for the grid cache key.
+        """Hashable identity of what a variable declares about its grid, for the grid cache key.
 
         The grid derived for a coordinate pair can depend on the variable that uses
         it: an unstructured lat/lon grid carries the variable's resolved grid
         mapping (see :meth:`_grid_mapping`), and the projected or plain x/y grid
         follows the variable's own ``grid_mapping`` attribute, falling back to its
         ``crs`` attribute or to a candidate probed from the dataset. Everything the
-        resolution takes from the variable is in those two attributes, and
-        everything it takes from the dataset is the same for every variable of one
-        call, so a key carrying them both cannot mix up two variables whose
-        mappings differ, whatever order they are looked up in.
+        resolution takes from the variable is in those two attributes and in its
+        ``GRIB_*`` keys — the keys of the message a variable was decoded from, which
+        describe its projection when the file holds no mapping to describe it (see
+        :mod:`~.grib_keys`) — and everything it takes from the dataset is the same
+        for every variable of one call, so a key carrying them cannot mix up two
+        variables whose grids differ, whatever order they are looked up in.
 
         Parameters
         ----------
@@ -405,10 +505,13 @@ class CoordinateGuesser(ABC):
         Returns
         -------
         tuple
-            A hashable standing for the variable's grid mapping declaration.
+            A hashable standing for the variable's grid mapping declaration and
+            the GRIB keys which may stand for one.
         """
         attrs = variable.attrs
-        return (repr(attrs.get("grid_mapping")), repr(attrs.get("crs")))
+        grib_keys = tuple(sorted((k, repr(v)) for k, v in attrs.items() if k.startswith("GRIB_")))
+
+        return (repr(attrs.get("grid_mapping")), repr(attrs.get("crs")), grib_keys)
 
     def _lat_lon_provided(self, lat: Any, lon: Any, variable: Any) -> Any:
         """Determines the grid type when latitude and longitude are provided.
@@ -440,7 +543,7 @@ class CoordinateGuesser(ABC):
             return self._grid_cache[key]
 
         grid: Grid = (
-            UnstructuredGrid(lat, lon, dim_vars, grid_mapping=self._grid_mapping(variable))
+            UnstructuredGrid(lat, lon, dim_vars, grid_mapping=self._grid_mapping(variable), attrs=variable.attrs)
             if unstructured
             else MeshedGrid(lat, lon, dim_vars)
         )
@@ -479,8 +582,15 @@ class CoordinateGuesser(ABC):
             return self._grid_cache[key]
 
         grid_mapping = variable.attrs.get("grid_mapping", None)
+        mapping: Any = None
 
-        if grid_mapping is None:
+        if grid_mapping is not None:
+            # the attribute names the mapping, or, in the expanded form, several of
+            # them: the one to use is the one locates these coordinates (see
+            # :meth:`_grid_mapping`). An attribute which names nothing of the
+            # dataset is no reference at all, and nothing else is consulted for it
+            mapping = self._grid_mapping(variable, coord_names=(x.name, y.name))
+        else:
             LOG.debug(f"No 'grid_mapping' attribute provided for '{variable.name}'")
             LOG.debug("Trying to guess...")
 
@@ -511,30 +621,32 @@ class CoordinateGuesser(ABC):
 
             if candidate:
                 LOG.debug(f"Using '{candidate}' as 'grid_mapping'")
-                grid_mapping = candidate
+                mapping = dict(self.ds[candidate].attrs)
             else:
                 LOG.debug("Could not find a candidate for 'grid_mapping'")
 
-        if grid_mapping is None:
-            if "crs" in self.ds[variable.name].attrs:
-                grid_mapping = self.ds[variable.name].attrs["crs"]
-                LOG.debug(f"Using CRS {grid_mapping} from variable '{variable.name}' attributes")
-
-        if grid_mapping is None:
-            if "crs" in self.ds.attrs:
-                grid_mapping = self.ds.attrs["crs"]
-                LOG.debug(f"Using CRS {grid_mapping} from global attributes")
+                # a file written by GDAL or rioxarray may describe its projection by a
+                # "crs" attribute holding a definition string, with no mapping variable
+                # of its own: the string then stands in the place the other paths use
+                # the attributes of the variable named by "grid_mapping"
+                crs = self.ds[variable.name].attrs.get("crs", None)
+                if crs is None:
+                    crs = self.ds.attrs.get("crs", None)
+                if isinstance(crs, str) and crs.strip():
+                    crs = crs.strip()
+                    if crs in self.ds.variables:
+                        LOG.debug(f"Using grid mapping '{crs}' named by the CRS attribute")
+                        mapping = dict(self.ds[crs].attrs)
+                    else:
+                        LOG.debug(f"Using CRS {crs} from the attributes")
+                        mapping = crs
 
         grid: Optional[Grid] = None
-        if grid_mapping is not None:
-            if grid_mapping in self.ds.variables:
-                grid_mapping = dict(self.ds[grid_mapping].attrs)
-                if unstructured:
-                    grid = UnstructuredProjectionGrid(x, y, grid_mapping, variable_dims=dim_vars)
-                else:
-                    grid = MeshProjectionGrid(x, y, grid_mapping, variable_dims=dim_vars)
+        if mapping is not None:
+            if unstructured:
+                grid = UnstructuredProjectionGrid(x, y, mapping, variable_dims=dim_vars)
             else:
-                LOG.debug(f"Grid mapping variable '{grid_mapping}' not found in dataset")
+                grid = MeshProjectionGrid(x, y, mapping, variable_dims=dim_vars)
         else:
             if unstructured:
                 grid = UnstructuredXYGrid(x, y, dim_vars)
@@ -587,7 +699,7 @@ class CoordinateGuesser(ABC):
         if not isinstance(mapping, dict) or mapping.get("grid_mapping_name") != "reduced_gaussian":
             return None
 
-        found = self._reduced_gaussian_index(variable)
+        found = self._index_coordinate(variable)
         if found is None:
             return None
         name, dim = found
@@ -631,23 +743,90 @@ class CoordinateGuesser(ABC):
         self._reduced_gaussian_cache[key] = grid
         return grid
 
-    def _reduced_gaussian_index(self, variable: Any) -> Optional[Tuple[Hashable, Hashable]]:
-        """The coordinate numbering the points of a reduced Gaussian variable, and the dimension it sits on.
+    def healpix_grid(self, variable: Any) -> Optional[XarrayGrid]:
+        """Determines the grid of a variable whose cells a HEALPix grid mapping numbers.
+
+        A CF HEALPix grid (1.14 draft, Appendix F, "HEALPix") describes its
+        cells with a ``healpix`` grid mapping and a ``healpix_index``
+        coordinate instead of the latitude/longitude coordinates :meth:`grid`
+        derives a grid from. The refinement level and indexing scheme are read
+        off the mapping, the cell index among the coordinates of the variable
+        itself; together they locate the variable's cells on the sphere. The
+        whole index yields the :class:`~.grid.HealpixGrid` of that sphere,
+        whose eckit gridspec — ``{"grid": "H<n>"}`` for ring, the same with
+        ``"order": "nested"`` — iterates the cells in the file's order; any
+        increasing subset of them the unstructured cell centres of a
+        :class:`~.grid.SelectiveHealpixGrid`, an eckit HEALPix grid having no
+        sub-area of its own. Metadata an eckit grid cannot be built from — an
+        unusable or ellipsoidal mapping, a level-mixing scheme, a point index
+        which is no increasing sequence of cell numbers — yields ``None``,
+        like a dataset which does not describe such a grid at all.
+
+        Parameters
+        ----------
+        variable : Any
+            The variable to determine the grid from.
+
+        Returns
+        -------
+        Optional[XarrayGrid]
+            The grid the variable's cells sit on, or ``None`` when the
+            variable is not on a recognised HEALPix grid.
+        """
+        mapping = self._grid_mapping(variable)
+        if not isinstance(mapping, dict) or mapping.get("grid_mapping_name") != "healpix":
+            return None
+
+        found = self._index_coordinate(variable, standard_name="healpix_index")
+        if found is None:
+            return None
+        name, dim = found
+
+        # the mapping and the dimension the cells are numbered by say all there
+        # is to the grid, so two variables on one grid only check their index
+        # once, keyed as the reduced Gaussian grids are
+        key = (self._mapping_key(variable), name, dim)
+        if key in self._healpix_cache:
+            return self._healpix_cache[key]
+
+        grid: Optional[XarrayGrid] = None
+
+        healpix = cf_healpix_grid(mapping)
+        if healpix is None:
+            LOG.debug("The mapping of '%s' describes no HEALPix grid eckit can build", variable.name)
+        else:
+            subset = cf_healpix_subset(healpix, self.ds[name].values)
+            if subset is None:
+                LOG.debug("The cells numbered by '%s' are no increasing subset of the grid '%s'", name, healpix.grid)
+            elif subset.kind == HEALPIX_SUBSET:
+                grid = SelectiveHealpixGrid(subset.lats, subset.lons, (dim,))
+            else:
+                grid = HealpixGrid(subset.spec, (dim,))
+
+        self._healpix_cache[key] = grid
+        return grid
+
+    def _index_coordinate(
+        self, variable: Any, standard_name: str = "reduced_gaussian_index"
+    ) -> Optional[Tuple[Hashable, Hashable]]:
+        """The coordinate numbering the points of a CF indexed variable, and the dimension it sits on.
 
         A CF reduced Gaussian grid numbers its points west to east and north to
-        south with a ``reduced_gaussian_index`` (Appendix F, "Reduced Gaussian"):
-        the 1D coordinate of the variable carrying that standard name, on a
-        dimension the variable is indexed by. It is looked for among the
-        coordinates the variable is associated with rather than among the
-        dataset's variables: a variable of the dataset which happens to hold the
-        same standard name says nothing about how the points of this one are
-        numbered, and neither do two of them, with no way to tell which one the
-        data follows.
+        south with a ``reduced_gaussian_index``, a HEALPix grid its cells along
+        its indexing scheme with a ``healpix_index`` (Appendix F): the 1D
+        coordinate of the variable carrying that standard name, on a dimension
+        the variable is indexed by. It is looked for among the coordinates the
+        variable is associated with rather than among the dataset's variables:
+        a variable of the dataset which happens to hold the same standard name
+        says nothing about how the points of this one are numbered, and neither
+        do two of them, with no way to tell which one the data follows.
 
         Parameters
         ----------
         variable : Any
             The variable to look the index coordinate up for.
+        standard_name : str
+            The CF standard name the numbering coordinate must carry.
 
         Returns
         -------
@@ -666,7 +845,7 @@ class CoordinateGuesser(ABC):
             if c.ndim != 1:
                 continue
 
-            if str(c.attrs.get("standard_name", "")).strip().lower() != "reduced_gaussian_index":
+            if str(c.attrs.get("standard_name", "")).strip().lower() != standard_name:
                 continue
 
             if c.dims[0] not in variable.dims:
@@ -677,7 +856,7 @@ class CoordinateGuesser(ABC):
         if len(candidates) != 1:
             if len(candidates) > 1:
                 names = [str(name) for name, _ in candidates]
-                LOG.debug(f"Variable '{variable.name}' is indexed by more than one reduced Gaussian index: {names}")
+                LOG.debug(f"Variable '{variable.name}' is indexed by more than one {standard_name}: {names}")
             return None
 
         return candidates[0]
@@ -932,7 +1111,11 @@ class DefaultCoordinateGuesser(CoordinateGuesser):
         Optional[XCoordinate]
             The XCoordinate if matched, else None.
         """
-        if attributes.standard_name in ["projection_x_coordinate", "grid_longitude"]:
+        if attributes.standard_name in [
+            "projection_x_coordinate",
+            "projection_x_angular_coordinate",
+            "grid_longitude",
+        ]:
             return XCoordinate(c)
 
         if attributes.name == "x":
@@ -955,7 +1138,11 @@ class DefaultCoordinateGuesser(CoordinateGuesser):
         Optional[YCoordinate]
             The YCoordinate if matched, else None.
         """
-        if attributes.standard_name in ["projection_y_coordinate", "grid_latitude"]:
+        if attributes.standard_name in [
+            "projection_y_coordinate",
+            "projection_y_angular_coordinate",
+            "grid_latitude",
+        ]:
             return YCoordinate(c)
 
         if attributes.name == "y":

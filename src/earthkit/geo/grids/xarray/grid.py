@@ -20,7 +20,9 @@ wrapper combining an optional lat/lon grid with an optional x/y grid, and
 grids of a CF reduced Gaussian variable whose points are described by a grid
 mapping rather than by coordinates: a global grid or a rectangular sub-area
 for the former, any other sub-area, held as unstructured points, for the
-latter.
+latter. :class:`HealpixGrid` and :class:`SelectiveHealpixGrid` do the same
+for a CF HEALPix variable: the whole eckit HEALPix grid of the sphere for the
+one, the unstructured cell centres of a subset of it for the other.
 """
 
 import logging
@@ -30,15 +32,21 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 from earthkit.utils.decorators import thread_safe_cached_property
 
+from .grib_keys import grib_gridspec_candidates
 from .grid_spec import (
+    cf_mapping_attributes,
     healpix_grid_spec_from_points,
+    lon_axis_wraps,
+    lon_axis_wraps_westward,
     proj_projection,
+    projection_plane_scale,
     reduced_gg_grid_spec_from_points,
     regular_ll_grid_spec,
     regular_ll_grid_spec_from_points,
     regular_xy_grid_spec,
     rotation_projection,
 )
+from .orca import orca_grid_spec
 
 LOG = logging.getLogger(__name__)
 
@@ -77,21 +85,46 @@ def _projected_role(coord: Any) -> Optional[str]:
     """The projection plane role of a coordinate, ``"x"`` / ``"y"``, or None if it has none.
 
     The axes of a CF projected grid carry the ``projection_x_coordinate`` /
-    ``projection_y_coordinate`` standard names; failing that, an X/Y axis in
-    units that are not angular is one. A coordinate with no units at all is
-    not: the roles are guessed from CF hints only.
+    ``projection_y_coordinate`` standard names, or — for the scanning angles of a
+    geostationary view — their ``projection_x/y_angular_coordinate`` forms; failing
+    that, an X/Y axis in units that are not angular degrees is one. What those
+    units mean for the plane is not this function's business: it is read off them
+    by :func:`~.grid_spec.projection_plane_scale` wherever the values are used. A
+    coordinate with no units at all is not: the roles are guessed from CF hints only.
     """
     standard_name = str(coord.attrs.get("standard_name", "")).lower()
     axis = str(coord.attrs.get("axis", "")).upper()
     units = str(coord.attrs.get("units", "")).lower()
 
-    if standard_name == "projection_y_coordinate" or (axis == "Y" and units and "degree" not in units):
+    if standard_name in ("projection_y_coordinate", "projection_y_angular_coordinate") or (
+        axis == "Y" and units and "degree" not in units
+    ):
         return "y"
 
-    if standard_name == "projection_x_coordinate" or (axis == "X" and units and "degree" not in units):
+    if standard_name in ("projection_x_coordinate", "projection_x_angular_coordinate") or (
+        axis == "X" and units and "degree" not in units
+    ):
         return "x"
 
     return None
+
+
+def _axis_in_metres(coord: Any, mapping: Any) -> Optional[np.ndarray]:
+    """The values of a projection plane axis, in the metres of that plane.
+
+    A CF plane is measured in metres, but files spell their axes in kilometres or
+    in the scanning angles of a geostationary instrument:
+    :func:`~.grid_spec.projection_plane_scale` names the factor which turns the
+    values into the plane's metres. ``None``, which no grid can be built on, when
+    the values are angles and the mapping holds no perspective point height to
+    turn them into lengths with.
+    """
+    scale = projection_plane_scale(coord.attrs, mapping)
+    if scale is None:
+        return None
+
+    values = coord.values
+    return values if scale == 1.0 else values * scale
 
 
 def _frame_axes(lat: Any, role_of: Any) -> Optional[Dict[str, Any]]:
@@ -201,6 +234,53 @@ def _grid_spec_matches(spec: Any, shape: Any, lats: Any, lons: Any) -> bool:
     return bool(np.all(dlon <= _GRID_MATCH_ATOL))
 
 
+def _grid_spec_shape(spec: Any) -> Optional[Tuple[int, ...]]:
+    """The shape of the eckit grid built from ``spec``, or ``None``.
+
+    ``None`` when ``spec`` builds no grid at all. Only the shape of the grid is
+    taken, not its points: counting the points of a detected spec is how a spec
+    whose grid does not hold as many points as the data is caught (see
+    :attr:`MeshedGrid.grid_spec`), and building the points of a global grid for
+    that would be the expensive half of the check for nothing.
+    """
+    try:
+        from eckit.geo import Grid
+
+        return tuple(int(n) for n in Grid(spec).shape)
+    except Exception:
+        return None
+
+
+def _grid_spec_point_count(spec: Any) -> Optional[int]:
+    """How many points the eckit grid built from ``spec`` holds, or ``None`` if it builds none."""
+    shape = _grid_spec_shape(spec)
+    if shape is None:
+        return None
+    return int(np.prod(shape))
+
+
+def _westward_repeated_column(lat_values: Any, lon_values: Any) -> bool:
+    """Whether a failed westward-scan mesh is usable as points without its last column.
+
+    A longitude axis scanned east to west which closes its circle on its own first
+    meridian (see :func:`~.grid_spec.lon_axis_wraps_westward`) repeats that column
+    once, and dropping it leaves every longitude distinct: an unstructured grid of
+    the mesh one column short numbers its points in the order the regrid handler
+    flattens the values (see :meth:`MeshedGrid.latlons`), and cuts the same column
+    out of those values. The mesh has to be a regular grid without that column for
+    this to be worth doing: a stray repeated column on an irregular axis keeps its
+    unstructured treatment with every point of the data, as it always had.
+    """
+    if not lon_axis_wraps_westward(lon_values):
+        return False
+
+    spec = regular_ll_grid_spec(lat_values, lon_values[:-1])
+    if spec is None:
+        return False
+
+    return _grid_spec_shape(spec) == (len(lat_values), len(lon_values) - 1)
+
+
 class XarrayGrid:
     """Top-level grid combining an optional lat/lon grid and/or x/y grid.
 
@@ -297,6 +377,22 @@ class XarrayGrid:
             return None
 
     @property
+    def repeated_lon_dim(self) -> Optional[str]:
+        """Optional[str]: The longitude dimension whose last index repeats its first, or None.
+
+        From :attr:`latlon_grid`: a regular lat/lon grid which holds both edges
+        of the globe leaves the repeated column out of its points, whether the
+        eckit grid detected from it counts the edge as the first meridian again
+        or the mesh is kept as unstructured points after a westward scan
+        (see :attr:`MeshedGrid.repeated_lon_dim`), and the values have to leave
+        it out the same way to number the grid's points. ``None``, as for every
+        other grid, when the grid counts every column of the data.
+        """
+        if self.latlon_grid is not None:
+            return self.latlon_grid.repeated_lon_dim
+        return None
+
+    @property
     def point_order(self):
         """None: a grid read off a variable's own coordinates holds its points in the data's order.
 
@@ -336,6 +432,11 @@ class Grid(ABC):
     @property
     def grid_spec(self):
         """Get the grid specification."""
+        return None
+
+    @property
+    def repeated_lon_dim(self) -> Optional[str]:
+        """None: the grid counts every column of its coordinates, and so every value of the data."""
         return None
 
 
@@ -394,25 +495,39 @@ class MeshedGrid(LatLonGrid):
     def latlons(self) -> Tuple[Any, Any]:
         """Get the grid points for the meshed grid.
 
+        The mesh of the two axes, numbered with the latitude outermost and the
+        longitude fastest: the order the regrid handler flattens the values in,
+        whichever way round the variable holds its dimensions. That order is
+        what the loader's :func:`~.loader.adjust_variable_dim_order` decides —
+        it names ``(lat, lon)`` as the grid dimensions of any meshed lat/lon
+        data, and a wrapped grid's :attr:`_detection` checks its spec's points
+        against the same flattening — so numbering the mesh the other way about
+        would put every value on another point than its own.
+
+        One case trims the mesh: a grid which keeps its unstructured treatment
+        while its longitude axis is a westward scan ending on the meridian it
+        started from holds its points without that repeated last column, the way
+        :attr:`repeated_lon_dim` has the values leave it out (see
+        :attr:`_detection`).
+
         Raises
         ------
         NotImplementedError
             If ``variable_dims`` is not ``(lon_name, lat_name)`` or
             ``(lat_name, lon_name)``.
         """
-        if self.variable_dims == (self.lon.variable.name, self.lat.variable.name):
-            lat, lon = np.meshgrid(
-                self.lat.variable.values,
-                self.lon.variable.values,
-            )
-        elif self.variable_dims == (self.lat.variable.name, self.lon.variable.name):
-            lon, lat = np.meshgrid(
-                self.lon.variable.values,
-                self.lat.variable.values,
-            )
+        lat_values = self.lat.variable.values
+        lon_values = self.lon.variable.values
 
-        else:
+        if self.grid_spec is None and _westward_repeated_column(lat_values, lon_values):
+            lon_values = lon_values[:-1]
+
+        lat_name = str(self.lat.variable.name)
+        lon_name = str(self.lon.variable.name)
+        if tuple(self.variable_dims) not in [(lon_name, lat_name), (lat_name, lon_name)]:
             raise NotImplementedError(f"MeshedGrid.grid_points: unrecognised variable_dims {self.variable_dims}")
+
+        lon, lat = np.meshgrid(lon_values, lat_values)
 
         return lat.flatten(), lon.flatten()
 
@@ -422,15 +537,120 @@ class MeshedGrid(LatLonGrid):
         return "regular-ll"
 
     @thread_safe_cached_property
+    def _detection(self) -> Tuple[Optional[dict], Optional[str]]:
+        """The gridspec of the axes, and the dimension whose last column repeats the first.
+
+        One pass of :meth:`grid_spec` and :attr:`repeated_lon_dim`: the spec
+        fitted to the two axes (see :func:`~.grid_spec.regular_ll_grid_spec`)
+        with its point count checked against the coordinates, or ``(None, None)``
+        when no regular grid fits them or the eckit grid built from the spec
+        holds a different number of points than the mesh of the axes does. The
+        only difference the check allows is the one detection itself makes: a
+        longitude axis which closes the circle by repeating its first meridian
+        is read with that column as the eastern edge, and eckit counts the edge
+        as the first meridian again, leaving the grid one longitude short of the
+        axis (see :func:`~.grid_spec.lon_axis_wraps`). The second item then names
+        the dimension holding that repeated column, so that the values are cut
+        the same way the grid is, and is ``None`` whenever the spec counts every
+        point of the data.
+
+        A count is not an order: a wrapped grid has its points checked against
+        the mesh as well, the repeated column left out of the data the way the
+        eckit grid leaves the edge out of its own. A spec which numbers the
+        points in another order than the data holds them — one fitted to a
+        descending wrapped axis, say, which repeats its easternmost meridian as
+        its head rather than closing eastward on its tail — would put every
+        value on a meridian which is not its own; such a spec is rejected here
+        (and a descending axis is no wrap candidate in the first place, see
+        :func:`~.grid_spec._wrapped_lon_edge`). The grid then keeps its
+        unstructured treatment; and when the rejected mesh was a westward scan
+        closing its circle on its own first meridian, the second item names its
+        longitude dimension all the same, with no spec: the repeated column is
+        one the data can do without at the points as well as the values (see
+        :func:`_westward_repeated_column`), so the unstructured grid is the mesh
+        without it rather than a grid with a meridian it holds twice.
+        """
+        lat_values = self.lat.variable.values
+        lon_values = self.lon.variable.values
+
+        # a mesh whose detection fails as a grid is still usable as points one
+        # column short when its westward scan repeats its first meridian last;
+        # latlons() cuts that column and the regrid handler cuts it from the
+        # values, the same way both do for a detected wrapped grid
+        lon_dim = str(self.lon.variable.dims[0])
+        westward = _westward_repeated_column(lat_values, lon_values)
+
+        spec = regular_ll_grid_spec(lat_values, lon_values)
+        if spec is None:
+            return None, (lon_dim if westward else None)
+
+        wraps = lon_axis_wraps(lon_values)
+        shape = _grid_spec_shape(spec)
+        expected = (len(lat_values), len(lon_values) - 1 if wraps else len(lon_values))
+        if shape != expected:
+            LOG.debug(
+                "MeshedGrid: gridspec %s builds a %s grid, the coordinates mesh out to %s points: "
+                "not a gridspec for this data",
+                spec,
+                shape,
+                (len(lat_values), len(lon_values)),
+            )
+            return None, (lon_dim if westward else None)
+
+        if wraps and not _grid_spec_matches(
+            spec,
+            expected,
+            np.repeat(lat_values, len(lon_values) - 1),
+            np.tile(lon_values[:-1], len(lat_values)),
+        ):
+            # the points of the eckit grid, in the order it iterates them, must be the
+            # mesh of the axes with its repeated column dropped, in the row-major order
+            # of the data: the shape above says the two hold the same number of points,
+            # this says they are the same points in the same places
+            LOG.debug(
+                "MeshedGrid: gridspec %s builds a %s grid whose points are not the coordinates "
+                "without their repeated column, in the order of the data: not a gridspec for this data",
+                spec,
+                shape,
+            )
+            return None, (lon_dim if westward else None)
+
+        return spec, (lon_dim if wraps else None)
+
+    @property
     def grid_spec(self):
-        """Dict or None: The gridspec for a regular lat/lon grid, or ``None`` if not regular."""
-        return regular_ll_grid_spec(self.lat.variable.values, self.lon.variable.values)
+        """Dict or None: The gridspec for a regular lat/lon grid, or ``None`` if not regular.
+
+        ``None`` also when the eckit grid built from the fitted spec does not
+        hold as many points as the data does, the coordinates taken one column
+        short when the longitude axis repeats its first meridian as its last one,
+        or — in that wrapped case — when the points of the eckit grid are not the
+        points of the trimmed mesh in the order of the data (see
+        :attr:`_detection`); the grid then keeps its unstructured treatment, held
+        one column short as well when a westward scan closed on the meridian it
+        started from (see :attr:`repeated_lon_dim`).
+        """
+        return self._detection[0]
+
+    @property
+    def repeated_lon_dim(self) -> Optional[str]:
+        """Optional[str]: The longitude dimension whose last column repeats the first, or None.
+
+        Named when the longitude axis holds both edges of the globe and the
+        grid leaves the repeated column out of its points: a detected spec
+        reads that column as the eastern edge and eckit counts it as the first
+        meridian again, and a westward scan closing on its own first meridian,
+        which no spec fits, is held as unstructured points without it (see
+        :attr:`_detection`). The values must drop the column either way to
+        number the points of the grid.
+        """
+        return self._detection[1]
 
 
 class UnstructuredGrid(LatLonGrid):
     """Grid class for unstructured latitude and longitude coordinates."""
 
-    def __init__(self, lat: Any, lon: Any, variable_dims: Any, grid_mapping: Any = None) -> None:
+    def __init__(self, lat: Any, lon: Any, variable_dims: Any, grid_mapping: Any = None, attrs: Any = None) -> None:
         """Initialize the UnstructuredGrid class.
 
         Parameters
@@ -444,6 +664,12 @@ class UnstructuredGrid(LatLonGrid):
         grid_mapping : Any, optional
             The CF grid mapping attributes of the variable, if it carries a
             ``grid_mapping`` reference (see :class:`~.guesser.CoordinateGuesser`).
+        attrs : Any, optional
+            The attributes of the variable itself, which a variable decoded from
+            GRIB fills with the ``GRIB_*`` keys of its message (see
+            :mod:`~.grib_keys`). Only the keys of a variable without a
+            :attr:`grid_mapping` are read: a grid mapping describes the grid, the
+            keys of the message it came from only repeat it.
         """
         super().__init__(lat, lon, variable_dims)
         assert len(lat) == len(lon), (len(lat), len(lon))
@@ -452,6 +678,8 @@ class UnstructuredGrid(LatLonGrid):
         assert lon.variable.dims == self.grid_dims, (lon.variable.dims, self.grid_dims)
         assert set(self.variable_dims) == set(self.grid_dims), (self.variable_dims, self.grid_dims)
         self.grid_mapping = grid_mapping
+        self.attrs = attrs if attrs is not None else {}
+        """Any: The attributes of the variable the grid was derived for."""
 
     @thread_safe_cached_property
     def latlons(self) -> Tuple[Any, Any]:
@@ -485,16 +713,40 @@ class UnstructuredGrid(LatLonGrid):
         """Dict or None: The gridspec if the points form a known grid, else ``None``.
 
         Tries, in order, a regular lat/lon grid, a HEALPix grid, a reduced
-        Gaussian grid, a CF rotated latitude/longitude grid and a CF projected
-        (regular x/y) grid.
+        Gaussian grid, a CF rotated latitude/longitude grid, a CF projected
+        (regular x/y) grid, the projected grid the GRIB keys of the variable
+        describe and a known NEMO ORCA grid. The regular lat/lon spec is only
+        kept when the eckit grid built from it holds as many points as the
+        data: a longitude axis which holds both edges of the globe repeats its
+        first meridian under a second name (-180 and 180 are distinct values,
+        if not distinct points), the points are no longer a grid's and the grid
+        keeps its unstructured treatment; the meshed grid of such an axis is
+        read by column, where the repeat is one the eckit grid can leave out
+        (see :attr:`MeshedGrid.grid_spec`).
         """
         lat, lon = self.latlons
+
+        spec = regular_ll_grid_spec_from_points(lat, lon)
+        if spec is not None:
+            n_points = _grid_spec_point_count(spec)
+            if n_points != lat.size:
+                LOG.debug(
+                    "UnstructuredGrid: gridspec %s builds a grid of %s points, the data holds %s: "
+                    "not a gridspec for this data",
+                    spec,
+                    n_points,
+                    lat.size,
+                )
+                spec = None
+
         return (
-            regular_ll_grid_spec_from_points(lat, lon)
+            spec
             or healpix_grid_spec_from_points(lat, lon)
             or reduced_gg_grid_spec_from_points(lat, lon)
             or self._rotated_ll_grid_spec()
             or self._projected_xy_grid_spec()
+            or self._grib_keys_grid_spec()
+            or self._orca_grid_spec()
         )
 
     def _rotated_frame_axes(self) -> Optional[Dict[str, Any]]:
@@ -581,13 +833,16 @@ class UnstructuredGrid(LatLonGrid):
 
         The variable's grid mapping must carry a PROJ description of the
         projection (see :func:`~.grid_spec.proj_projection`), its two 1D frame
-        axes must be regular (see :func:`~.grid_spec.regular_xy_grid_spec`) and
-        the eckit-geo grid built from the resulting spec must reproduce the
-        grid's own :attr:`latlons` within :data:`_GRID_MATCH_ATOL` degrees. A
-        spec is only returned once that check passes, so a grid whose projection
-        metadata disagrees with its coordinates, or whose axes the data varies
-        fastest along in the other order (eckit scans a ``regular_xy`` grid with
-        its x axis fastest), keeps falling back to the unstructured treatment.
+        axes must be regular in the metres of the plane they live in, after the
+        scaling their CF units name (see :func:`_axis_in_metres` and
+        :func:`~.grid_spec.regular_xy_grid_spec`), and the eckit-geo grid built
+        from the resulting spec must reproduce the grid's own :attr:`latlons`
+        within :data:`_GRID_MATCH_ATOL` degrees. A spec is only returned once
+        that check passes, so a grid whose projection metadata disagrees with its
+        coordinates, whose axes are angles under a mapping without a perspective
+        point height, or whose data the grid varies fastest along in the other
+        order (eckit scans a ``regular_xy`` grid with its x axis fastest), keeps
+        falling back to the unstructured treatment.
         """
         projection = proj_projection(self.grid_mapping)
         if projection is None:
@@ -597,8 +852,13 @@ class UnstructuredGrid(LatLonGrid):
         if axes is None:
             return None
 
-        x, y = axes["x"], axes["y"]
-        spec = regular_xy_grid_spec(x.values, y.values, projection)
+        x = _axis_in_metres(axes["x"], self.grid_mapping)
+        y = _axis_in_metres(axes["y"], self.grid_mapping)
+        if x is None or y is None:
+            LOG.debug("UnstructuredGrid: angular frame axes without a perspective point height: no gridspec")
+            return None
+
+        spec = regular_xy_grid_spec(x, y, projection)
         if spec is None:
             return None
 
@@ -609,6 +869,78 @@ class UnstructuredGrid(LatLonGrid):
             return None
 
         return spec
+
+    def _grib_keys_grid_spec(self) -> Optional[dict]:
+        """Build the gridspec of the projected grid the GRIB keys of the variable make, or ``None``.
+
+        A variable decoded from GRIB by cfgrib carries the keys of its message, and
+        a NetCDF file written out from such a dataset carries them still after
+        losing the CF grid mapping :meth:`_projected_xy_grid_spec` reads. The keys
+        of a projected template name the projection, the Earth, the first grid
+        point, the spacing of the axes and how the points are scanned, which is
+        enough to describe the grid (see :mod:`~.grib_keys`); the file's own
+        coordinates then tell which of the gridspecs they make is the one of the
+        data, the same way they do for a grid mapping: a candidate is kept only
+        when the eckit grid built from it reproduces the :attr:`latlons` of the
+        variable within :data:`_GRID_MATCH_ATOL` degrees. A variable which carries
+        a grid mapping keeps that description of its grid whatever its keys say, a
+        grid whose keys disagree with its points keeps its unstructured treatment,
+        and nothing here raises: the keys of a message are the word of the file
+        that wrote them, and the points of the data are the word of the data.
+        """
+        if self.grid_mapping is not None or not self.attrs:
+            return None
+
+        if self.lat.variable.ndim != 2:
+            # the keys describe a two dimensional grid; a variable holding its
+            # points as a list of pairs is not one, scanned however it was written
+            return None
+
+        candidates = grib_gridspec_candidates(self.attrs)
+        if not candidates:
+            return None
+
+        lat, lon = self.latlons
+        # the eckit grid is shaped (y values, x values), with x fastest, and the
+        # keys number the points of those axes as the message scanned them
+        shape = self.lat.variable.shape
+        for spec in candidates:
+            if _grid_spec_matches(spec, shape, lat, lon):
+                return spec
+
+        LOG.debug("UnstructuredGrid: no gridspec made from the GRIB keys matches the grid points")
+        return None
+
+    def _orca_grid_spec(self) -> Optional[dict]:
+        """Build the gridspec of the NEMO ORCA grid the coordinates sit on, or ``None``.
+
+        A 2D pair of latitudes and longitudes without a CF grid mapping is what
+        a NEMO file writes its ``nav_lat``/``nav_lon`` as, and the grid they
+        describe may well be one eckit-geo knows by name; :func:`~.orca.orca_grid_spec`
+        recognizes the known ORCA grids, checking the shape and seven fingerprint
+        points of the fields before it asks eckit for the points of the single
+        variant they name. Only the points as the grid iterates them can number
+        a variable's values, so a variable indexed in the other order than the
+        coordinates are defined on (the one :attr:`latlons` transposes) is left
+        unstructured, as is a variable whose own grid mapping describes its
+        grid whatever its coordinates look like. A recognition which fails — no
+        ORCA shape, no fingerprint, points which disagree, eckit giving nothing,
+        no network to fetch them over — leaves the grid unstructured, as it was
+        before, and raises nothing.
+        """
+        if self.grid_mapping is not None:
+            return None
+
+        if self.lat.variable.ndim != 2:
+            return None
+
+        # the eckit ORCA grid iterates its points along the stored rows of the
+        # fields; only a variable indexing them in that same order holds its
+        # values in the order of the grid
+        if tuple(self.variable_dims) != tuple(self.grid_dims):
+            return None
+
+        return orca_grid_spec(self.lat.variable.values, self.lon.variable.values)
 
 
 class RawXYGrid(XYGrid):
@@ -736,13 +1068,36 @@ class ProjectionGrid(XYGrid):
         from pyproj import CRS, Transformer
 
         if isinstance(self.projection, dict):
-            data_crs = CRS.from_cf(self.projection)
+            data_crs = CRS.from_cf(cf_mapping_attributes(self.projection))
         else:
             data_crs = self.projection
 
         wgs84_crs = CRS.from_epsg(4326)  # WGS84
 
         return Transformer.from_crs(data_crs, wgs84_crs, always_xy=True)
+
+    def _plane_metres(self, x_values: Any, y_values: Any) -> Tuple[Any, Any]:
+        """``x_values``/``y_values``, in the metres of the projection plane.
+
+        The coordinates of a CF projected grid are written in the plane's metres,
+        in kilometres, or as the scanning angles of a geostationary instrument;
+        :func:`~.grid_spec.projection_plane_scale` names the factor which turns
+        them into the metres the projection is defined in. A coordinate whose
+        units cannot be read (angles under a mapping without a perspective point
+        height) is handed over unchanged, the way it has always been taken: as
+        far as the gridspec goes such a grid is unclaimable (see the
+        :attr:`grid_spec` of the classes which use this), so only the fallback
+        points follow these values.
+        """
+        x_scale = projection_plane_scale(self.x.variable.attrs, self.projection)
+        y_scale = projection_plane_scale(self.y.variable.attrs, self.projection)
+
+        if x_scale is not None and x_scale != 1.0:
+            x_values = x_values * x_scale
+        if y_scale is not None and y_scale != 1.0:
+            y_values = y_values * y_scale
+
+        return x_values, y_values
 
 
 class MeshProjectionGrid(ProjectionGrid):
@@ -799,9 +1154,14 @@ class MeshProjectionGrid(ProjectionGrid):
 
     @thread_safe_cached_property
     def latlons(self) -> Tuple[Any, Any]:
-        """Get the grid points for the mesh projection grid."""
+        """Get the grid points for the mesh projection grid.
+
+        The axes are taken in the metres of the plane, as :meth:`_plane_metres`
+        reads them from the coordinates' CF units, so the points agree with the
+        :attr:`grid_spec` a regular pair of axes gets.
+        """
         transformer = self.transformer()
-        xv, yv = self._points
+        xv, yv = self._plane_metres(*self._points)
         lon, lat = transformer.transform(xv, yv)
         return lat.flatten(), lon.flatten()
 
@@ -820,17 +1180,19 @@ class MeshProjectionGrid(ProjectionGrid):
         """Dict or None: The gridspec if the axes form a regular projected grid, else ``None``.
 
         The grid mapping must carry a PROJ description of the projection (see
-        :func:`~.grid_spec.proj_projection`) and the axes must be regular (see
-        :func:`~.grid_spec.regular_xy_grid_spec`), each range in the direction
-        its axis runs. The eckit-geo grid built from the resulting spec must also
-        reproduce the grid's own :attr:`latlons`, in their point order, within
-        :data:`_GRID_MATCH_ATOL` degrees. A spec is only returned once that check
-        passes, so a grid whose PROJ description disagrees with the CF attributes
-        it is made of, or whose data indexing does not hold the mesh with its x
-        axis fastest, known or not (eckit scans a ``regular_xy`` grid with its x
-        axis fastest and cannot be told otherwise), falls back to the
-        unstructured points of :attr:`latlons`, as a grid with no projection at
-        all did before.
+        :func:`~.grid_spec.proj_projection`) and the axes, taken in the metres of
+        the plane after the scaling their CF units name (see :func:`_axis_in_metres`
+        and :func:`~.grid_spec.regular_xy_grid_spec`), must be regular, each range
+        in the direction its axis runs. The eckit-geo grid built from the resulting
+        spec must also reproduce the grid's own :attr:`latlons`, in their point
+        order, within :data:`_GRID_MATCH_ATOL` degrees. A spec is only returned
+        once that check passes, so a grid whose PROJ description disagrees with the
+        CF attributes it is made of, whose axes are angles under a mapping without
+        a perspective point height, or whose data indexing does not hold the mesh
+        with its x axis fastest, known or not (eckit scans a ``regular_xy`` grid
+        with its x axis fastest and cannot be told otherwise), falls back to the
+        unstructured points of :attr:`latlons`, as a grid with no projection at all
+        did before.
         """
         projection = proj_projection(self.projection)
         if projection is None:
@@ -840,8 +1202,11 @@ class MeshProjectionGrid(ProjectionGrid):
             LOG.debug("MeshProjectionGrid: indexing %s does not scan the mesh x fastest", self.variable_dims)
             return None
 
-        xv = self.x.variable.values
-        yv = self.y.variable.values
+        xv = _axis_in_metres(self.x.variable, self.projection)
+        yv = _axis_in_metres(self.y.variable, self.projection)
+        if xv is None or yv is None:
+            LOG.debug("MeshProjectionGrid: axes hold angles with no perspective point height to scale them by")
+            return None
 
         spec = regular_xy_grid_spec(xv, yv, projection)
         if spec is None:
@@ -918,10 +1283,11 @@ class UnstructuredProjectionGrid(ProjectionGrid):
         """Tuple[Any, Any]: The flat ``(lat, lon)`` points, the :attr:`_points` in degrees.
 
         The plane coordinates are transformed with the CRS the projection
-        describes (see :meth:`ProjectionGrid.transformer`).
+        describes (see :meth:`ProjectionGrid.transformer`), after the scaling
+        their CF units name (see :meth:`_plane_metres`).
         """
         transformer = self.transformer()
-        xv, yv = self._points
+        xv, yv = self._plane_metres(*self._points)
         lon, lat = transformer.transform(xv, yv)
         return lat.flatten(), lon.flatten()
 
@@ -1101,4 +1467,121 @@ class SelectiveReducedGaussianGrid(XarrayGrid):
     @property
     def grid_spec(self) -> None:
         """None: a selective subset is the point set of no eckit grid's spec."""
+        return None
+
+
+class HealpixGrid(XarrayGrid):
+    """Grid class for a CF HEALPix grid holding the whole sphere.
+
+    A HEALPix grid written with the CF conventions (1.14 draft, Appendix F,
+    "HEALPix") numbers its cells with a ``healpix_index`` dimension over a
+    sphere described by the grid mapping, and needs no per-point coordinates
+    of its own: the eckit HEALPix grid of the mapping's refinement level and
+    indexing scheme iterates the very cells the file holds, in the file's
+    increasing index order. :attr:`latlons` therefore come from the grid built
+    out of the :attr:`grid_spec` rather than from the dataset — ``{"grid":
+    "H<n>"}`` for the ring scheme, the same with ``"order": "nested"`` for the
+    nested one (see :func:`~.healpix.cf_healpix_grid`). A subset of the
+    sphere's cells is not this class' to hold: an eckit HEALPix grid knows no
+    area, so those points are kept as an unstructured scatter (see
+    :class:`SelectiveHealpixGrid`).
+    """
+
+    def __init__(self, spec: Dict[str, Any], grid_dims: Any) -> None:
+        """Initialize the HealpixGrid class.
+
+        Parameters
+        ----------
+        spec : Dict[str, Any]
+            The gridspec of the eckit HEALPix grid, e.g. ``{"grid": "H4"}`` or
+            ``{"grid": "H4", "order": "nested"}`` (see
+            :func:`~.healpix.cf_healpix_subset`).
+        grid_dims : Any
+            The names of the dimension the cells are indexed by, in the order
+            the variable indexes it.
+        """
+        super().__init__(latlon_grid=None, xy_grid=None)
+        self.grid_dims = tuple(grid_dims)
+        self._spec = dict(spec)
+
+    @property
+    def variable_dims(self) -> Tuple[str, ...]:
+        """Tuple[str, ...]: The dimension the variable's points are indexed by."""
+        return self.grid_dims
+
+    @property
+    def grid_spec(self) -> Dict[str, Any]:
+        """Dict[str, Any]: The gridspec the grid mapping describes."""
+        return self._spec
+
+    @property
+    def grid_type(self) -> str:
+        """str: Always ``"HEALPix"``: the eckit-geo grid type of a HEALPix grid."""
+        return "HEALPix"
+
+    @thread_safe_cached_property
+    def latlons(self) -> Tuple[Any, Any]:
+        """Tuple[Any, Any]: The flat ``(lat, lon)`` cell centres, in the order of the file's index.
+
+        The dataset does not hold the centres of a HEALPix grid it only
+        numbers, so they are read off the eckit grid built from the gridspec;
+        that grid iterates its cells in the scheme's index order, which is the
+        order the file holds them in.
+        """
+        from eckit.geo import Grid as EckitGrid
+
+        lat, lon = EckitGrid(self._spec).to_latlons()
+
+        return (np.asarray(a, dtype=np.float64).flatten() for a in (lat, lon))
+
+
+class SelectiveHealpixGrid(XarrayGrid):
+    """Grid class for the cells of a subset of a CF HEALPix grid.
+
+    The ``healpix_index`` of a CF file numbers any subset of the sphere's
+    cells, and an eckit HEALPix grid holds all of them whatever its spec says
+    — an ``area`` in it is silently ignored — so a subset has no gridspec to
+    carry. The centre latitude and longitude of every named cell, computed
+    from the grid and the index (see :func:`~.healpix.cf_healpix_subset`), are
+    kept as the unstructured scatter of them they are, in the order of the
+    file's index; :attr:`grid_spec` is ``None``, so the loader builds the
+    eckit grid out of the points themselves.
+    """
+
+    def __init__(self, lats: Any, lons: Any, grid_dims: Any) -> None:
+        """Initialize the SelectiveHealpixGrid class.
+
+        Parameters
+        ----------
+        lats : Any
+            The centre latitude of every cell, in the order of the file's index.
+        lons : Any
+            The centre longitude of every cell, in the same order.
+        grid_dims : Any
+            The names of the dimension the cells are indexed by, in the order
+            the variable indexes it.
+        """
+        super().__init__(latlon_grid=None, xy_grid=None)
+        self.grid_dims = tuple(grid_dims)
+        self._lats = np.asarray(lats, dtype=np.float64).reshape(-1)
+        self._lons = np.asarray(lons, dtype=np.float64).reshape(-1)
+
+    @property
+    def variable_dims(self) -> Tuple[str, ...]:
+        """Tuple[str, ...]: The dimension the variable's points are indexed by."""
+        return self.grid_dims
+
+    @thread_safe_cached_property
+    def latlons(self) -> Tuple[Any, Any]:
+        """Tuple[Any, Any]: The flat ``(lat, lon)`` cell centres, as the file numbers them."""
+        return self._lats, self._lons
+
+    @property
+    def grid_type(self) -> str:
+        """str: Always ``"unstructured"``: the cells are a scatter over the globe."""
+        return "unstructured"
+
+    @property
+    def grid_spec(self) -> None:
+        """None: a subset of cells is the point set of no eckit HEALPix grid's spec."""
         return None

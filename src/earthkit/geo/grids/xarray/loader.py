@@ -69,6 +69,20 @@ class Variable:
         grid takes the data exactly as it stands (decision A8).
         """
 
+        self.repeated_lon_dim = None
+        """The dimension whose last column of values repeats its first one (Optional[str]).
+
+        Set only for a variable whose regular lat/lon grid was detected from the
+        dataset itself, and whose longitude axis holds both edges of the globe:
+        its last column sits on the first meridian again, which the eckit grid
+        counts as that meridian rather than as one of its own (see
+        :attr:`~.grid.MeshedGrid.repeated_lon_dim`), so the values have to drop
+        that column to number the grid's points. ``None``, the default, whenever
+        every column of the data is a column of the grid — which is also always
+        the case for an explicitly given grid, which takes the data exactly as it
+        stands (decision A8).
+        """
+
 
 def auxiliary_names(ds) -> set:
     """The names of a dataset's variables which another variable declares as auxiliary.
@@ -287,12 +301,13 @@ def variables(ds, user_ek_grid=None, user_in_dims=None):
     ``bounds``, ``climatology`` or ``grid_mapping`` attributes) and data
     variables with fewer than two grid coordinates. A variable is only kept
     without two grid coordinates when the dataset describes its points with a
-    CF reduced Gaussian grid mapping instead of lat/lon coordinates, or when
-    an input grid is given explicitly together with the dimensions the values
-    are laid out along (see ``user_in_dims``); a variable which carries both
-    the mapping and auxiliary coordinates is located by the mapping, which
+    CF reduced Gaussian or HEALPix grid mapping instead of lat/lon coordinates,
+    or when an input grid is given explicitly together with the dimensions the
+    values are laid out along (see ``user_in_dims``); a variable which carries
+    both the mapping and auxiliary coordinates is located by the mapping, which
     says more about the grid than auxiliary coordinates of its own (see
-    :meth:`~.guesser.CoordinateGuesser.reduced_gaussian_grid`).
+    :meth:`~.guesser.CoordinateGuesser.reduced_gaussian_grid` and
+    :meth:`~.guesser.CoordinateGuesser.healpix_grid`).
     For each remaining variable, guesses its coordinates and grid via
     :class:`~.guesser.DefaultCoordinateGuesser` and resolves the
     corresponding eckit-geo grid.
@@ -318,7 +333,8 @@ def variables(ds, user_ek_grid=None, user_in_dims=None):
     -------
     List[Variable]
         The geographical variables found, each with its ``ek_grid``,
-        ``xr_grid``, ``geo_dims`` and ``point_order`` populated.
+        ``xr_grid``, ``geo_dims``, ``point_order`` and ``repeated_lon_dim``
+        populated.
     """
     patch = {"latlon": None}
     ds = patch_dataset(ds, patch)
@@ -367,14 +383,17 @@ def variables(ds, user_ek_grid=None, user_in_dims=None):
 
         grid_coords: int = sum(1 for c in coordinates if c.is_grid)
 
-        # the points of a CF reduced Gaussian grid are numbered by a grid mapping
-        # rather than described by lat/lon coordinates, and a variable which
-        # carries both is located by the mapping: it is the stronger statement
-        # about the grid the data sits on. Only when the mapping describes no
-        # grid does the variable fall back to the coordinates, and one with
-        # fewer than two of them is then kept only as index-only data of an
-        # explicitly given grid, and skipped as it was before otherwise
+        # the points of a CF reduced Gaussian or HEALPix grid are numbered by a
+        # grid mapping rather than described by lat/lon coordinates, and a
+        # variable which carries both is located by the mapping: it is the
+        # stronger statement about the grid the data sits on. Only when the
+        # mapping describes no grid does the variable fall back to the
+        # coordinates, and one with fewer than two of them is then kept only as
+        # index-only data of an explicitly given grid, and skipped as it was
+        # before otherwise
         xr_grid = guess.reduced_gaussian_grid(variable)
+        if xr_grid is None:
+            xr_grid = guess.healpix_grid(variable)
         if xr_grid is None:
             if grid_coords < 2:
                 if ek_grid is not None and explicit_in_dims and all(d in variable.dims for d in explicit_in_dims):
@@ -438,6 +457,7 @@ def variables(ds, user_ek_grid=None, user_in_dims=None):
         # data as it stands (decision A8)
         if ek_grid is None:
             v.point_order = xr_grid.point_order
+            v.repeated_lon_dim = xr_grid.repeated_lon_dim
 
         result.append(v)
 

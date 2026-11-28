@@ -560,6 +560,18 @@ class XarrayDataHandler(DataHandler):
             # points (index-only data, see the loader fallback and decision A8)
             _check_user_in_dims(var, variable.ek_grid, in_dims)
 
+        # A detected grid whose longitude axis holds both edges of the globe
+        # repeats its first meridian as its last column, which eckit counts as
+        # that meridian rather than as one of the grid's own: the values have to
+        # leave the column out to number the grid's points, or the backend gets
+        # one more of them than the grid has (see the loader's
+        # repeated_lon_dim, set by the detection). The cut stays lazy for a
+        # dask-backed variable, and the probe below sizes its dummy slice on the
+        # trimmed variable; the output is rebuilt on the output grid, which
+        # holds no repeated column.
+        if variable.repeated_lon_dim is not None:
+            var = var.isel({variable.repeated_lon_dim: slice(0, -1)})
+
         # The points of a CF reduced Gaussian sub-area are held in the order of
         # the file's index, which the detected eckit grid of its area may scan
         # in another order: gather the values into the order of the grid the

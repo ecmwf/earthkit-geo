@@ -66,6 +66,11 @@ _SNAP_MAX_DENOM = 240
 # the increment the axis was built on, and is not offered to the axis check
 _SNAP_RTOL = 1e-6
 
+# a longitude axis which holds both edges of the globe repeats its first meridian as its
+# last point, written as -180 rather than 360 degrees east of itself; the two are the same
+# meridian within this tolerance in degrees
+_WRAP_360_ATOL = 1e-9
+
 
 def _max_drift(values: np.ndarray, first: float, step: float) -> float:
     """How far the points in ``values`` are from the regular axis starting at ``first`` with increment ``step``."""
@@ -73,29 +78,42 @@ def _max_drift(values: np.ndarray, first: float, step: float) -> float:
     return float(np.max(np.abs(np.asarray(values, dtype=np.float64) - lattice)))
 
 
-def _axis_atol(values: np.ndarray) -> float:
+def _axis_atol(values: np.ndarray, eps: Optional[float] = None) -> float:
     """How far the points of a single-precision axis may sit from the lattice they belong to.
 
     A coordinate stored in float32 is quantised to an ulp of its magnitude, about 1e-5 degrees
     at the size of the Earth and much coarser than the absolute tolerance ``np.allclose`` uses.
     For magnitudes below one degree the ulp of a degree is used instead, a floor that no real
-    coordinate reaches.
+    coordinate reaches. ``eps`` replaces the ulp of the axis' own dtype: the float32 eps is the
+    bar a float64 axis is held to when it is tidied onto a fraction's lattice, see
+    :func:`_regular_axis`.
     """
-    return _LATTICE_ULPS * np.finfo(values.dtype).eps * max(float(np.max(np.abs(values))), 1.0)
+    if eps is None:
+        eps = np.finfo(values.dtype).eps
+    return _LATTICE_ULPS * eps * max(float(np.max(np.abs(values))), 1.0)
 
 
-def _reproduces_axis(values: np.ndarray, step: float, low: float, high: float, span_atol: float = _SPAN_ATOL) -> bool:
+def _reproduces_axis(
+    values: np.ndarray,
+    step: float,
+    low: float,
+    high: float,
+    span_atol: float = _SPAN_ATOL,
+    atol: Optional[float] = None,
+) -> bool:
     """Whether the increment ``step`` and the ends ``low``/``high`` describe ``values``.
 
     The ends must span exactly ``len(values) - 1`` increments, so that the grid built from
     them has as many points as the axis, and the axis rebuilt from the end the increment
     starts at must match the points. ``span_atol`` is how far the span may sit from those
     increments; a snapped axis is re-read at 12 decimals, which loosens it, see
-    :func:`_snapped_axis`.
+    :func:`_snapped_axis`. ``atol`` replaces the :func:`_axis_atol` drift bar.
     """
     if abs((high - low) - (len(values) - 1) * abs(step)) > span_atol:
         return False
-    return _max_drift(values, low if step > 0 else high, step) <= _axis_atol(values)
+    if atol is None:
+        atol = _axis_atol(values)
+    return _max_drift(values, low if step > 0 else high, step) <= atol
 
 
 def _within_bounds(values: np.ndarray, bounds: tuple) -> bool:
@@ -110,24 +128,165 @@ def _within_bounds(values: np.ndarray, bounds: tuple) -> bool:
     return float(np.min(values)) >= low - atol and float(np.max(values)) <= high + atol
 
 
-def _snapped_axis(values: np.ndarray, step64: float) -> Optional[tuple]:
+def _wrapped_lon_edge(values: np.ndarray) -> Optional[float]:
+    """The edge point with which an ascending longitude axis repeats its first meridian, or ``None``.
+
+    A grid which spans the whole globe with both edges inclusive holds one more longitude
+    than it has steps across: its trailing column sits on the same meridian as its first
+    one, so the file repeats that meridian rather than stating it 360 degrees east of
+    itself. The repeated value names that edge only when the axis ascends and the last
+    value really is the first meridian again, modulo 360 within :data:`_WRAP_360_ATOL`;
+    any other last value, a descending axis, or an axis too short to tell, gives ``None``.
+    The edge is the point the axis' own mean step runs into, not the exact meridian: the
+    rest of the axis may carry noise, and a point snapped onto the round number would
+    leave one step out of line with all the others and cost the axis its regularity.
+
+    A descending axis which closes its circle westward, repeating its easternmost
+    meridian as its first point rather than its last, is not a wrap candidate: eckit
+    holds a full turn of the globe as the meridians from its west edge to one step short
+    of its east edge, whichever way it scans them, so the column its descending grid
+    leaves out is the head of such an axis, not its repeated tail. No cut of the values'
+    last column can follow that grid, and a descending wrapped axis keeps its
+    unstructured treatment (see :attr:`~.grid.MeshedGrid._detection`).
+    """
+    if len(values) < 3:
+        return None
+
+    as64 = np.asarray(values, dtype=np.float64)
+    first = float(as64[0])
+    last = float(as64[-1])
+    if float(as64[1]) <= first:
+        # the axis does not run east from its first meridian: no wrap candidate, as the
+        # docstring says
+        return None
+
+    edge = first + 360.0
+    if abs((last - edge + 180.0) % 360.0 - 180.0) > _WRAP_360_ATOL:
+        # the last point is no repeat of the first meridian: the axis stands as it is
+        return None
+
+    step = float(np.mean(np.diff(as64[:-1])))
+    return first + (len(values) - 1) * step
+
+
+def _inclusive_east_edge(values: np.ndarray) -> np.ndarray:
+    """A longitude axis whose last point repeats its first one, with that point read as an edge.
+
+    The repeated value is taken as the eastern edge of the axis when it really is the
+    first meridian again, and written as the point the axis' own mean step runs into
+    (see :func:`_wrapped_lon_edge`); any other last value leaves the axis untouched,
+    dtype included, and the fitting which follows holds it to its own bar. The fit
+    still has to find a regular axis, and is what rejects a remainder which is not one.
+    """
+    edge_point = _wrapped_lon_edge(values)
+    if edge_point is None:
+        return values
+
+    return np.concatenate((values[:-1], np.array([edge_point], dtype=values.dtype)))
+
+
+def lon_axis_wraps(lons: Any) -> bool:
+    """Whether an ascending longitude axis repeats its first meridian as its last point.
+
+    Parameters
+    ----------
+    lons : Any
+        The distinct longitudes of a grid, as :func:`regular_ll_grid_spec` takes them.
+
+    Returns
+    -------
+    bool
+        True if the last longitude is the first meridian again (see
+        :func:`_wrapped_lon_edge`), the way a grid which holds both edges of the
+        globe closes its circle. :func:`regular_ll_grid_spec` reads such a column as
+        the eastern edge of the axis, and the eckit grid of the spec it returns counts
+        that edge as the first meridian again: it has one fewer longitude than the
+        axis has points, and the values of the grid have to leave the repeated column
+        out to number its points.
+
+    See Also
+    --------
+    :func:`_inclusive_east_edge`, :func:`lon_axis_wraps_westward`
+
+    Notes
+    -----
+    Only an axis which runs east from its first meridian is reported: a descending
+    one which closes its circle westward is not a wrap candidate, because eckit
+    leaves the head of such an axis out of its grid rather than the repeated tail
+    (see :func:`_wrapped_lon_edge`), so no cut of the last column numbers its points.
+    """
+    return _wrapped_lon_edge(np.asarray(lons)) is not None
+
+
+def lon_axis_wraps_westward(lons: Any) -> bool:
+    """Whether a westward-scan longitude axis ends on the meridian it started from.
+
+    Parameters
+    ----------
+    lons : Any
+        The distinct longitudes of a grid, as :func:`regular_ll_grid_spec` takes them.
+
+    Returns
+    -------
+    bool
+        True if the axis runs west from its first point, without turning back, and
+        its last longitude is the first meridian again modulo 360 — a westward scan
+        which holds both edges of the globe, ``[180, 170, ..., -170, 180]`` or
+        ``[180, ..., -180]``. Such an axis is no wrap candidate for
+        :func:`lon_axis_wraps`, which reads the repeated column as an eastern edge
+        of an eastward scan only; dropping its last column instead leaves every
+        remaining longitude distinct, which is how the unstructured fallback of
+        grid.py still counts its points (see :attr:`MeshedGrid._detection`).
+    """
+    if len(lons) < 3:
+        return False
+
+    try:
+        as64 = np.asarray(lons, dtype=np.float64)
+    except (TypeError, ValueError):
+        return False
+
+    if not np.isfinite(as64).all():
+        return False
+
+    first = float(as64[0])
+    last = float(as64[-1])
+
+    # the columns which would remain must run west from the first meridian, each
+    # step of them taking them further from it: an axis which turns back, or which
+    # starts out eastward, keeps a duplicated meridian inside the cut
+    if not (np.diff(as64[:-1]) < 0).all():
+        return False
+
+    # the last column repeats the first meridian, modulo 360
+    return abs((last - first + 180.0) % 360.0 - 180.0) <= _WRAP_360_ATOL
+
+
+def _snapped_axis(values: np.ndarray, step64: float, atol: Optional[float] = None) -> Optional[tuple]:
     """Fit a regular axis whose increment is a simple fraction of a degree.
 
-    Returns ``(step, low, high)``, or ``None`` when no fraction reproduces the axis.
+    Returns ``(step, low, high, unit)``, or ``None`` when no fraction reproduces the axis;
+    ``unit`` is the fraction as a float64, the step the axis was walked with, which the
+    offset of the corners is taken modulo.
 
     An increment with more than 6 significant digits, such as the 1/12 degree of a
     5-minute ocean grid, is lost by the 6-digit cleaning of :func:`_regular_axis`: the
     cleaning rounds it to 0.083333, whose multiples are so far from the true lattice that
     they miss the far end of the axis by hundreds of ulps. It is recovered here instead by
-    snapping the mean step to the closest fraction k/n with a small denominator, taking the
-    near end of the axis (its first point, or its last when descending) snapped onto that
-    fraction's lattice as the low end and the point exactly ``len(values) - 1`` increments
-    beyond it as the high end. Step and ends are re-read at the 12 decimals a gridspec
-    carries its increments at, which is what eckit round-trips them through. As for the
-    cleaned axis, the candidate is only kept when :func:`_reproduces_axis` finds it
-    describes the axis: an axis that merely averages out near a simple fraction while its
-    points wander off its lattice is rejected. The span check is loosened by an ulp of the
-    12-decimal rounding per increment, the price of re-reading step and ends.
+    snapping the mean step to the closest fraction k/n with a small denominator. Two
+    anchors are offered for the near end of the axis (its first point, or its last when
+    descending): the multiple of that fraction the end sits on, the lattice of a grid
+    aligned on the meridian and the equator; and, for a grid offset from that lattice (a
+    cell-centred grid, say, whose corners fall between the fraction's marks), the nearest
+    multiple of 1/_SNAP_MAX_DENOM of a degree, the finest offset an axis snapped here can
+    carry. The high end is the point exactly ``len(values) - 1`` increments beyond the
+    anchored one. Step and ends are re-read at the 12 decimals a gridspec carries its
+    increments at, which is what eckit round-trips them through. As for the cleaned axis,
+    a candidate is only kept when :func:`_reproduces_axis` finds it describes the axis: an
+    axis which merely averages out near a simple fraction while its points wander off its
+    lattice is rejected. The span check is loosened by an ulp of the 12-decimal rounding
+    per increment, the price of re-reading step and ends. ``atol`` replaces the drift bar
+    of :func:`_axis_atol`; see :func:`_regular_axis` for the float64 axes tidied through it.
     """
     if not np.isfinite(step64) or step64 == 0.0:
         return None
@@ -141,15 +300,16 @@ def _snapped_axis(values: np.ndarray, step64: float) -> Optional[tuple]:
             candidates.add(fraction)
 
     start = float(values[0]) if step64 > 0 else float(values[-1])
+    grid = round(start * _SNAP_MAX_DENOM) / _SNAP_MAX_DENOM
     for fraction in sorted(candidates, key=lambda f: abs(float(f) - magnitude)):
         unit = float(fraction)
-        lattice = round(start / unit) * unit
         step = _round12(unit) if step64 > 0 else -_round12(unit)
-        low = _round12(lattice)
-        high = _round12(lattice + (len(values) - 1) * unit)
         span_atol = _SPAN_ATOL + len(values) * 1e-12
-        if _reproduces_axis(values, step, low, high, span_atol=span_atol):
-            return step, low, high
+        for lattice in (round(start / unit) * unit, grid):
+            low = _round12(lattice)
+            high = _round12(lattice + (len(values) - 1) * unit)
+            if _reproduces_axis(values, step, low, high, span_atol=span_atol, atol=atol):
+                return step, low, high, abs(unit)
 
     return None
 
@@ -157,8 +317,10 @@ def _snapped_axis(values: np.ndarray, step64: float) -> Optional[tuple]:
 def _regular_axis(values: np.ndarray) -> Optional[tuple]:
     """Fit a regular axis to the coordinate ``values``.
 
-    Returns ``(step, low, high)``: the signed increment and the two ends of the axis, or
-    ``None`` when ``values`` does not describe a regular axis.
+    Returns ``(step, low, high, offset_unit)``: the signed increment and the two ends of
+    the axis, plus the simple fraction of a degree the increment was snapped to as a
+    float64, or ``None`` when it was not (see :func:`_snapped_axis`); or ``None`` when
+    ``values`` does not describe a regular axis.
 
     A coordinate stored in float32 (e.g. read from a netCDF file) is quantised to an ulp of its
     magnitude, about 1e-5 degrees at the size of the Earth, so its steps are uniform only to
@@ -184,6 +346,15 @@ def _regular_axis(values: np.ndarray) -> Optional[tuple]:
     precision was taken into account, so an axis that used to be detected still is, with the very
     same gridspec. An axis that neither cleans up nor snaps onto a simple fraction nor meets it
     is not a regular axis.
+
+    A float64 axis which meets that strict bar is still offered to :func:`_snapped_axis`, with the
+    float32 ulp as its drift bar: an axis whose steps are uniform but which carries the residue of
+    a coarser precision — a 1/30 degree axis quantised once in float32 and handed on as float64
+    steps by 0.03333333329999... and ends 1e-7 of a degree away from the lattice, which a gridspec
+    would otherwise carry as noise forever — is tidied onto the lattice of the fraction it means
+    to step by. The tidied axis has to describe the points as well as the raw one does, so a
+    genuine float64 lattice only sees the 12-decimal rounding of its own values, and an axis which
+    snaps onto no fraction, or only onto a lattice its points do not follow, keeps its raw ones.
     """
     steps = np.diff(values)
     step = float(np.mean(steps))
@@ -199,15 +370,23 @@ def _regular_axis(values: np.ndarray) -> Optional[tuple]:
         step64 = float(np.mean(np.diff(values.astype(np.float64))))
         cleaned = (_round6(step64), _round6(low), _round6(high))
         if _reproduces_axis(values, *cleaned):
-            return cleaned
+            return (*cleaned, None)
         snapped = _snapped_axis(values, step64)
         if snapped is not None:
             return snapped
 
+        if not strict:
+            return None
+        return step, low, high, None
+
     if not strict:
         return None
 
-    return step, low, high
+    tidied = _snapped_axis(values, step, atol=_axis_atol(values, np.finfo(np.float32).eps))
+    if tidied is not None:
+        return tidied
+
+    return step, low, high, None
 
 
 def regular_ll_grid_spec(lats: Any, lons: Any) -> Optional[dict]:
@@ -225,12 +404,32 @@ def regular_ll_grid_spec(lats: Any, lons: Any) -> Optional[dict]:
     dict or None
         The gridspec as a dict, or ``None`` if ``lats``/``lons`` do not
         describe a regular latitude-longitude grid.
+
+    Notes
+    -----
+    A longitude axis whose last point repeats its first one as the meridian
+    360 degrees east of it (a grid which holds both edges of the globe, and
+    closes the circle by repeating Greenwich as -180) is read with that last
+    point as the eastern edge, see :func:`_inclusive_east_edge`; the eckit
+    grid of the spec then counts the edge as the first meridian again and has
+    one fewer longitude than the axis has points. :func:`lon_axis_wraps` tells
+    a caller which axis that is, and holds for ascending axes only: a
+    descending wrapped axis fits no regular grid of this reading at all.
+
+    An axis which runs westward from its first point, or southward, is stated
+    as it is scanned: the spec carries the matching ``"order"`` and eckit
+    numbers its points with the longitudes descending (``i-j-``, ``i-j+``),
+    where the default ``i+j-`` scans them eastward from the western edge.
     """
     lats = np.asarray(lats)
     lons = np.asarray(lons)
 
     if len(lats) < 2 or len(lons) < 2:
         return None
+
+    # a grid holding both edges of the globe repeats its first meridian as its last
+    # longitude: read that column as the eastern edge of the axis, keeping its point count
+    lons = _inclusive_east_edge(lons)
 
     # the increment of each axis is the average of all its steps, which smooths out the
     # per-step floating-point noise a single step (e.g. the first) can carry; see
@@ -247,8 +446,8 @@ def regular_ll_grid_spec(lats: Any, lons: Any) -> Optional[dict]:
     if not _within_bounds(lats, (-90.0, 90.0)):
         return None
 
-    dlat_step, south, north = lat_fit
-    dlon_step, west, east = lon_fit
+    dlat_step, south, north, lat_unit = lat_fit
+    dlon_step, west, east, lon_unit = lon_fit
     dlat = abs(dlat_step)
     dlon = abs(dlon_step)
 
@@ -257,16 +456,29 @@ def regular_ll_grid_spec(lats: Any, lons: Any) -> Optional[dict]:
         "area": [north, west, south, east],
     }
 
-    if dlat_step > 0:
-        spec["order"] = "i+j+"
+    if dlat_step > 0 or dlon_step < 0:
+        # eckit scans its default grid ("i+j-") north to south with every row run
+        # west to east: state the order whenever the data runs the other way about
+        # either axis, so that the points of the eckit grid number the values in
+        # the order the data holds them (i scans the longitudes and j the latitudes,
+        # each with the direction its sign names)
+        spec["order"] = f"i{'-' if dlon_step < 0 else '+'}j{'+' if dlat_step > 0 else '-'}"
 
     # the offset of the corners from the default (0, 0) reference is only snapped to 0
     # when it really is 0: snapping a small but genuine residual, a few ulps of the
     # coordinate, would move the lattice off the corner, which is enough for eckit to
     # drop a line of points. The cleaned corners of a float32 axis are on the lattice to
-    # within float64 rounding, so they still end up with no "reference"
-    lon_offset = _offset(west, dlon)
-    lat_offset = _offset(north, dlat)
+    # within float64 rounding, so they still end up with no "reference". An axis snapped
+    # onto a simple fraction takes its offset modulo that fraction rather than the
+    # 12-decimal increment, and re-reads it at the same 12 decimals as the corners: the
+    # rounded increment is a little short or long of the fraction, and over the thousand
+    # steps from the meridian that residue grows past the last digit of the reference
+    lon_offset = _offset(west, lon_unit or dlon)
+    lat_offset = _offset(north, lat_unit or dlat)
+    if lon_unit is not None:
+        lon_offset = _round12(lon_offset)
+    if lat_unit is not None:
+        lat_offset = _round12(lat_offset)
     if lon_offset or lat_offset:
         spec["reference"] = [lon_offset, lat_offset]
 
@@ -328,6 +540,42 @@ def _proj_string(value: Any) -> Optional[str]:
     return None
 
 
+def cf_mapping_attributes(mapping: Any) -> Any:
+    """The CF grid mapping attributes, as pyproj's :meth:`~pyproj.CRS.from_cf` can read them.
+
+    Parameters
+    ----------
+    mapping : Any
+        The CF grid mapping attributes of a variable, or anything else.
+
+    Returns
+    -------
+    Any
+        ``mapping``, or a copy of it with the one attribute pyproj still asks for
+        but current CF files omit: ``polar_stereographic`` is the mapping CF 1.8
+        spelled with the deprecated ``straight_vertical_longitude_from_pole``, and
+        pyproj only reads that name, while CF 1.9 and later spell the same meridian
+        ``longitude_of_projection_origin``. A file using the modern name alone is
+        given the value a second time under the old one, which is exactly what the
+        CF tables say the two attributes mean; a file holding both, or neither, is
+        handed over untouched, as anything else.
+
+    Notes
+    -----
+    Only the attributes of a dict are fixed up; anything else is returned as it is.
+    """
+    if not isinstance(mapping, dict):
+        return mapping
+
+    if mapping.get("grid_mapping_name") != "polar_stereographic":
+        return mapping
+
+    if "straight_vertical_longitude_from_pole" in mapping or "longitude_of_projection_origin" not in mapping:
+        return mapping
+
+    return dict(mapping, straight_vertical_longitude_from_pole=mapping["longitude_of_projection_origin"])
+
+
 def _proj_string_from_wkt(value: Any) -> Optional[str]:
     """The PROJ definition of a CF ``crs_wkt`` attribute, read with pyproj, or ``None``.
 
@@ -355,6 +603,49 @@ def _proj_string_from_wkt(value: Any) -> Optional[str]:
         return None
 
 
+def _proj_string_from_crs(value: Any) -> Optional[str]:
+    """The PROJ definition pyproj makes of ``value``, any CRS description it can read, or ``None``.
+
+    A definition string is normalised through pyproj so that it holds the projection
+    parameters eckit's PROJ can parse: a file which writes its sphere as a matching
+    ``+a``/``+b`` pair, say, is read back with the single ``+R`` PROJ expects. A
+    string pyproj makes nothing of yields ``None``, which leaves a grid no PROJ
+    description to build a gridspec from.
+    """
+    crs = _proj_string(value)
+    if crs is None:
+        return None
+
+    try:
+        from pyproj import CRS
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return _proj_string(CRS(crs).to_proj4())
+    except Exception:
+        return None
+
+
+def _proj_string_from_cf(mapping: dict) -> Optional[str]:
+    """The PROJ definition of a CF grid mapping, assembled by pyproj from its attributes, or ``None``.
+
+    pyproj reads the projection of a mapping which spells its parameters as CF
+    attributes (an :func:`ellipsoid <pyproj.CRS.from_cf>`-compatible
+    ``grid_mapping_name`` and its parameters); a mapping whose description it
+    cannot make a CRS of (a projection without the parameters pyproj needs, a
+    mapping name it does not know) yields ``None``, which is the signal to keep
+    the grid's unstructured treatment.
+    """
+    try:
+        from pyproj import CRS
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return _proj_string(CRS.from_cf(cf_mapping_attributes(mapping)).to_proj4())
+    except Exception:
+        return None
+
+
 def proj_projection(mapping: Any) -> Optional[dict]:
     """Build the eckit-geo PROJ projection of a CF grid mapping.
 
@@ -362,7 +653,8 @@ def proj_projection(mapping: Any) -> Optional[dict]:
     ----------
     mapping : Any
         The CF grid mapping attributes of the variable, e.g. the attributes
-        of its ``grid_mapping`` variable.
+        of its ``grid_mapping`` variable, or a plain PROJ definition string
+        (as a rioxarray ``crs`` attribute holds one).
 
     Returns
     -------
@@ -372,14 +664,23 @@ def proj_projection(mapping: Any) -> Optional[dict]:
 
     Notes
     -----
-    The definition is read from the CF ``proj4_params`` attribute and, when
-    that is absent, from ``crs_wkt`` translated with pyproj. Nothing is
-    assembled from the individual projection attributes (a centre latitude,
-    an ellipsoid, ...): a PROJ string that merely looks right would describe a
-    grid no point of the file confirms, and no gridspec at all, which is what
-    detection falls back to, is the safer answer. A
+    The definition is read from the CF ``proj4_params`` attribute, then from
+    ``crs_wkt`` and ``proj4_string`` translated with pyproj, and, when the
+    mapping holds none of those, assembled from its individual CF attributes
+    with :func:`pyproj.CRS.from_cf` (through :func:`cf_mapping_attributes`,
+    which gives pyproj the attribute names it still reads). A mapping pyproj
+    cannot make a CRS of yields ``None``, as detection has nothing to check
+    the grid's points against then; the point check of
+    :meth:`~.grid.UnstructuredGrid._projected_xy_grid_spec` is what vetoes a
+    definition which disagrees with the data, whatever it was read from. A
     ``rotated_latitude_longitude`` mapping is left to :func:`rotation_projection`.
     """
+    if isinstance(mapping, str):
+        source = _proj_string_from_crs(mapping)
+        if source is None:
+            return None
+        return {"type": "proj", "source": source}
+
     if not isinstance(mapping, dict):
         return None
 
@@ -389,6 +690,10 @@ def proj_projection(mapping: Any) -> Optional[dict]:
     source = _proj_string(mapping.get("proj4_params"))
     if source is None:
         source = _proj_string_from_wkt(mapping.get("crs_wkt"))
+    if source is None:
+        source = _proj_string(mapping.get("proj4_string"))
+    if source is None:
+        source = _proj_string_from_cf(mapping)
     if source is None:
         return None
 
@@ -424,7 +729,10 @@ def regular_xy_grid_spec(x: Any, y: Any, projection: Any) -> Optional[dict]:
     lat/lon grid uses, so a single precision axis is cleaned the same way. Its
     tolerance is a few ulps of the coordinate, which for coordinates in metres
     is a couple of metres rather than the hundred-thousandths of a degree it
-    means for latitudes and longitudes.
+    means for latitudes and longitudes. The axes are expected in the metres of
+    the plane, as :func:`projection_plane_scale` turns the values a file holds
+    into; a caller which fits them in another unit would state a spec in that
+    unit, which the eckit grid of the ``projection`` reads as metres.
     """
     x = np.asarray(x)
     y = np.asarray(y)
@@ -440,10 +748,98 @@ def regular_xy_grid_spec(x: Any, y: Any, projection: Any) -> Optional[dict]:
 
     return {
         "type": "regular_xy",
-        "x": _xy_range(*x_fit),
-        "y": _xy_range(*y_fit),
+        "x": _xy_range(*x_fit[:3]),
+        "y": _xy_range(*y_fit[:3]),
         "projection": projection,
     }
+
+
+# the coordinate units which name a length, and the metres in one of them. CF
+# projection coordinates are in metres; files which spell them in kilometres (the
+# NDFD samples, the OSI SAF sea ice grids) are metred with this table. A unit it
+# does not name is taken as the plane's metre, the way an unrecognised unit has
+# always been read: nothing is invented from a guess, and the point check of
+# :meth:`~.grid.UnstructuredGrid._projected_xy_grid_spec` has the last word
+_UNITS_TO_METRES = {
+    "": 1.0,
+    "m": 1.0,
+    "meter": 1.0,
+    "meters": 1.0,
+    "metre": 1.0,
+    "metres": 1.0,
+    "km": 1000.0,
+    "kilometer": 1000.0,
+    "kilometers": 1000.0,
+    "kilometre": 1000.0,
+    "kilometres": 1000.0,
+}
+
+# the coordinate units which name an angle; the angular projection coordinates of
+# a geostationary grid are the scanning angles of the instrument, in radians (CF
+# 1.9 and later under the projection_x/y_angular_coordinate standard names, the
+# older files under projection_x/y_coordinate with the radian units CF 1.9 found
+# they never fitted). Microradians, the unit some GOES products write, are the
+# same angles a millionth of a radian at a time
+_UNITS_TO_RADIANS = {
+    "rad": 1.0,
+    "radian": 1.0,
+    "radians": 1.0,
+    "microradian": 1e-6,
+    "microradians": 1e-6,
+}
+
+# the CF standard names of the angular projection coordinates, which are radians
+# even when the file leaves their units unstated
+_ANGULAR_COORDINATE_NAMES = ("projection_x_angular_coordinate", "projection_y_angular_coordinate")
+
+
+def projection_plane_scale(attributes: Any, mapping: Any) -> Optional[float]:
+    """The factor which turns projection coordinate values into the metres of the plane.
+
+    Parameters
+    ----------
+    attributes : Any
+        The CF attributes of the coordinate: its ``units`` and ``standard_name``
+        say what its values are.
+    mapping : Any
+        The CF grid mapping attributes of the variable, which supply the
+        ``perspective_point_height`` an angular coordinate is scaled by.
+
+    Returns
+    -------
+    float or None
+        The factor to multiply the values by. Angles are scaled by the height of
+        the perspective point, the way PROJ's geostationary projection defines
+        its plane: an angular coordinate under a mapping which holds no usable
+        height yields ``None``, as there is nothing to turn the angles into
+        lengths with. A length unit is scaled by its table entry, and anything
+        else — a plane coordinate in metres, or in units this function does not
+        name — by one.
+    """
+    attrs = attributes if isinstance(attributes, dict) else getattr(attributes, "attrs", {}) or {}
+    standard_name = str(attrs.get("standard_name", "")).strip().lower()
+    units = str(attrs.get("units", "")).strip().lower()
+
+    if units in _UNITS_TO_RADIANS:
+        angle = _UNITS_TO_RADIANS[units]
+    elif not units and standard_name in _ANGULAR_COORDINATE_NAMES:
+        # CF states the angular coordinates in radians; a file leaving the units
+        # off still means them
+        angle = 1.0
+    else:
+        angle = None
+
+    if angle is not None:
+        height = mapping.get("perspective_point_height") if isinstance(mapping, dict) else None
+        try:
+            height = float(height)
+        except (TypeError, ValueError):
+            return None
+        if not np.isfinite(height) or height <= 0.0:
+            return None
+        return angle * height
+
+    return _UNITS_TO_METRES.get(units, 1.0)
 
 
 def _unique_in_order(values: np.ndarray) -> np.ndarray:
