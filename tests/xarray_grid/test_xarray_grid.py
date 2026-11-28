@@ -321,6 +321,309 @@ def test_xarray_grid_netcdf_ll_twelfths():
 @pytest.mark.long_test
 @pytest.mark.download
 @pytest.mark.timeout(90)
+def test_xarray_grid_netcdf_ll_thirtieths_wrapped():
+    # a 1/30 degree float64 grid over the whole globe whose steps were quantised
+    # once in single precision, and whose longitude axis holds both edges: its
+    # last column repeats its first meridian, read as the eastern edge (see
+    # _inclusive_east_edge), and the residue of the quantisation is tidied onto
+    # the 1/30 lattice (see _regular_axis)
+    path = get_test_data("lai_subarea_latlon_1_per_30_jminus.nc", subfolder="xr")
+    ds = xr.open_dataset(path)
+
+    lat_num, lon_num = 2400, 10801
+
+    variables = get_variables(ds)
+    assert len(variables) == 3
+
+    for v in variables:
+        # the detected gridspec carries the tidied increment and the inclusive
+        # east edge, and no reference: the corners sit on the 1/30 lattice
+        spec = v.xr_grid.grid_spec
+        assert spec["grid"] == pytest.approx([0.033333333333, 0.033333333333], abs=1e-12)
+        assert spec["area"] == pytest.approx([39.966666666667, -180.0, -40.0, 180.0], abs=1e-9)
+        assert "order" not in spec  # the default, north to south latitude order
+        assert "reference" not in spec
+
+        ek_grid = v.ek_grid
+        assert ek_grid.type == "regular_ll"
+        # eckit counts a full turn of the globe as its 360/dlon distinct
+        # meridians, leaving the repeated edge column out of the grid
+        assert ek_grid.shape == (lat_num, round(360 / 0.033333333333))
+
+    v = variables[0]
+    ek_grid = v.ek_grid
+    assert v.xr_grid.variable_dims == ("lat", "lon")
+    # the loader records, on the variable too, the column the grid left out, so
+    # that the regridder can cut the values to the number of the grid's points
+    assert v.repeated_lon_dim == "lon"
+    lat, lon = v.xr_grid.latlons
+    assert lat.shape == (lat_num * lon_num,)
+
+    # the distinct meridians and parallels of the eckit grid are the file's
+    # coordinates, to within the noise of the axis (its last longitude repeats
+    # its first and is not a point of the grid)
+    assert np.allclose(ek_grid.distinct_latitudes(), ds["lat"].values, rtol=0, atol=1e-6)
+    data_lon = ds["lon"].values
+    assert abs((data_lon[-1] - data_lon[0] + 180.0) % 360.0 - 180.0) < 1e-9  # the wrap
+    dlon = (np.asarray(ek_grid.distinct_longitudes()) - data_lon[:-1] + 180.0) % 360.0 - 180.0
+    assert np.max(np.abs(dlon)) < 1e-6
+
+
+@pytest.mark.download
+@pytest.mark.timeout(90)
+def test_xarray_grid_netcdf_ll_sixtieths_off_lattice():
+    # a 1/60 degree float64 grid whose corners fall half an increment off the
+    # meridian and equator lattice: the increment and the corners are tidied
+    # onto the 1/240 lattice they share, and the offset is stated as a
+    # reference (see _snapped_axis)
+    path = get_test_data("storm_track_id_latlon_1_per_60_jminus.nc", subfolder="xr")
+    ds = xr.open_dataset(path)
+
+    lat_num, lon_num = 2400, 3600
+    variable_grid_dims = ("latitude", "longitude")
+
+    variables = get_variables(ds)
+    assert len(variables) == 1
+    v = variables[0]
+
+    spec = v.xr_grid.grid_spec
+    assert spec["grid"] == pytest.approx([0.016666666667, 0.016666666667], abs=1e-12)
+    assert spec["area"] == pytest.approx(
+        [69.991666666667, -24.991666666667, 30.008333333333, 34.991666666667], abs=1e-9
+    )
+    assert spec["order"] == "i+j+"
+    assert spec["reference"] == pytest.approx([0.008333333333, 0.008333333333], abs=1e-9)
+
+    ek_grid = v.ek_grid
+    assert ek_grid.type == "regular_ll"
+    assert ek_grid.order == "i+j+"
+    assert ek_grid.shape == (lat_num, lon_num)
+
+    # the grid built from the tidied spec sits on the file's lattice, to within
+    # the float64 noise of its coordinates
+    assert np.allclose(ek_grid.distinct_latitudes(), ds["latitude"].values, rtol=0, atol=1e-6)
+    assert np.allclose(ek_grid.distinct_longitudes(), ds["longitude"].values, rtol=0, atol=1e-6)
+
+    assert v.xr_grid.variable_dims == variable_grid_dims
+    lat, lon = v.xr_grid.latlons
+    assert lat.shape == (lat_num * lon_num,)
+    assert lon.shape == (lat_num * lon_num,)
+
+
+def _global_ll_dataset(n_extra_lon=0, as_points=False):
+    """A small synthetic global 10 degree lat/lon Dataset, optionally with a repeated last meridian.
+
+    ``n_extra_lon`` adds that many longitudes which repeat the first meridian (the
+    way a file holding both edges of the globe closes its circle, see
+    :func:`~earthkit.geo.grids.xarray.grid_spec._inclusive_east_edge`). With
+    ``as_points`` the coordinates come as the 2D fields of an unstructured scatter
+    over the values dimension, as a file which holds its grid per point writes
+    them; the extra longitudes then carry the eastern edge, +180, rather than the
+    repeated -180 of the mesh, which is the value a mesh cannot hold twice.
+    """
+    lats = 90.0 - 10.0 * np.arange(19)
+    lons = np.arange(-180.0, 180.0, 10.0)
+    if n_extra_lon:
+        lons = np.concatenate((lons, [-180.0 if not as_points else 180.0] * n_extra_lon))
+
+    if as_points:
+        lat2d, lon2d = np.meshgrid(lats, lons)
+        return xr.Dataset(
+            {"a": xr.Variable(["values"], np.arange(lat2d.size, dtype=np.float64))},
+            coords={
+                "lat2": ("values", lat2d.reshape(-1), {"standard_name": "latitude"}),
+                "lon2": ("values", lon2d.reshape(-1), {"standard_name": "longitude"}),
+            },
+        )
+
+    values = np.arange(len(lats) * len(lons), dtype=np.float64).reshape(len(lats), len(lons))
+    return xr.Dataset(
+        {"a": xr.Variable(["lat", "lon"], values)},
+        coords={"lat": lats, "lon": lons},
+    )
+
+
+def test_xarray_grid_meshed_spec_point_count_guard_falls_back(monkeypatch):
+    # a detected gridspec which builds a grid that does not hold as many points as
+    # the data does is rejected, and the grid keeps its unstructured treatment:
+    # only the longitude column which repeats the first meridian, and which the
+    # detection itself marks (see _detection), may be missing from the grid
+    ds = _global_ll_dataset()
+    (v,) = get_variables(ds)
+    assert v.ek_grid.type == "regular_ll"
+    assert v.ek_grid.shape == (19, 36)
+    assert v.repeated_lon_dim is None
+
+    # the same area on a 20 degree grid: half the latitudes, half the longitudes
+    monkeypatch.setattr(
+        "earthkit.geo.grids.xarray.grid.regular_ll_grid_spec",
+        lambda lats, lons: {"grid": [20.0, 20.0], "area": [90.0, -180.0, -90.0, 180.0]},
+    )
+
+    (v,) = get_variables(ds)
+    assert v.xr_grid.grid_spec is None
+    assert v.xr_grid.repeated_lon_dim is None
+    assert v.repeated_lon_dim is None
+    assert v.ek_grid.type == "unstructured_ll"
+
+    # the fallback points are still every point of the mesh
+    lat, lon = v.xr_grid.latlons
+    assert lat.size == 19 * 36
+    assert v.ek_grid.shape == (19 * 36,)
+
+
+def test_xarray_grid_inclusive_global_points_fall_back():
+    # a scatter of points which spans the globe to both edges, its last longitude
+    # stating the eastern meridian as +180 where its first says -180: the two are
+    # the same meridian, so the regular grid fitted to the distinct values holds
+    # fewer points than the data, and the point count guard rejects the spec (see
+    # UnstructuredGrid.grid_spec) -- the meshed reading of the same axes can drop
+    # a whole repeated column, a scatter of points cannot
+    ds = _global_ll_dataset(n_extra_lon=1, as_points=True)
+
+    (v,) = get_variables(ds)
+    assert v.xr_grid.grid_spec is None
+    assert v.repeated_lon_dim is None
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (19 * 37,)
+
+
+def _descending_global_dataset(repeat_at_tail=True):
+    """A small synthetic global Dataset scanned westward: 180 down to -180, with the first meridian repeated.
+
+    The mesh of :func:`_global_ll_dataset` turned about: 19 latitudes from pole to
+    pole by -10 degrees and one more longitude than the 36 that step once around
+    the globe, the eastermost meridian stated at the head of the axis and again at
+    its tail (there as +180, or as its twin -180, the value a mesh holds by the
+    other name). Such an axis is no wrap candidate (see
+    :func:`~earthkit.geo.grids.xarray.grid_spec._wrapped_lon_edge`).
+    """
+    lats = 90.0 - 10.0 * np.arange(19)
+    lons = np.concatenate((180.0 - 10.0 * np.arange(36), [180.0 if repeat_at_tail else -180.0]))
+    values = (1.0 + np.arange(19 * len(lons), dtype=np.float64)).reshape(19, len(lons))
+    values[:, -1] = values[:, 0]  # the repeated meridian holds the values of the first column
+
+    return xr.Dataset(
+        {"a": xr.Variable(["lat", "lon"], values)},
+        coords={"lat": lats, "lon": lons},
+    )
+
+
+@pytest.mark.parametrize("repeat_at_tail", [True, False])
+def test_xarray_grid_descending_wrapped_longitudes_fall_back(repeat_at_tail):
+    # a global mesh which closes its circle westward keeps its unstructured
+    # treatment, held one column short: the repeated first meridian sits at the
+    # tail of such an axis, where the values can be cut, so the points are the
+    # mesh without that column and the regrid handler drops it from the values
+    # too (see MeshedGrid._detection)
+    ds = _descending_global_dataset(repeat_at_tail=repeat_at_tail)
+
+    (v,) = get_variables(ds)
+    assert v.xr_grid.grid_spec is None
+    assert v.xr_grid.repeated_lon_dim == "lon"
+    assert v.repeated_lon_dim == "lon"
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (19 * 36,)
+
+    # the points are all distinct: no meridian is held twice, and they number
+    # the 36-column values the loader keeps
+    ek_lat, ek_lon = (np.asarray(value).reshape(-1) for value in v.ek_grid.to_latlons())
+    lons = ds.lon.values[:-1]
+    assert ek_lon.size == 19 * 36
+    assert np.all(ek_lon == np.tile(lons, 19))
+    assert len(np.unique(ek_lon)) == 36
+
+
+@pytest.mark.parametrize("repeat_at_tail", [True, False])
+def test_xarray_grid_descending_wrapped_longitudes_fall_back_lon_lat_stored(repeat_at_tail):
+    # the same westward mesh held the other way round: the fallback points do NOT
+    # follow the variable's dimension order, they follow the order the regrid
+    # handler flattens the values in -- the (lat, lon) the loader names as the
+    # grid dimensions of any meshed lat/lon data (adjust_variable_dim_order), the
+    # same flattening a wrapped grid's detection checks its spec's points against
+    # (see MeshedGrid._detection and MeshedGrid.latlons)
+    ds = _descending_global_dataset(repeat_at_tail=repeat_at_tail)
+    ds["a"] = ds["a"].transpose("lon", "lat")  # every value moved to another cell
+
+    (v,) = get_variables(ds)
+    assert v.xr_grid.grid_spec is None
+    assert v.xr_grid.repeated_lon_dim == "lon"
+    assert v.repeated_lon_dim == "lon"
+    assert list(v.geo_dims) == ["lat", "lon"]
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (19 * 36,)
+
+    # the points number the trimmed values exactly as the handler lays them out
+    # along geo_dims: the mesh, latitude outermost, longitude fastest, without
+    # the repeated column on either side
+    lats = ds.lat.values
+    lons = ds.lon.values[:-1]
+    lat, lon = v.xr_grid.latlons
+    assert np.all(lat == np.repeat(lats, len(lons)))
+    assert np.all(lon == np.tile(lons, len(lats)))
+    assert v.xr_grid.latlons[0].size == lats.size * lons.size
+
+    # a field whose values name their own meridian: on the point order above,
+    # every value lands on its own longitude; on the mesh in dimension order of
+    # the (lon, lat) storage, no value beyond the first row would
+    named = xr.Dataset(
+        {"a": xr.Variable(["lon", "lat"], np.tile(ds.lon.values, (19, 1)).T)},
+        coords={"lat": lats, "lon": ds.lon.values},
+    )
+    (vn,) = get_variables(named)
+    assert tuple(vn.geo_dims) == ("lat", "lon")
+    n_lat, n_lon = vn.xr_grid.latlons
+    flat = named["a"].isel(lon=slice(0, -1)).transpose("lat", "lon").values.reshape(-1)
+    assert np.all(n_lon == flat)  # the point's longitude is its value's
+    assert np.allclose(n_lat, np.repeat(lats, 36))
+
+
+def test_xarray_grid_meshed_spec_wrapped_point_order_guard(monkeypatch):
+    # a gridspec which leaves the repeated column out of its count but numbers the
+    # points in the wrong order is caught too: a wrapped axis may only become the
+    # grid whose points are the mesh of the data without that column, in the order
+    # of the data (see MeshedGrid._detection); here the honest spec is replaced by
+    # one eckit scans westward, and the detection rejects it on the points alone
+    ds = _global_ll_dataset(n_extra_lon=1)
+    (v,) = get_variables(ds)
+    assert v.ek_grid.type == "regular_ll"
+    assert v.repeated_lon_dim == "lon"
+
+    monkeypatch.setattr(
+        "earthkit.geo.grids.xarray.grid.regular_ll_grid_spec",
+        lambda lats, lons: {"grid": [10.0, 10.0], "area": [90.0, -180.0, -90.0, 180.0], "order": "i-j-"},
+    )
+
+    (v,) = get_variables(ds)
+    assert v.xr_grid.grid_spec is None
+    assert v.xr_grid.repeated_lon_dim is None
+    assert v.repeated_lon_dim is None
+    assert v.ek_grid.type == "unstructured_ll"
+
+
+def test_xarray_grid_descending_longitudes_are_detected_in_order():
+    # a regional mesh scanned westward is a regular grid: the spec states the
+    # descending scan, and the eckit grid numbers the points the way the data
+    # holds them -- every value on its own meridian
+    lats = 80.0 - 10.0 * np.arange(9)
+    lons = np.arange(180.0, -1.0, -10.0)
+    values = (1.0 + np.arange(9 * len(lons), dtype=np.float64)).reshape(9, len(lons))
+    ds = xr.Dataset({"a": xr.Variable(["lat", "lon"], values)}, coords={"lat": lats, "lon": lons})
+
+    (v,) = get_variables(ds)
+    assert v.ek_grid.type == "regular_ll"
+    assert v.xr_grid.grid_spec["order"] == "i-j-"
+    assert v.repeated_lon_dim is None
+
+    ek_lat, ek_lon = (np.asarray(value).reshape(-1) for value in v.ek_grid.to_latlons())
+    data_lat, data_lon = np.meshgrid(lats, lons, indexing="ij")
+    assert np.allclose(ek_lat, data_lat.reshape(-1))
+    assert np.allclose(ek_lon, data_lon.reshape(-1))
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
 def test_xarray_grid_laea():
     path = get_test_data("efas.nc", subfolder="xr")
     ds = xr.open_dataset(path)
@@ -1062,20 +1365,33 @@ def test_xarray_grid_projected_axes_only_irregular_x():
 
 def test_xarray_grid_projected_axes_only_without_proj_string():
     # a grid mapping carrying its projection in the CF parameters alone: pyproj
-    # computes the points from them, but there is no PROJ description to build a
-    # gridspec from, so the grid keeps its unstructured treatment
+    # turns them into a PROJ description, so the regular_xy grid is detected from
+    # the axes, the mapping and that description alike
     ds = _projected_axes_only_dataset(mapping="cf")
 
     v = get_variables(ds)[0]
 
-    assert v.xr_grid.grid_spec is None
-    assert v.ek_grid.type == "unstructured_ll"
-    assert v.ek_grid.shape == (24,)
+    spec = v.xr_grid.grid_spec
+    assert spec["type"] == "regular_xy"
+    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
+    assert spec["y"] == pytest.approx([3210000.0, 3195000.0, -5000.0])
+    # the source is the PROJ description pyproj made of the CF parameters, whose
+    # exact spelling is its own; the point checks below are what vouches for it
+    assert spec["projection"]["type"] == "proj"
+
+    assert v.ek_grid.type == "regular_xy"
+    assert v.ek_grid.shape == (4, 6)
 
     lat, lon = v.xr_grid.latlons
     ref_lat, ref_lon = (a.reshape(-1) for a in _plane_latlons(ds["x"].values, ds["y"].values))
+    assert lat.shape == (24,)
     assert np.max(np.abs(lat - ref_lat)) <= 1e-3
     assert np.max(np.abs((lon - ref_lon + 180.0) % 360.0 - 180.0)) <= 1e-3
+
+    # the eckit grid built from the spec holds the same points, in the same order
+    ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+    assert np.max(np.abs(ek_lat - lat)) <= 1e-3
+    assert np.max(np.abs((ek_lon - lon + 180.0) % 360.0 - 180.0)) <= 1e-3
 
 
 # the plane coordinates of the scattered points of _projected_scatter_dataset:

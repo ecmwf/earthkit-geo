@@ -19,6 +19,10 @@ makes and the gridspec it is answered with; they need dask and the synthetic inp
 neither MIR nor earthkit-data. The last tests regrid onto a rotated output grid without an
 out_dims argument, including the case where only the grid the backend returns dictates the
 result's dimensions; the geography-builder and stub-backend checks among them need no MIR.
+The tests at the very end regrid a global lat/lon input which holds both edges of the
+globe, its last longitude column repeating its first meridian: the handler cuts the
+repeated column out of the values, so the backend gets exactly one per point of the
+detected grid.
 
 The shared parts come from ``regrid_common``: ``requires_mir`` and ``requires_ekd`` are
 the skip marks of the sample tests, ``IN_GITHUB`` is re-exported there, and
@@ -1549,3 +1553,348 @@ def test_regrid_xarray_regional_ll_to_global_ll_changes_grid():
     # hits the whole degree up to float noise, hence the approximated spec
     (v,) = variables(r.to_dataset())
     assert v.xr_grid.grid_spec == pytest.approx({"grid": [1.0, 1.0], "area": [72.0, -25.0, 30.0, 45.0]})
+
+
+# ---------------------------------------------------------------------------------------
+# Global lat/lon grids which hold both edges of the globe: their last longitude column
+# sits on the first meridian again, and the detection reads it as the eastern edge (see
+# earthkit.geo.grids.xarray.grid_spec._inclusive_east_edge). eckit counts a full turn of
+# the globe as its 360/dlon distinct meridians, so the grid has one longitude fewer than
+# the data has columns; the regrid handler drops the repeated column from the values it
+# hands to the backend, and the backend never sees a count which cannot match the grid.
+# ---------------------------------------------------------------------------------------
+
+# The axes of the synthetic wrapped global grid: 19 latitudes from pole to pole by -10
+# degrees, and one more longitude than the 36 that step once around the globe -- the
+# last of them repeating the -180 meridian.
+WRAP_LATS = 90.0 - 10.0 * np.arange(19)
+WRAP_LONS = np.concatenate((-180.0 + 10.0 * np.arange(36), [-180.0]))
+
+# The geographical shape of the grid after the repeated column is dropped, and the
+# output grid the stub backend answers these inputs with.
+WRAP_SHAPE = (len(WRAP_LATS), len(WRAP_LONS) - 1)
+
+
+def _wrapped_lon_dataset():
+    """A small synthetic global Dataset whose last longitude column repeats the first meridian.
+
+    Returns
+    -------
+    xr.Dataset
+        The dataset, with the data variable ``a`` over ``level`` (2), ``lat`` (19) and
+        ``lon`` (37): the mesh of :data:`WRAP_LATS` and :data:`WRAP_LONS`, holding each
+        longitude column -- including the repeated one -- twice over, so that the last
+        column carries the values of the first one, as a file closing its circle does.
+    """
+    n_lon = len(WRAP_LONS)
+    data = np.arange(1.0, 2.0 * 19 * n_lon + 1.0).reshape(2, 19, n_lon)
+    data[:, :, -1] = data[:, :, 0]
+
+    return _synthetic_dataset(
+        {"level": 2, "lat": 19, "lon": n_lon},
+        {"level": np.arange(2), "lat": WRAP_LATS, "lon": WRAP_LONS},
+        data,
+    )
+
+
+def test_regrid_xarray_wrapped_lon_column_dropped_from_values():
+    """The regridder cuts the repeated longitude column out of the values it hands to the backend."""
+    from earthkit.geo.grids.xarray import variables
+
+    ds = _wrapped_lon_dataset()
+    trimmed = ds.isel(lon=slice(0, -1))  # the same grid, held without the repeated column
+
+    (v,) = variables(ds)
+    assert v.ek_grid.type == "regular_ll"
+    assert v.ek_grid.spec["area"] == [90.0, -180.0, -90.0, 180.0]  # both edges, inclusive
+    assert v.ek_grid.shape == WRAP_SHAPE  # one longitude short of the data
+    assert v.repeated_lon_dim == "lon"
+
+    wrapped_backend = _recording_backend(STUB_OUT_SPEC)
+    trimmed_backend = _recording_backend(STUB_OUT_SPEC)
+
+    wrapped = regrid(ds["a"], out_grid=STUB_OUT_GRID, backend=wrapped_backend)
+    clean = regrid(trimmed["a"], out_grid=STUB_OUT_GRID, backend=trimmed_backend)
+
+    # the backend sees one value per point of the grid, never the repeated column:
+    # every slice it gets is the trimmed slice of the data itself
+    assert [c.shape for c in wrapped_backend.calls] == [WRAP_SHAPE] * 2
+    np.testing.assert_allclose(np.stack(wrapped_backend.calls), trimmed["a"].values)
+
+    # and the result is the one the same dataset without the duplicate column gives
+    np.testing.assert_allclose(wrapped, clean)
+
+
+@requires_dask
+def test_regrid_xarray_wrapped_lon_column_dropped_from_values_lazy(in_process_scheduler):
+    """The chunked path cuts the repeated column too: its probe and its graph see the grid's shape."""
+    ds = _wrapped_lon_dataset()
+    trimmed = ds.isel(lon=slice(0, -1))
+
+    eager_backend = _recording_backend(STUB_OUT_SPEC)
+    lazy_backend = _recording_backend(STUB_OUT_SPEC)
+
+    eager = regrid(ds["a"], out_grid=STUB_OUT_GRID, backend=eager_backend)
+    lazy = regrid(ds["a"].chunk({"level": 1}), out_grid=STUB_OUT_GRID, backend=lazy_backend)
+
+    # building the graph costs the probe alone, and it is sized on the trimmed
+    # variable, exactly like the eager calls
+    assert [c.shape for c in lazy_backend.calls] == [WRAP_SHAPE]
+    assert [c.shape for c in eager_backend.calls] == [WRAP_SHAPE] * 2
+
+    _assert_lazy_like_eager(lazy, eager, STUB_OUT_SIZES)
+
+    # lazy and eager both answer with the result of the dataset without the repeat
+    clean = regrid(trimmed["a"], out_grid=STUB_OUT_GRID, backend=_recording_backend(STUB_OUT_SPEC))
+    np.testing.assert_allclose(eager, clean)
+    np.testing.assert_allclose(lazy.compute(), clean)
+
+    # and every call the computations added, one per slice, saw the grid's shape too
+    # (_assert_lazy_like_eager has computed the result once already)
+    assert len(lazy_backend.calls) >= 3
+    assert {c.shape for c in lazy_backend.calls} == {WRAP_SHAPE}
+
+
+@requires_mir
+def test_regrid_xarray_wrapped_lon_to_ll():
+    """MIR regrids the wrapped global dataset to what the same dataset without its repeated column gives.
+
+    The wrapped grid's spec states the east edge as 180 degrees, the trimmed one's as
+    170: two specs, one and the same set of points. An output area well inside them
+    interpolates identically -- provided the wrapped input reaches MIR with the 19 x 36
+    values of its grid, which it only does if the handler drops the repeated column.
+    """
+    ds = _wrapped_lon_dataset()
+    trimmed = ds.isel(lon=slice(0, -1))
+
+    out_grid = {"grid": [5, 5], "area": [80, -160, -80, 160]}
+
+    wrapped = regrid(ds["a"], out_grid=out_grid, interpolation="linear")
+    clean = regrid(trimmed["a"], out_grid=out_grid, interpolation="linear")
+
+    compare_dims(wrapped, {"level": 2, "latitude": 33, "longitude": 65}, sizes=True)
+    assert np.isfinite(wrapped.values).all()
+    np.testing.assert_allclose(wrapped.values, clean.values)
+
+
+# The same globe scanned the other way about: a westward axis which closes its
+# circle repeats its first meridian as its LAST column, where eckit's ascending
+# full-turn grid cannot reach it (see
+# earthkit.geo.grids.xarray.grid_spec.lon_axis_wraps_westward). No spec fits it,
+# and the detection hands it over as unstructured points with that repeated last
+# column dropped -- the column the regrid handler drops from the values too, so
+# the backend again sees one value per point of the grid.
+
+
+def _descending_wrapped_lon_dataset():
+    """A small synthetic global Dataset scanned westward, its last column repeating the first meridian.
+
+    Returns
+    -------
+    xr.Dataset
+        The dataset, with the data variable ``a`` over ``level`` (2), ``lat`` (19) and
+        ``lon`` (37): the longitudes from 180 down to -180, the easternmost meridian
+        stated again at the tail of the axis, and a field which holds one value at
+        each point of the globe (vanishing at the poles, where the meridians meet),
+        so that it reads the same mesh scanned whichever way about.
+    """
+    lon_values = -WRAP_LONS  # 180 down to -180: the westward twin of WRAP_LONS
+    field = np.cos(np.radians(WRAP_LATS))[:, None] * np.sin(np.radians(lon_values))[None, :]
+    data = np.broadcast_to(field[None, :, :], (2, 19, len(lon_values))).copy()
+
+    return _synthetic_dataset(
+        {"level": 2, "lat": 19, "lon": len(lon_values)},
+        {"level": np.arange(2), "lat": WRAP_LATS, "lon": lon_values},
+        data,
+    )
+
+
+def _eastward_wrapped_lon_dataset():
+    """The same points as :func:`_descending_wrapped_lon_dataset`, scanned eastward.
+
+    Returns
+    -------
+    xr.Dataset
+        The dataset, with the data variable ``a`` over ``level`` (2), ``lat`` (19)
+        and ``lon`` (37): the ascending mesh of :data:`WRAP_LATS` and
+        :data:`WRAP_LONS`, the same field as the westward scan holds at the same
+        points. Its wrapped longitude axis is detected as a regular grid, whose
+        points are the mesh without the repeated column: the reference the
+        unstructured fallback of the westward scan is checked against.
+    """
+    field = np.cos(np.radians(WRAP_LATS))[:, None] * np.sin(np.radians(WRAP_LONS))[None, :]
+
+    return _synthetic_dataset(
+        {"level": 2, "lat": 19, "lon": len(WRAP_LONS)},
+        {"level": np.arange(2), "lat": WRAP_LATS, "lon": WRAP_LONS},
+        np.broadcast_to(field[None, :, :], (2, 19, len(WRAP_LONS))).copy(),
+    )
+
+
+def test_regrid_xarray_descending_wrapped_lon_column_dropped_from_values():
+    """The fallback cuts the repeated column out of the values on the unstructured path too."""
+    from earthkit.geo.grids.xarray import variables
+
+    ds = _descending_wrapped_lon_dataset()
+    trimmed = ds.isel(lon=slice(0, -1))  # the same mesh, held without the repeated column
+
+    (v,) = variables(ds)
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (int(np.prod(WRAP_SHAPE)),)  # one longitude short of the data
+    assert v.repeated_lon_dim == "lon"
+
+    backend = _recording_backend(STUB_OUT_SPEC)
+    regrid(ds["a"], out_grid=STUB_OUT_GRID, backend=backend)
+
+    # every slice the backend sees is the trimmed slice of the data: the points of
+    # the unstructured grid and the values number the same columns, in the same order
+    assert [c.shape for c in backend.calls] == [WRAP_SHAPE] * 2
+    np.testing.assert_allclose(np.stack(backend.calls), trimmed["a"].values)
+
+
+@requires_mir
+def test_regrid_xarray_descending_wrapped_lon_to_ll():
+    """MIR regrids the westward-scan global dataset to what the eastward scan of the same points gives.
+
+    The two datasets mesh out one and the same set of points, scanned about: the
+    westward one reaches MIR as unstructured points without its repeated column,
+    the eastward one as a regular grid whose spec leaves the eastern edge out.
+    Linear interpolation from the same points answers the same to within the
+    floating-point noise of the two paths' fields -- and an input whose values
+    were numbered onto the wrong meridians, the order reversed, would not.
+    """
+    ds = _descending_wrapped_lon_dataset()
+    east = _eastward_wrapped_lon_dataset()
+
+    out_grid = {"grid": [5, 5], "area": [80, -160, -80, 160]}
+
+    westward = regrid(ds["a"], out_grid=out_grid, interpolation="linear")
+    eastward = regrid(east["a"], out_grid=out_grid, interpolation="linear")
+
+    compare_dims(westward, {"level": 2, "latitude": 33, "longitude": 65}, sizes=True)
+    assert np.isfinite(westward.values).all()
+    np.testing.assert_allclose(westward.values, eastward.values, atol=1e-12)
+
+
+def _lon_lat_stored(ds):
+    """A copy of a small test dataset with its variable ``a`` stored ``(lon, lat)``.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        The dataset, with ``a`` over ``level``, ``lat`` and ``lon``.
+
+    Returns
+    -------
+    xr.Dataset
+        The copy, whose ``a`` holds the same values with its two grid
+        dimensions the other way round.
+    """
+    out = ds.copy()
+    out["a"] = ds["a"].transpose("level", "lon", "lat")
+    return out
+
+
+@requires_mir
+@pytest.mark.parametrize("interpolation", ["nearest-neighbour", "linear"])
+def test_regrid_xarray_descending_wrapped_lon_dim_order(interpolation):
+    """MIR answers the same whichever way round the westward-wrapped mesh is stored.
+
+    The regrid handler flattens the values along the grid dimensions the loader
+    names for the variable — ``(lat, lon)``, whichever order the data holds — so
+    the unstructured fallback must number its points in that order too: a mesh
+    numbered in the ``(lon, lat)`` storage order would put every value of the
+    transposed field on another point than its own. Both storages must equal the
+    eastward scan of the same points, as :func:`_eastward_wrapped_lon_dataset`
+    gives it (see test_regrid_xarray_descending_wrapped_lon_to_ll). The output
+    sits on the input's own lattice, where both paths' nearest neighbour is the
+    coincident point and the answer cannot depend on which structure MIR looked
+    it up in.
+    """
+    ds = _descending_wrapped_lon_dataset()
+    east = _eastward_wrapped_lon_dataset()
+
+    out_grid = {"grid": [10, 10], "area": [80, -160, -80, 160]}
+
+    lat_lon = regrid(ds["a"], out_grid=out_grid, interpolation=interpolation)
+    lon_lat = regrid(_lon_lat_stored(ds)["a"], out_grid=out_grid, interpolation=interpolation)
+    eastward = regrid(east["a"], out_grid=out_grid, interpolation=interpolation)
+
+    compare_dims(lon_lat, {"level": 2, "latitude": 19, "longitude": 33}, sizes=True)
+    assert np.isfinite(lon_lat.values).all()
+
+    # not just close: the two storages reach the backend as one and the same
+    # value order, so the answers are identical
+    np.testing.assert_allclose(lon_lat.transpose(*lat_lon.dims).values, lat_lon.values)
+    np.testing.assert_allclose(lat_lon.transpose(*eastward.dims).values, eastward.values, atol=1e-12)
+
+
+@requires_mir
+@requires_dask
+def test_regrid_xarray_descending_wrapped_lon_dim_order_lazy(in_process_scheduler):
+    """The chunked path gives the transposed wrapped mesh the eager answer too.
+
+    The handler's dask probe sizes its dummy slice on the trimmed variable,
+    along the ``(lat, lon)`` dimensions the loader names, and the graph then
+    hands the backend the same trimmed flattening as the eager path: a
+    ``(lon, lat)`` chunked variable regrids like its transpose.
+    """
+    ds = _descending_wrapped_lon_dataset()
+    chunked = _lon_lat_stored(ds).copy()
+    chunked["a"] = chunked["a"].chunk({"level": 1, "lon": 12})
+    assert chunked["a"].chunks is not None
+
+    out_grid = {"grid": [5, 5], "area": [80, -160, -80, 160]}
+
+    eager = regrid(ds["a"], out_grid=out_grid, interpolation="linear")
+    lazy = regrid(chunked["a"], out_grid=out_grid, interpolation="linear")
+
+    computed = lazy.compute()
+    assert np.isfinite(computed.values).all()
+    np.testing.assert_allclose(computed.transpose(*eager.dims).values, eager.values, atol=1e-12)
+
+
+@requires_mir
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(300)
+def test_regrid_xarray_lai_wrapped_lon_to_ll(monkeypatch):
+    """The 1/30 degree wrapped LAI subarea regrids through MIR with the repeated column dropped.
+
+    The file holds both edges of the globe: its 10801 longitudes end on the -180
+    meridian they start from, and the detected grid counts 2400 x 10800 points (see
+    test_xarray_grid_netcdf_ll_thirtieths_wrapped in tests/xarray_grid). The spy on
+    :meth:`MirBackend.regrid` shows the handler feeding MIR exactly the number of
+    values the grid has, and the output over a regional area is real LAI: finite
+    and within the range of the input.
+    """
+    from earthkit.geo.grids._regrid.backends.mir import MirBackend
+
+    da = _open_xr("lai_subarea_latlon_1_per_30_jminus.nc")["LAI"]
+    assert da.shape == (1, 2400, 10801)  # one time slice of the 2400 x 10801 mesh
+
+    sizes = []
+    mir_regrid = MirBackend.regrid
+
+    def spy(self, data, *args, **kwargs):
+        sizes.append(int(np.asarray(data).size))
+        return mir_regrid(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(MirBackend, "regrid", spy)
+
+    out_grid = {"grid": [1, 1], "area": [40, 0, -40, 60]}
+    r = regrid(da, out_grid=out_grid, backend="mir")
+
+    # one call, on one value per point of the 2400 x 10800 input grid
+    assert sizes == [2400 * 10800]
+
+    assert list(r.dims) == ["time", "latitude", "longitude"]
+    values = r.to_numpy()
+
+    # points outside the input's area may carry no value (the input ends a third of a
+    # degree short of the requested 40 N), but every value that is there is a blend of
+    # the input values, and cannot leave their range
+    finite = values[np.isfinite(values)]
+    assert finite.size > 0
+    lo, hi = float(np.nanmin(da.to_numpy())), float(np.nanmax(da.to_numpy()))
+    assert lo <= finite.min() and finite.max() <= hi

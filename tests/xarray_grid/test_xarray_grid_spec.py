@@ -529,6 +529,192 @@ def test_meshed_grid_spec_float32_global_poles_within_noise(end, ascending):
     assert eckit_grid.shape == (nlat, nlon)
 
 
+def test_meshed_grid_spec_wrapped_longitudes():
+    # a grid holding both edges of the globe repeats its first meridian as its last
+    # longitude: -180 as the edge 360 degrees east of itself. The repeated point is
+    # read as that edge, so the axis stays regular and the spec carries east = 180
+    inc = 10.0
+    nlon = 37  # one more longitude than the 36 steps across the globe
+    north, dlat = 10.0, -1.0
+
+    lon_values = np.concatenate((-180.0 + inc * np.arange(nlon - 1), [-180.0]))
+    lat_values = north + dlat * np.arange(5)
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert spec["grid"] == [inc, abs(dlat)]  # eckit spells the increment [dlon, dlat]
+    assert spec["area"] == [north, -180.0, north + dlat * 4, 180.0]
+    assert "order" not in spec  # latitudes descending, longitudes ascending: the default scan
+
+    # the grid records the column its spec leaves out, so that the values can be
+    # cut the same way the grid is (see MeshedGrid.repeated_lon_dim)
+    assert grid.repeated_lon_dim == "longitude"
+
+    # eckit counts a full turn of the globe as its 360/inc distinct meridians,
+    # leaving the repeated edge column out of the grid it builds; the columns it
+    # keeps are the columns of the data, in the order the data holds them, which
+    # the detection checks point by point and not only by count (see
+    # MeshedGrid._detection)
+    eckit_grid = eckit_geo.Grid(spec)
+    assert eckit_grid.type == "regular_ll"
+    assert eckit_grid.shape == (5, int(360 / inc))
+    assert np.allclose(np.asarray(eckit_grid.distinct_longitudes()), -180.0 + inc * np.arange(36))
+    assert np.allclose(np.asarray(eckit_grid.distinct_latitudes()), lat_values)
+
+
+@pytest.mark.parametrize("repeated", [180.0, -180.0])
+def test_meshed_grid_spec_wrapped_longitudes_descending_falls_back(repeated):
+    # an axis which closes its circle westward, [180, 170, ..., -170] with the
+    # easternmost meridian again at its tail (+180, or the same meridian under
+    # its other name -180), is no wrap candidate: eckit holds a full turn as the
+    # meridians from the west edge to one step short of the east one, and
+    # scanning them westward it leaves the HEAD column out rather than the
+    # repeated tail; a spec would then number the values onto meridians which
+    # are not their own. The detection keeps its hands off the spec but reads
+    # the mesh as points without that repeated last column, the same column the
+    # regrid handler cuts from the values (see MeshedGrid._detection)
+    inc = 10.0
+    nlon = 37
+    lon_values = np.concatenate((180.0 - inc * np.arange(nlon - 1), [repeated]))
+    lat_values = 10.0 - 1.0 * np.arange(5)
+
+    grid = _meshed_grid(lat_values, lon_values)
+    assert grid.grid_spec is None
+    assert grid.repeated_lon_dim == "longitude"
+
+    # the unstructured points are the mesh with its last column dropped, so they
+    # are all distinct and they number the cut values
+    lat, lon = grid.latlons
+    assert lon.size == lat.size == 5 * (nlon - 1)
+    assert np.all(lon == np.tile(lon_values[:-1], 5))
+    assert len(np.unique(lon)) == nlon - 1
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+def test_meshed_grid_spec_descending_longitudes(ascending):
+    # a regional longitude axis which runs westward from its first point is stated
+    # as it scans: the order of the spec makes eckit iterate the i index downward,
+    # so that its points number the values in the order of the data rather than
+    # the other way about the globe
+    inc = 10.0
+    lon_values = np.arange(180.0, -inc, -inc)  # 180 down to 0, nineteen columns
+    lat_values = 10.0 - inc * np.arange(3)
+    if ascending:
+        lat_values = lat_values[::-1]
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert spec["grid"] == [inc, inc]
+    assert spec["area"] == [float(np.max(lat_values)), 0.0, float(np.min(lat_values)), 180.0]
+    assert spec["order"] == ("i-j+" if ascending else "i-j-")
+
+    # the points of the eckit grid, in the order eckit iterates them, are the mesh
+    # of the axes in the row-major order of the data: a value read by this spec
+    # sits on its own meridian
+    eckit_grid = eckit_geo.Grid(spec)
+    ek_lat, ek_lon = (np.asarray(value).reshape(-1) for value in eckit_grid.to_latlons())
+    data_lat, data_lon = np.meshgrid(lat_values, lon_values, indexing="ij")
+    assert ek_lat.shape == ek_lon.shape == data_lat.reshape(-1).shape
+    assert np.allclose(ek_lat, data_lat.reshape(-1))
+    assert np.allclose(ek_lon, data_lon.reshape(-1))
+
+
+def test_meshed_grid_spec_wrapped_longitudes_rejects_non_wrap():
+    # a last longitude which is not the first meridian again leaves the axis
+    # irregular: only the repeat of the first meridian is read as the east edge
+    inc = 10.0
+    lat_values = 10.0 - 1.0 * np.arange(5)
+    lon_values = np.concatenate((-180.0 + inc * np.arange(36), [-179.9]))
+
+    grid = _meshed_grid(lat_values, lon_values)
+    assert grid.grid_spec is None
+    assert grid.repeated_lon_dim is None
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+def test_meshed_grid_spec_float64_simple_fraction_noise(ascending):
+    # a float64 axis stepped by the float32 of a simple fraction, the legacy of a
+    # grid quantised once in single precision and handed on in double (see the LAI
+    # sample): its uniform steps sit 3e-10 of a degree off the fraction, so the
+    # axis is regular but drifts some 1e-8 from its lattice over a run of points.
+    # The strict bar is met, and the float32 ulp drift bar lets the fraction's
+    # lattice tidy the increment and the corners of the spec
+    unit = float(np.float32(1 / 30))
+    npts = 25
+    lat_values = 39.96666670670868 - unit * np.arange(npts)
+    lon_values = -180.0 + unit * np.arange(31)
+    if ascending:
+        lat_values = lat_values[::-1]
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert spec["grid"] == pytest.approx([0.033333333333, 0.033333333333], abs=1e-12)
+    assert spec["area"] == pytest.approx([39.966666666667, -180.0, 39.166666666667, -179.0], abs=1e-11)
+    assert "reference" not in spec  # the corners sit on the 1/30 lattice
+    if ascending:
+        assert spec["order"] == "i+j+"
+    else:
+        assert "order" not in spec
+
+    # the tidied grid still describes the file's points: the noise it absorbs is
+    # the drift of the axis, at most a few hundred ulps of a float32
+    eckit_grid = eckit_geo.Grid(spec)
+    assert eckit_grid.shape == (npts, 31)
+    assert np.allclose(eckit_grid.distinct_latitudes(), sorted(lat_values, reverse=not ascending), atol=1e-6)
+    assert np.allclose(eckit_grid.distinct_longitudes(), lon_values, atol=1e-6)
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+def test_meshed_grid_spec_float64_off_lattice_noise(ascending):
+    # a float64 axis stepped by 1/60 whose corners fall between the marks of the
+    # fraction, half a step off the meridian lattice (as in the storm track
+    # sample), is tidied onto the 1/240 lattice its corners share: the spec keeps
+    # the 12-decimal increment and states the half-step offset as a reference
+    noise = 1e-14 * np.sin(np.arange(25))
+    lat_values = 30.008333333333334 + np.arange(25) / 60.0 + noise
+    lon_values = -24.991666666666667 + np.arange(31) / 60.0 + 1e-14 * np.cos(np.arange(31))
+    if not ascending:
+        lat_values = lat_values[::-1]
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert spec["grid"] == pytest.approx([0.016666666667, 0.016666666667], abs=1e-12)
+    assert spec["area"] == pytest.approx(
+        [30.408333333333, -24.991666666667, 30.008333333333, -24.491666666667], abs=1e-11
+    )
+    assert spec["reference"] == pytest.approx([0.008333333333, 0.008333333333], abs=1e-11)
+    if ascending:
+        assert spec["order"] == "i+j+"
+    else:
+        assert "order" not in spec
+
+    eckit_grid = eckit_geo.Grid(spec)
+    assert eckit_grid.shape == (25, 31)
+    assert np.allclose(eckit_grid.distinct_latitudes(), sorted(lat_values, reverse=not ascending), atol=1e-6)
+    assert np.allclose(eckit_grid.distinct_longitudes(), lon_values, atol=1e-6)
+
+
+def test_meshed_grid_spec_float64_clean_increments_untouched():
+    # a float64 axis already carried at clean increments is left exactly as it is:
+    # the tidying of a noisy axis changes nothing for one that needs none
+    inc = 0.25
+    lat_values = 10.0 - inc * np.arange(4)
+    lon_values = 20.0 + inc * np.arange(4)
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert spec == {"grid": [inc, inc], "area": [10.0, 20.0, 9.25, 20.75]}
+
+
 def test_meshed_grid_spec_specific_area():
     north, west, south, east = 73, -27, 33, 45
     inc = 4
@@ -2125,12 +2311,20 @@ def test_mesh_projection_grid_spec_projected_metadata_mismatch():
 
 def test_mesh_projection_grid_spec_projected_without_proj_string():
     # a mapping holding its projection in the CF parameters only, with neither
-    # proj4_params nor crs_wkt: the points are computable, but there is nothing
-    # a gridspec can be built from, so the grid falls back to unstructured
+    # proj4_params nor crs_wkt: pyproj makes a PROJ description of them, and the
+    # regular_xy spec is built from that
     grid = _mesh_projected_grid(X_VALUES, Y_VALUES, mapping=LAEA_CF)
+    spec = grid.grid_spec
 
-    assert grid.grid_spec is None
-    assert grid.grid_type == "unstructured"
+    assert isinstance(spec, dict)
+    assert spec["type"] == "regular_xy"
+    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
+    assert spec["y"] == pytest.approx([3210000.0, 3195000.0, -5000.0])
+    # the source is pyproj's own spelling of the CF parameters: the point check
+    # below is what vouches for it, not the string
+    assert spec["projection"]["type"] == "proj"
+    assert eckit_geo.Grid(spec).shape == (4, 6)
+    _assert_mesh_points_match(grid, spec)
 
     lat, lon = grid.latlons
     assert np.isfinite(lat).all() and np.isfinite(lon).all()
@@ -2379,8 +2573,16 @@ def test_proj_projection():
     assert proj_projection({}) is None
     assert proj_projection(None) is None
     assert proj_projection("not a mapping") is None
-    assert proj_projection({"grid_mapping_name": "lambert_azimuthal_equal_area"}) is None
-    assert proj_projection(dict(PROJECTED_MAPPING, proj4_params="   ")) is None
+
+    # a mapping which only names its projection: pyproj makes a CRS of the name
+    # alone, on default parameters and figure, and that is the description the
+    # gridspec is built from -- to be vetoed by the point check if it disagrees
+    named = proj_projection({"grid_mapping_name": "lambert_azimuthal_equal_area"})
+    assert named["type"] == "proj"
+    assert named["source"].startswith("+proj=laea")
+
+    # the same, when the PROJ string the mapping holds is blank
+    assert proj_projection(dict(PROJECTED_MAPPING, proj4_params="   ")) == named
 
     # a rotated grid mapping is left to rotation_projection, even with a PROJ string
     rotated = dict(ROTATED_MAPPING, proj4_params=LAEA_PROJ4)
