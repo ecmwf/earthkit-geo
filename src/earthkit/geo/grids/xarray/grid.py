@@ -60,6 +60,252 @@ _GRID_MATCH_ATOL = 1e-3
 # the absent default for a descending one)
 _ROTATED_ORDER_SWAP = {"i+j+": "j+i+", None: "j-i+"}
 
+# the fill value the netCDF library writes for a float coordinate it never
+# filled in. A file which computes its latitudes and longitudes elsewhere, or
+# not at all, holds it wherever a point would sit, and unless the file also
+# names it under ``_FillValue`` or ``missing_value`` xarray hands it out as a
+# coordinate value: 9.97e36 degrees is no latitude, and nothing downstream can
+# do with the point it stands in for
+_NETCDF_DEFAULT_FILL = 9.969209968386869e36
+
+# how far from that fill, relatively, a value still is it: the fill of a
+# coordinate stored in single precision is the same number rounded to float32,
+# which is well inside a ten-thousandth of it
+_FILL_RTOL = 1e-5
+
+
+def _is_netcdf_fill(values: Any) -> Any:
+    """Boolean mask: whether each value is the netCDF default fill value.
+
+    Parameters
+    ----------
+    values : Any
+        The values, of any numeric type.
+
+    Returns
+    -------
+    Any
+        A boolean array, True wherever a value is the netCDF default fill rather
+        than a number the file wrote.
+    """
+    return np.isclose(np.abs(values), _NETCDF_DEFAULT_FILL, rtol=_FILL_RTOL, atol=0.0)
+
+
+def _usable_latlons(lat: Any, lon: Any) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The ``(lat, lon)`` points as float64 arrays, and the mask of the unusable ones.
+
+    A point is unusable when either of its values is not a finite number, or is
+    the netCDF default fill standing where a point the file never computed would
+    sit. The mask covers both values of such a point: a latitude without a
+    longitude, or the other way round, places nothing.
+
+    Parameters
+    ----------
+    lat : Any
+        The latitudes, in degrees.
+    lon : Any
+        The longitudes, in degrees.
+
+    Returns
+    -------
+    Tuple[np.ndarray, np.ndarray, np.ndarray]
+        The latitudes and longitudes as float64 arrays, and the boolean mask of
+        the points which are not a pair of coordinates.
+    """
+    lat = np.asarray(lat, dtype=np.float64)
+    lon = np.asarray(lon, dtype=np.float64)
+
+    bad = ~np.isfinite(lat) | ~np.isfinite(lon) | _is_netcdf_fill(lat) | _is_netcdf_fill(lon)
+
+    return lat, lon, bad
+
+
+def _clean_latlons(lat: Any, lon: Any) -> Tuple[Any, Any]:
+    """The ``(lat, lon)`` points, with every point which is no coordinate turned into NaN.
+
+    A projected grid computes no latitude and longitude outside the disc its
+    perspective point sees, and a file which stores its points elsewhere holds
+    the netCDF default fill in the coordinates it never wrote (see
+    :data:`_NETCDF_DEFAULT_FILL`). Both are turned into NaN, the missing value
+    every reader of the points, including the caller, already understands:
+    an infinity is a number no grid and no interpolation means anything by, and
+    a fill value is a number which is not the point it stands for.
+
+    Parameters
+    ----------
+    lat : Any
+        The latitudes, in degrees.
+    lon : Any
+        The longitudes, in degrees.
+
+    Returns
+    -------
+    Tuple[Any, Any]
+        The two arrays: the very ones handed in when every point of them is
+        usable, and copies turned to float64 with the unusable points set to NaN
+        otherwise.
+
+    Notes
+    -----
+    A latitude beyond the poles is no latitude either, but it is one the file
+    wrote, and not this function's to silence: only values which are no number,
+    or are the fill, become NaN here. The check a grid's fallback makes on the
+    points (see :meth:`XarrayGrid._source_grid`) reads those as well.
+    """
+    lat64, lon64, bad = _usable_latlons(lat, lon)
+    if not bool(bad.any()):
+        return lat, lon
+
+    return np.where(bad, np.nan, lat64), np.where(bad, np.nan, lon64)
+
+
+def _is_projected_grid(grid: Any) -> bool:
+    """Whether an x/y grid holds the mapping which turns its coordinates into lat/lon.
+
+    Parameters
+    ----------
+    grid : Any
+        The grid to inspect, the ``xy_grid`` of a variable.
+
+    Returns
+    -------
+    bool
+        True for a :class:`ProjectionGrid` with a projection to transform its
+        points with: one whose :attr:`~ProjectionGrid.latlons` are the latitudes
+        and longitudes of the plane coordinates. False for no grid at all, and
+        for a plain x/y grid, whose :attr:`~RawXYGrid.latlons` raise.
+    """
+    return isinstance(grid, ProjectionGrid) and grid.projection is not None
+
+
+def _latlons_hold_a_point(lat: Any, lon: Any) -> bool:
+    """Whether a pair of point arrays holds at least one usable latitude and longitude.
+
+    Parameters
+    ----------
+    lat : Any
+        The latitudes, in degrees.
+    lon : Any
+        The longitudes, in degrees.
+
+    Returns
+    -------
+    bool
+        False when every point is missing — no number, the netCDF default fill,
+        or a latitude beyond the poles — True when at least one of them is a pair
+        of coordinates, and True for no points at all, which says nothing about
+        the grid that holds them.
+
+    Notes
+    -----
+    This is the stricter judge than :func:`_clean_latlons`: a latitude of 120
+    degrees is a number the file wrote, which that one leaves alone, and yet it
+    is no point a grid should be kept for.
+    """
+    lat, lon, bad = _usable_latlons(lat, lon)
+    if lat.size == 0:
+        # nothing to judge: a grid without points says nothing about its data
+        return True
+
+    return bool(np.any(~(bad | (np.abs(lat) > 90.0))))
+
+
+def _first_value(coord: Any) -> Optional[float]:
+    """The first value an xarray coordinate holds, read without loading the rest.
+
+    Indexing the one element (see :meth:`xarray.DataArray.isel`) and asking
+    only for it lets the coordinate's own backend fetch that value alone: a
+    dask-backed one computes nothing but the block the element sits in, and a
+    lazily opened file reads nothing but its bytes, where taking the values of
+    the whole coordinate would load every point of it.
+
+    Parameters
+    ----------
+    coord : Any
+        The coordinate, as an xarray DataArray.
+
+    Returns
+    -------
+    float or None
+        The value of the coordinate's first point, or None when it holds no
+        point at all, or none that reads as a number.
+    """
+    try:
+        if int(coord.size) == 0:
+            return None
+
+        return float(coord.isel({str(dim): 0 for dim in coord.dims}).values)
+    except Exception:
+        return None
+
+
+def _sample_holds_a_point(lat: Any, lon: Any) -> bool:
+    """Whether the first values of a pair of lat/lon coordinates place a point.
+
+    The pair of heads is one point of either layout the coordinates can have:
+    the head of each axis is the mesh's first point of a pair of 1D axes, and
+    the element zero of both arrays is the first point of a field of them. So
+    a usable pair here is a point the grid holds, and the grid's own treatment
+    stands without the coordinates having to be read any further.
+
+    Parameters
+    ----------
+    lat : Any
+        The latitude coordinate, as an xarray DataArray.
+    lon : Any
+        The longitude coordinate, as an xarray DataArray.
+
+    Returns
+    -------
+    bool
+        True when both sampled values are a usable point — a finite number,
+        neither the netCDF default fill nor a latitude beyond the poles — and
+        False when the sample is no point or cannot be taken at all.
+
+    Notes
+    -----
+    False here says nothing about the rest of the coordinates: a missing head
+    is one point, not a judgement of the grid. Only the full scan (see
+    :func:`_latlons_hold_a_point`) answers for a grid whose first value is
+    missing while a later one is not.
+    """
+    lat_value = _first_value(lat)
+    lon_value = _first_value(lon)
+    if lat_value is None or lon_value is None:
+        return False
+
+    if not np.isfinite(lat_value) or not np.isfinite(lon_value):
+        return False
+
+    if abs(lat_value) > 90.0:
+        return False
+
+    return not bool(_is_netcdf_fill(np.float64([lat_value, lon_value])).any())
+
+
+def _dimension_names(dims: Any) -> Optional[Tuple[Any, ...]]:
+    """The names of a grid's dimension list as a tuple, or None when the grid names no dimension.
+
+    Parameters
+    ----------
+    dims : Any
+        The ``variable_dims`` of a grid: a sequence of dimension names, or None.
+
+    Returns
+    -------
+    Tuple[Any, ...] or None
+        The names as a tuple, so that two grids' dimension lists compare by the
+        names they hold in the order they hold them, whatever sequence each of
+        them was built with. None for a grid which names no dimensions at all.
+    """
+    if dims is None:
+        return None
+
+    try:
+        return tuple(dims)
+    except TypeError:
+        return None
+
 
 def _rotated_role(coord: Any) -> Optional[str]:
     """The rotated frame role of a coordinate, ``"lat"`` / ``"lon"``, or None if it has none.
@@ -285,7 +531,11 @@ class XarrayGrid:
     """Top-level grid combining an optional lat/lon grid and/or x/y grid.
 
     Wraps the :class:`LatLonGrid` and/or :class:`XYGrid` derived for a
-    variable, preferring the lat/lon grid where both are available.
+    variable, preferring the lat/lon grid where both are available. The one
+    exception is a lat/lon grid whose coordinates hold no point at all, which
+    says nothing about where the data sits: a projected x/y grid of the same
+    variable is believed and its points are computed from the plane coordinates
+    instead (see :attr:`_source_grid`).
     """
 
     def __init__(self, latlon_grid=None, xy_grid=None) -> None:
@@ -301,17 +551,72 @@ class XarrayGrid:
         self.latlon_grid = latlon_grid
         self.xy_grid = xy_grid
 
+    @thread_safe_cached_property
+    def _source_grid(self):
+        """LatLonGrid or XYGrid: The grid the points of this one come from.
+
+        The lat/lon grid whenever there is one, and with it the grid type, the
+        gridspec and the repeated column of the data, and its dimension names
+        wherever the two grids do not agree on them (see :attr:`variable_dims`):
+        they are one grid's answers about one set of points, and an answer taken
+        from another grid would not be about the same points.
+
+        A lat/lon grid whose coordinates hold no usable point — every one of them
+        missing, no number or the netCDF default fill the file leaves where it
+        never computed a coordinate (see :data:`_NETCDF_DEFAULT_FILL`), or a
+        latitude beyond the poles — says nothing about where the data sits. The
+        points of such a file are then the ones computed from its x/y
+        coordinates and the grid mapping describing the plane they lie in, when
+        the variable has such a grid, and every property above follows those
+        points. A lat/lon grid which cannot be asked for its points at all keeps
+        its usual treatment: a fallback which cannot check the data it replaces
+        is not a fallback.
+
+        Whether the coordinates hold a point is first judged from their two
+        heads, one element read of each (see :func:`_sample_holds_a_point`): a
+        usable pair there is a point the grid holds, and the whole coordinate
+        fields need not be loaded to settle what the points of this grid are —
+        which matters for the questions a grid answers without a single point of
+        its data, such as :attr:`grid_type`, and which :attr:`variable_dims` now
+        avoids altogether whenever the two grids name the same dimensions. Only a
+        sample which is no point leaves the question open, and the full scan
+        judges it: one missing value at the head of a field says nothing about
+        the rest of it.
+        """
+        if self.latlon_grid is None:
+            return self.xy_grid
+
+        if not _is_projected_grid(self.xy_grid):
+            return self.latlon_grid
+
+        try:
+            if _sample_holds_a_point(self.latlon_grid.lat.variable, self.latlon_grid.lon.variable):
+                return self.latlon_grid
+
+            lat, lon = self.latlon_grid.latlons
+            holds_a_point = _latlons_hold_a_point(lat, lon)
+        except Exception:  # a grid which cannot tell keeps its own treatment
+            return self.latlon_grid
+
+        if holds_a_point:
+            return self.latlon_grid
+
+        LOG.debug(
+            "XarrayGrid: the lat/lon coordinates of %s and %s hold no point: taking the points "
+            "computed from the x/y coordinates and their grid mapping",
+            getattr(self.latlon_grid.lat, "name", None),
+            getattr(self.latlon_grid.lon, "name", None),
+        )
+        return self.xy_grid
+
     @property
     def latlons(self):
         """Tuple[Any, Any]: The flat ``(lat, lon)`` point arrays.
 
-        From :attr:`latlon_grid` if available, otherwise from
-        :attr:`xy_grid`.
+        From :attr:`_source_grid`: :attr:`latlon_grid` if its coordinates hold
+        a point, otherwise the lat/lon computed by :attr:`xy_grid`.
         """
-        if self.latlon_grid is not None:
-            return self.latlon_grid.latlons
-        else:
-            return self.xy_grid.latlons
+        return self._source_grid.latlons
 
     @property
     def xys(self):
@@ -330,10 +635,24 @@ class XarrayGrid:
     # Properly implement it for all grid types
     @thread_safe_cached_property
     def bbox(self):
-        """Tuple[float, float, float, float]: The ``(north, south, east, west)`` bounding box."""
+        """Tuple[float, float, float, float]: The ``(north, south, east, west)`` bounding box.
+
+        Only the points the grid actually has take part in it: a missing
+        latitude or longitude (a NaN, left where a projected grid computed no
+        point or a file held its fill value, see :func:`_clean_latlons`) bounds
+        nothing. A grid whose points are all missing bounds nothing either, and
+        answers with a box of NaNs.
+        """
         lat, lon = self.latlons
-        lat = lat.flatten()
-        lon = lon.flatten()
+        lat = np.asarray(lat).flatten()
+        lon = np.asarray(lon).flatten()
+
+        keep = np.isfinite(lat) & np.isfinite(lon)
+        if not bool(keep.any()):
+            return (float("nan"), float("nan"), float("nan"), float("nan"))
+
+        lat = lat[keep]
+        lon = lon[keep]
 
         north = np.amax(lat)
         west = np.amin(lon)
@@ -344,11 +663,10 @@ class XarrayGrid:
 
     @property
     def grid_type(self) -> str:
-        """Str or None: The eckit-geo grid type, from :attr:`latlon_grid` when available."""
-        if self.latlon_grid is not None:
-            return self.latlon_grid.grid_type
-        elif self.xy_grid is not None:
-            return self.xy_grid.grid_type
+        """Str or None: The eckit-geo grid type, from :attr:`_source_grid`."""
+        grid = self._source_grid
+        if grid is not None:
+            return grid.grid_type
         else:
             return None
 
@@ -356,23 +674,38 @@ class XarrayGrid:
     def variable_dims(self):
         """Tuple[str, ...] or None: The variable's grid dimension names.
 
-        From :attr:`latlon_grid` if available, otherwise from
-        :attr:`xy_grid`, or None if neither is available.
+        The names, in the order of the data, whenever the lat/lon grid and the
+        x/y grid of the variable name the same ones. Both are derived from one
+        variable's dimensions (see :meth:`~.guesser.CoordinateGuesser._check_dims`),
+        so they agree on them for every grid whose two sets of coordinates index
+        the data alike, and then the dimensions the points sit on are the same
+        whichever of the grids the points come from: the source is not asked, and
+        the coordinates are not read to settle which source it is. A reader names
+        the dimensions of its fields long before it asks for a single point of
+        them, and for a dataset whose coordinates are computed on demand that
+        judgement is the difference between a header and a full read of them.
+
+        Otherwise from :attr:`_source_grid`: the dimensions the points the grid
+        uses are indexed by — the only answer left when the two grids index the
+        data differently, or when the variable has one grid or none at all.
         """
-        if self.latlon_grid is not None:
-            return self.latlon_grid.variable_dims
-        elif self.xy_grid is not None:
-            return self.xy_grid.variable_dims
+        if self.latlon_grid is not None and self.xy_grid is not None:
+            dims = _dimension_names(self.latlon_grid.variable_dims)
+            if dims is not None and dims == _dimension_names(self.xy_grid.variable_dims):
+                return self.latlon_grid.variable_dims
+
+        grid = self._source_grid
+        if grid is not None:
+            return grid.variable_dims
         else:
             return None
 
     @property
     def grid_spec(self):
-        """Get the grid specification from :attr:`latlon_grid` or :attr:`xy_grid`."""
-        if self.latlon_grid is not None:
-            return self.latlon_grid.grid_spec
-        elif self.xy_grid is not None:
-            return self.xy_grid.grid_spec
+        """Get the grid specification from :attr:`_source_grid`."""
+        grid = self._source_grid
+        if grid is not None:
+            return grid.grid_spec
         else:
             return None
 
@@ -380,7 +713,7 @@ class XarrayGrid:
     def repeated_lon_dim(self) -> Optional[str]:
         """Optional[str]: The longitude dimension whose last index repeats its first, or None.
 
-        From :attr:`latlon_grid`: a regular lat/lon grid which holds both edges
+        From :attr:`_source_grid`: a regular lat/lon grid which holds both edges
         of the globe leaves the repeated column out of its points, whether the
         eckit grid detected from it counts the edge as the first meridian again
         or the mesh is kept as unstructured points after a westward scan
@@ -388,8 +721,9 @@ class XarrayGrid:
         it out the same way to number the grid's points. ``None``, as for every
         other grid, when the grid counts every column of the data.
         """
-        if self.latlon_grid is not None:
-            return self.latlon_grid.repeated_lon_dim
+        grid = self._source_grid
+        if grid is not None:
+            return grid.repeated_lon_dim
         return None
 
     @property
@@ -510,6 +844,10 @@ class MeshedGrid(LatLonGrid):
         :attr:`repeated_lon_dim` has the values leave it out (see
         :attr:`_detection`).
 
+        A point whose axis value the file never wrote — no number, or the netCDF
+        default fill it leaves in its place — is answered with NaN (see
+        :func:`_clean_latlons`).
+
         Raises
         ------
         NotImplementedError
@@ -529,7 +867,7 @@ class MeshedGrid(LatLonGrid):
 
         lon, lat = np.meshgrid(lon_values, lat_values)
 
-        return lat.flatten(), lon.flatten()
+        return _clean_latlons(lat.flatten(), lon.flatten())
 
     @property
     def grid_type(self):
@@ -683,25 +1021,27 @@ class UnstructuredGrid(LatLonGrid):
 
     @thread_safe_cached_property
     def latlons(self) -> Tuple[Any, Any]:
-        """Get the grid points for the unstructured grid."""
+        """Get the grid points for the unstructured grid.
+
+        A point whose latitude or longitude the file never wrote — no number, or
+        the netCDF default fill it leaves in its place — is answered with NaN
+        (see :func:`_clean_latlons`).
+        """
         assert 1 <= len(self.variable_dims) <= 2
 
-        if len(self.variable_dims) == 1:
-            return self.lat.variable.values.flatten(), self.lon.variable.values.flatten()
+        lat = self.lat.variable.values
+        lon = self.lon.variable.values
 
-        if len(self.variable_dims) == 2 and self.variable_dims == self.grid_dims:
-            return self.lat.variable.values.flatten(), self.lon.variable.values.flatten()
+        if len(self.variable_dims) > 1 and self.variable_dims != self.grid_dims:
+            LOG.warning(
+                "UnstructuredGrid: variable indexing %s does not match grid indexing %s",
+                self.variable_dims,
+                self.grid_dims,
+            )
+            lat = lat.transpose()
+            lon = lon.transpose()
 
-        LOG.warning(
-            "UnstructuredGrid: variable indexing %s does not match grid indexing %s",
-            self.variable_dims,
-            self.grid_dims,
-        )
-
-        lat = self.lat.variable.values.transpose().flatten()
-        lon = self.lon.variable.values.transpose().flatten()
-
-        return lat, lon
+        return _clean_latlons(lat.flatten(), lon.flatten())
 
     @property
     def grid_type(self):
@@ -1158,12 +1498,15 @@ class MeshProjectionGrid(ProjectionGrid):
 
         The axes are taken in the metres of the plane, as :meth:`_plane_metres`
         reads them from the coordinates' CF units, so the points agree with the
-        :attr:`grid_spec` a regular pair of axes gets.
+        :attr:`grid_spec` a regular pair of axes gets. A point the projection
+        computes nothing for — outside the disc of a geostationary view, say —
+        is answered with NaN, never with the infinity pyproj returns (see
+        :func:`_clean_latlons`).
         """
         transformer = self.transformer()
         xv, yv = self._plane_metres(*self._points)
         lon, lat = transformer.transform(xv, yv)
-        return lat.flatten(), lon.flatten()
+        return _clean_latlons(lat.flatten(), lon.flatten())
 
     @thread_safe_cached_property
     def xys(self) -> Tuple[Any, Any]:
@@ -1284,12 +1627,15 @@ class UnstructuredProjectionGrid(ProjectionGrid):
 
         The plane coordinates are transformed with the CRS the projection
         describes (see :meth:`ProjectionGrid.transformer`), after the scaling
-        their CF units name (see :meth:`_plane_metres`).
+        their CF units name (see :meth:`_plane_metres`). A point the projection
+        computes nothing for — outside the disc of a geostationary view, say —
+        is answered with NaN, never with the infinity pyproj returns (see
+        :func:`_clean_latlons`).
         """
         transformer = self.transformer()
         xv, yv = self._plane_metres(*self._points)
         lon, lat = transformer.transform(xv, yv)
-        return lat.flatten(), lon.flatten()
+        return _clean_latlons(lat.flatten(), lon.flatten())
 
     @thread_safe_cached_property
     def xys(self) -> Tuple[Any, Any]:

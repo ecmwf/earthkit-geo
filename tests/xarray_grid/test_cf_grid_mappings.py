@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from earthkit.geo.grids.xarray.grid_spec import cf_mapping_attributes, proj_projection, projection_plane_scale
-from earthkit.geo.grids.xarray.guesser import parse_grid_mapping
+from earthkit.geo.grids.xarray.guesser import DefaultCoordinateGuesser, parse_grid_mapping
 from earthkit.geo.grids.xarray.loader import variables as get_variables
 from earthkit.geo.utils.testing import get_test_data
 
@@ -155,7 +155,9 @@ def _metres_attrs(axis):
 # the detections of the projected samples, per file:
 #   "xy" — a regular_xy gridspec whose points are the file's own 2D lat/lon field
 #   "spec" — a regular_xy gridspec, checked against the points the grid computes
-#       from its axes and mapping, the file holding no lat/lon field to compare with
+#       from its axes and mapping, the file holding no usable lat/lon field of
+#       its own to compare with (either no field at all, or one filled with the
+#       netCDF default fill, whose points are then computed from x/y instead)
 #   "ll" — a regular lat/lon grid, geographic or rotated, as it always was
 #   "fallback" — no gridspec: the grid keeps its unstructured points
 XY = "xy"
@@ -192,7 +194,9 @@ PROJECTED_FILES = [
     ("gdal_cf_aea2sp_invf.nc", SPEC, (14, 11), None),
     ("gdal_cf_lcc1sp.nc", SPEC, (14, 11), None),
     ("gdal_cf_lcc2sp.nc", SPEC, (14, 11), None),
-    ("gdal_expanded_form_of_grid_mapping.nc", FALLBACK, (12,), None),
+    # its lat/lon field is the netCDF default fill: the points are the ones the
+    # grid mapping computes from the file's x and y axes, a 3 x 4 mesh of them
+    ("gdal_expanded_form_of_grid_mapping.nc", SPEC, (3, 4), None),
     ("gdal_geos_microradian.nc", FALLBACK, (121,), None),
     ("gdal_geos_rad.nc", FALLBACK, (121,), None),
     ("gdal_MODIS_ARRAY.nc", SPEC, (4, 4), None),
@@ -265,8 +269,16 @@ def test_xarray_grid_cf_projected_files(name, expected, shape, latlon_names):
                 assert v.ek_grid.type == "unstructured_ll"
                 assert v.ek_grid.shape == shape
 
-            lat, lon = v.xr_grid.latlons
+            lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
             ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+
+            # a point the grid has no coordinate for is NaN: never an infinity,
+            # never the netCDF default fill, and never one value on its own
+            assert not np.isinf(lat).any()
+            assert not np.isinf(lon).any()
+            assert np.array_equal(np.isnan(lat), np.isnan(lon))
+            present = ~np.isnan(lat)
+            assert np.all(np.abs(lat[present]) <= 90.0)
 
             if expected in (XY, LL):
                 # the eckit grid of the spec holds the points of the file itself
@@ -276,9 +288,426 @@ def test_xarray_grid_cf_projected_files(name, expected, shape, latlon_names):
                 _assert_close_latlons(lat, lon, ek_lat, ek_lon)
 
             elif expected == SPEC:
-                # the file holds no lat/lon of its own: the spec reproduces,
+                # the file holds no usable lat/lon of its own: the spec reproduces,
                 # point for point, what the grid computes from its axes
+                assert present.all()
                 _assert_close_latlons(lat, lon, ek_lat, ek_lon)
+
+
+# the geostationary GDAL samples, per file: how many of their points fall off the
+# disk the perspective point height sees, and the box the points it does see make
+# (file, points, missing points, north, south, east, west)
+GEOS_FILES = [
+    ("gdal_geos_rad.nc", 121, 52, 47.956989, -47.956998, -36.723497, -142.276492),
+    ("gdal_geos_microradian.nc", 121, 30, 59.156917, -7.084405, -76.926939, -169.585386),
+]
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize(
+    "name,n_points,missing,north,south,east,west",
+    [pytest.param(*entry) for entry in GEOS_FILES],
+    ids=[entry[0] for entry in GEOS_FILES],
+)
+def test_xarray_grid_geos_off_disk_points_are_nan(name, n_points, missing, north, south, east, west):
+    # a geostationary instrument sees a disk, and these samples scan a square
+    # wider than it: past the limb the projection computes no point, and the grid
+    # answers with NaN. The infinity pyproj returns, and the box of infinities it
+    # turns the bounding box into, are nothing any grid means anything by
+    path = get_test_data(name, subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        (v,) = get_variables(ds)
+
+        assert v.xr_grid.grid_spec is None
+        assert v.ek_grid.type == "unstructured_ll"
+
+        lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+
+        assert lat.size == n_points and lon.size == n_points
+        assert not np.isinf(lat).any()
+        assert not np.isinf(lon).any()
+        assert not np.isclose(np.abs(lat), NETCDF_DEFAULT_FILL, rtol=1e-5).any()
+        assert not np.isclose(np.abs(lon), NETCDF_DEFAULT_FILL, rtol=1e-5).any()
+        assert int(np.isnan(lat).sum()) == missing
+        assert int(np.isnan(lon).sum()) == missing
+
+        present = ~np.isnan(lat)
+        assert np.all(np.abs(lat[present]) <= 90.0)
+        assert np.all(np.abs(lon[present]) <= 180.0)
+
+        # the box of the disk, and of the disk alone: a NaN bounds nothing
+        assert v.xr_grid.bbox == pytest.approx((north, south, east, west), abs=1e-5)
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(180)
+def test_xarray_grid_expanded_form_file_points_come_from_xy():
+    # the GDAL sample whose grid_mapping attribute is written in its expanded
+    # form: its lat/lon field holds the netCDF default fill at every point, while
+    # its x and y axes sit in the plane of the mapping the attribute pairs with
+    # them. The fill field places nothing, so the points of the grid are those
+    # axes brought back onto the globe, and the type, the gridspec, the dimension
+    # order and the values are all answers about that same grid
+    path = get_test_data("gdal_expanded_form_of_grid_mapping.nc", subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        (v,) = get_variables(ds)
+
+        g = v.xr_grid
+        assert g.latlon_grid is not None and g.xy_grid is not None
+        assert g._source_grid is g.xy_grid
+
+        assert g.grid_type == "regular_xy"
+        spec = g.grid_spec
+        assert spec["type"] == "regular_xy"
+        assert spec["x"] == [0.0, 3.0, 1.0]
+        assert spec["y"] == [0.0, 2.0, 1.0]
+        assert "+proj=tmerc" in spec["projection"]["source"]
+
+        # both grids index the data by these dimensions, in this order, so the
+        # names are answered without settling which of the two holds the points
+        # (see XarrayGrid.variable_dims), and they are the source grid's ones
+        assert g.latlon_grid.variable_dims == g.xy_grid.variable_dims == ("y", "x")
+        assert g.variable_dims == ("y", "x") == v.geo_dims
+        assert g.repeated_lon_dim is None
+        assert v.ek_grid.type == "regular_xy"
+        assert v.ek_grid.shape == (3, 4)
+
+        # the field of the file is what it was written with: the fill, everywhere
+        assert np.allclose(np.asarray(ds["lat"].values, dtype=np.float64), NETCDF_DEFAULT_FILL, rtol=1e-9)
+
+        lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in g.latlons)
+        assert np.isfinite(lat).all() and np.isfinite(lon).all()
+
+        # the OSGB area of validity, where its mapping places the plane
+        # coordinates of the file: 49.77N 7.56W, in the English Channel
+        assert np.all((lat > 49.7) & (lat < 49.8))
+        assert np.all((lon > -7.6) & (lon < -7.5))
+
+        # the eckit grid of the spec holds the same points, in the same order
+        ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+        _assert_close_latlons(lat, lon, ek_lat, ek_lon, atol=1e-6)
+
+        north, south, east, west = g.bbox
+        assert north == pytest.approx(lat.max(), abs=1e-9)
+        assert south == pytest.approx(lat.min(), abs=1e-9)
+        assert east == pytest.approx(lon.max(), abs=1e-9)
+        assert west == pytest.approx(lon.min(), abs=1e-9)
+
+
+class _CountingCoordinate(np.ndarray):
+    """A coordinate array which reports every read of it.
+
+    Backing the chunks of a dask-backed xarray coordinate with this array lets
+    a test see what a grid reads of it: dask fetches every block of the source
+    through :meth:`__getitem__`, so a read returning more than one value is a
+    piece of the coordinate loaded, while the single element a lazy index
+    picks out arrives as a scalar — one element of a chunked coordinate is
+    read, the whole of it is loaded. The counts land in ``counts``, under
+    ``"<tag>:blocks"`` and ``"<tag>:elements"``.
+    """
+
+    def __new__(cls, values, counts, tag):
+        obj = np.asarray(values, dtype=np.float64).view(cls)
+        obj.counts = counts
+        obj.tag = tag
+        return obj
+
+    def __getitem__(self, key):
+        values = np.asarray(super().__getitem__(key))
+        if values.size and getattr(self, "counts", None) is not None:
+            kind = "elements" if values.ndim == 0 else "blocks"
+            name = f"{self.tag}:{kind}"
+            self.counts[name] = self.counts.get(name, 0) + 1
+        return values
+
+    def __array_finalize__(self, obj):
+        self.counts = getattr(obj, "counts", None)
+        self.tag = getattr(obj, "tag", None)
+
+
+def _grid_of(ds, name):
+    """The xarray grid of a variable, as a reader derives it for its fields.
+
+    The coordinates are guessed and the grid built the way
+    :func:`~earthkit.geo.grids.xarray.loader.variables` does — without the
+    loader's eckit grid, whose detected spec reads every point of the
+    coordinates by design, and which a reader making fields of the variables
+    does not build.
+    """
+    guesser = DefaultCoordinateGuesser(ds)
+    variable = ds[name]
+
+    coordinates = []
+    for coord in variable.coords:
+        c = guesser.guess(ds[coord], coord)
+        if coord not in variable.dims:
+            c.is_dim = False
+        coordinates.append(c)
+
+    return guesser.grid(coordinates, variable)
+
+
+def _lazy_latlons(ds, counts, chunks=(4, 5)):
+    """A dataset with its 2D lat/lon coordinates backed by counting chunks."""
+    import dask.array as da
+
+    lazy = {}
+    for coord in ("latitude", "longitude"):
+        variable = ds[coord]
+        lazy[coord] = xr.DataArray(
+            da.from_array(_CountingCoordinate(variable.values, counts, coord), chunks=chunks),
+            dims=variable.dims,
+            attrs=variable.attrs,
+            name=coord,
+        )
+    return ds.assign_coords(lazy)
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(180)
+def test_xarray_grid_field_construction_does_not_load_latlons():
+    # a reader asks the grid which dimensions its points sit on, and what kind
+    # of grid it is, when it makes a field of a variable — long before it asks
+    # for a single point. The dimensions are what both of its grids name alike;
+    # the kind of grid is the source grid's answer, and the source of a lat/lon
+    # grid which holds a point beside a projected x/y grid is the lat/lon grid:
+    # one usable pair at the heads of the coordinates proves it, and the
+    # coordinate fields themselves have to stay on disk for the asking (one
+    # element of each, read lazily, is all the judgement costs)
+    pytest.importorskip("dask.array")
+
+    path = get_test_data("cf_transverse_mercator.nc", subfolder="xr")
+
+    counts = {}
+    with xr.open_dataset(path) as opened:
+        ds = _lazy_latlons(opened.load(), counts)
+
+    g = _grid_of(ds, "air_temperature")
+    assert g.latlon_grid is not None and g.xy_grid is not None
+
+    # deriving the grid read nothing of either coordinate
+    assert not counts
+
+    assert g.variable_dims == ("y", "x")
+    assert g.grid_type == "unstructured"
+    assert g.repeated_lon_dim is None
+    assert g.point_order is None
+    assert g._source_grid is g.latlon_grid
+
+    # answering all of that loaded no block of either coordinate: each gave up
+    # its head, one element, and nothing else
+    assert counts.get("latitude:blocks", 0) == 0
+    assert counts.get("longitude:blocks", 0) == 0
+    assert counts.get("latitude:elements", 0) <= 1
+    assert counts.get("longitude:elements", 0) <= 1
+
+    # and the points are all there when they are asked for
+    counts.clear()
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in g.latlons)
+    assert counts.get("latitude:blocks") and counts.get("longitude:blocks")
+    assert lat.size == 600 and lon.size == 600
+    assert np.isfinite(lat).all() and np.isfinite(lon).all()
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(180)
+def test_xarray_grid_missing_head_of_latlon_still_holds_a_point():
+    # a missing value at the head of a coordinate is one point, not a verdict
+    # on the grid: the sample answers nothing and the full scan decides — and a
+    # field of valid points behind the hole holds a point, so the lat/lon grid
+    # stays the source and keeps its dimension names and its type
+    path = get_test_data("cf_transverse_mercator.nc", subfolder="xr")
+
+    with xr.open_dataset(path) as opened:
+        ds = opened.load()
+
+    ds["latitude"].values[0, 0] = np.nan
+
+    g = _grid_of(ds, "air_temperature")
+
+    assert g._source_grid is g.latlon_grid
+    assert g.variable_dims == ("y", "x")
+    assert g.grid_type == "unstructured"
+
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in g.latlons)
+    assert np.isnan(lat[0]) and np.isnan(lon[0])
+    assert np.isfinite(lat[1:]).all() and np.isfinite(lon[1:]).all()
+
+
+def _counted_values(store, name, values):
+    """``values``, with a note in ``store`` that they have just been computed."""
+    store[name] = store.get(name, 0) + 1
+    return values
+
+
+def _delayed_latlons(ds, store, missing_head=False):
+    """A dataset whose 2D lat/lon coordinates are each one delayed dask task.
+
+    A coordinate built by :func:`dask.array.from_delayed` is one block: there is
+    no reading a piece of it, or one element of it, without running the task
+    which computes the whole field. ``store`` counts those runs per coordinate,
+    so it says whatever the grid read of either coordinate — which is what a
+    grid answering the dimensions of its points must not do, a fieldlist makes
+    its fields out of those names before it asks for a single point of them.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        The dataset to take the ``latitude`` and ``longitude`` coordinates of.
+    store : dict
+        Where the counts of the tasks land, under the name of the coordinate.
+    missing_head : bool, optional
+        Leave the first latitude of the field missing, the case of a coordinate
+        whose head is no point: the judgement of the source grid then reads the
+        whole field twice, once for the sample and once for the scan.
+
+    Returns
+    -------
+    xr.Dataset
+        The dataset, with the two coordinates backed by delayed tasks.
+    """
+    import dask.array as da
+    from dask import delayed
+
+    lazy = {}
+    for coord in ("latitude", "longitude"):
+        variable = ds[coord]
+        values = np.asarray(variable.values, dtype=np.float64)
+        if missing_head and coord == "latitude":
+            values = values.copy()
+            values[0, 0] = np.nan
+
+        lazy[coord] = xr.DataArray(
+            da.from_delayed(
+                delayed(_counted_values)(store, coord, values),
+                shape=values.shape,
+                dtype=values.dtype,
+            ),
+            dims=variable.dims,
+            attrs=variable.attrs,
+            name=coord,
+        )
+
+    return ds.assign_coords(lazy)
+
+
+def _dask_latlons_of(path, store, missing_head=False):
+    """A dataset read from ``path``, its lat/lon coordinates delayed tasks."""
+    with xr.open_dataset(path) as opened:
+        return _delayed_latlons(opened.load(), store, missing_head=missing_head)
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(180)
+def test_xarray_grid_field_construction_computes_no_dask_latlons():
+    # a reader names the dimensions of its fields long before it asks the grid
+    # for a single point of them. Those names are the dimensions the data is
+    # indexed by, which the lat/lon grid and the x/y grid of one variable both
+    # hold, so the grid answers them without judging which of the two the
+    # points come from — and judging that reads the coordinates, which for
+    # coordinates computed by dask means computing both fields of them
+    pytest.importorskip("dask.array")
+
+    path = get_test_data("cf_transverse_mercator.nc", subfolder="xr")
+
+    store = {}
+    g = _grid_of(_dask_latlons_of(path, store), "air_temperature")
+
+    assert g.latlon_grid is not None and g.xy_grid is not None
+    assert g.latlon_grid.variable_dims == g.xy_grid.variable_dims == ("y", "x")
+
+    # building the grid, and answering everything a fieldlist asks of it then,
+    # ran no task of either coordinate
+    assert g.variable_dims == ("y", "x")
+    assert g.point_order is None
+    assert store == {}
+
+    # the names are the ones the source grid answers too; settling the source is
+    # what reads the coordinates, and each of them gave up its whole field to it
+    assert g._source_grid is g.latlon_grid
+    assert store.get("latitude") and store.get("longitude")
+    assert g.variable_dims == g._source_grid.variable_dims == ("y", "x")
+
+    # and the points are all there when they are asked for
+    store.clear()
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in g.latlons)
+    assert store.get("latitude") and store.get("longitude")
+    assert lat.size == 600 and lon.size == 600
+    assert np.isfinite(lat).all() and np.isfinite(lon).all()
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(180)
+def test_xarray_grid_field_construction_computes_no_dask_latlons_with_a_missing_head():
+    # the worst case of the judgement over a computed coordinate: its head is no
+    # point, so the sample loads the field and answers nothing, and the full scan
+    # loads it again to settle the question. None of that is needed to name the
+    # dimensions the points sit on, whatever the two grids' points turn out to be
+    pytest.importorskip("dask.array")
+
+    path = get_test_data("cf_transverse_mercator.nc", subfolder="xr")
+
+    store = {}
+    g = _grid_of(_dask_latlons_of(path, store, missing_head=True), "air_temperature")
+
+    assert g.latlon_grid.variable_dims == g.xy_grid.variable_dims == ("y", "x")
+
+    assert g.variable_dims == ("y", "x")
+    assert g.point_order is None
+    assert store == {}
+
+    # and the hole at the head changes nothing about the grid behind those names:
+    # the field holds points, the lat/lon grid stays the source, and it answers
+    # the same dimensions the shortcut did
+    assert g._source_grid is g.latlon_grid
+    assert g.variable_dims == g._source_grid.variable_dims == ("y", "x")
+
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in g.latlons)
+    assert np.isnan(lat[0]) and np.isnan(lon[0])
+    assert np.isfinite(lat[1:]).all() and np.isfinite(lon[1:]).all()
+
+
+def test_xarray_grid_variable_dims_of_grids_which_disagree_name_the_source():
+    # the two grids answering the same names is what lets the answer stand
+    # without the source: grids which index the data differently, or which name
+    # no dimension at all, take the names of the grid the points come from
+    x = 4321000.0 + 5000.0 * np.arange(6)
+    y = 3210000.0 - 5000.0 * np.arange(4)
+
+    ds = _latlon_over_axes_dataset(
+        x,
+        y,
+        np.full((4, 6), NETCDF_DEFAULT_FILL),
+        np.full((4, 6), NETCDF_DEFAULT_FILL),
+        mapping=dict(LAEA_CF, proj4_params=LAEA_PROJ4),
+    )
+    (v,) = get_variables(ds)
+
+    g = v.xr_grid
+    assert g._source_grid is g.xy_grid
+    assert g.latlon_grid.variable_dims == g.xy_grid.variable_dims == ("y", "x")
+    assert g.variable_dims == ("y", "x")
+
+    # the grids index the data in different orders: the source answers
+    g.latlon_grid.variable_dims = ("x", "y")
+    assert g.variable_dims == ("y", "x")
+
+    # the lat/lon grid names no dimension of its own: the source answers
+    g.latlon_grid.variable_dims = None
+    assert g.variable_dims == ("y", "x")
+
+    # and neither grid names any, which is no dimension rather than the source's
+    g.xy_grid.variable_dims = None
+    assert g.variable_dims is None
 
 
 def test_projection_plane_scale_units():
@@ -564,11 +993,220 @@ def test_xarray_grid_geostationary_past_the_limb_falls_back():
     assert v.ek_grid.shape == (121,)
 
     # the point under the satellite, at least, is where the disk is centred
-    lat, lon = v.xr_grid.latlons
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
     centre = 5 * 11 + 5
     assert np.isfinite(lat[centre]) and np.isfinite(lon[centre])
     assert abs(lat[centre]) <= 1e-6
     assert abs(lon[centre] + 89.5) <= 1e-6
+
+    # and the points past the limb are NaN: the infinity pyproj answers with is
+    # no coordinate, and a grid which cannot place a point says so with a NaN
+    assert not np.isinf(lat).any()
+    assert not np.isinf(lon).any()
+    corners = [0, 10, 110, 120]
+    assert np.isnan(lat[corners]).all()
+    assert np.isnan(lon[corners]).all()
+
+    # the bounding box is the disk the grid does hold, not the NaN around it
+    present = ~np.isnan(lat)
+    north, south, east, west = v.xr_grid.bbox
+    assert north == pytest.approx(lat[present].max())
+    assert south == pytest.approx(lat[present].min())
+    assert east == pytest.approx(lon[present].max())
+    assert west == pytest.approx(lon[present].min())
+    assert np.isfinite([north, south, east, west]).all()
+
+
+NETCDF_DEFAULT_FILL = 9.969209968386869e36
+
+
+def _latlon_over_axes_dataset(x, y, lat_field, lon_field, mapping=None):
+    """A dataset holding a 2D lat/lon field over the 1D axes of a projection plane.
+
+    Parameters
+    ----------
+    x : Any
+        The values of the x axis of the plane, in metres.
+    y : Any
+        The values of the y axis of the plane, in metres.
+    lat_field : Any
+        The 2D ``(y, x)`` latitude coordinate of the data.
+    lon_field : Any
+        The 2D ``(y, x)`` longitude coordinate of the data.
+    mapping : dict, optional
+        The grid mapping attributes to hold on a scalar "crs" variable the data
+        refers to, the plane's axes with it. None, the default, leaves the
+        dataset with the lat/lon field alone: no x/y grid to fall back on.
+
+    Returns
+    -------
+    xr.Dataset
+        The dataset, with a data variable "a" indexed ``(y, x)``.
+    """
+    ds = _axes_dataset(
+        x,
+        y,
+        _metres_attrs("x"),
+        _metres_attrs("y"),
+        {"crs": mapping} if mapping is not None else {},
+        "crs",
+    )
+
+    return ds.assign_coords(
+        lat=(["y", "x"], np.asarray(lat_field), {"standard_name": "latitude", "units": "degrees_north"}),
+        lon=(["y", "x"], np.asarray(lon_field), {"standard_name": "longitude", "units": "degrees_east"}),
+    )
+
+
+def test_xarray_grid_netcdf_default_fill_becomes_nan():
+    # the fill netcdf-c writes for a float coordinate it never filled in, with no
+    # _FillValue or missing_value attribute for xarray to mask it by: no
+    # coordinate, and no point of the grid either
+    shape = (2, 3)
+    lat_field = np.full(shape, NETCDF_DEFAULT_FILL)
+    lon_field = np.full(shape, NETCDF_DEFAULT_FILL)
+    lat_field[0, 0] = 1.0
+    lon_field[0, 0] = 2.0
+
+    ds = _latlon_over_axes_dataset(np.arange(3.0), np.arange(2.0), lat_field, lon_field)
+    (v,) = get_variables(ds)
+
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+
+    assert lat[0] == 1.0 and lon[0] == 2.0
+    assert np.isnan(lat[1:]).all()
+    assert np.isnan(lon[1:]).all()
+
+    # the single point the field does hold is a point of the grid: with nothing
+    # else to fall back on the grid keeps its unstructured treatment of it
+    assert v.xr_grid.grid_spec is None
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (6,)
+
+
+def test_xarray_grid_netcdf_default_fill_becomes_nan_in_single_precision():
+    # the same fill as a float32 file holds it: rounded to the single precision of
+    # the coordinate, it is still the fill and still no coordinate
+    lat_axis = np.array([50.0, NETCDF_DEFAULT_FILL], dtype=np.float32)
+    lon_axis = np.array([-10.0, NETCDF_DEFAULT_FILL], dtype=np.float32)
+
+    ds = xr.Dataset(
+        {"a": (["lat", "lon"], np.zeros((2, 2)), {"coordinates": "lat lon"})},
+        coords={
+            "lat": (["lat"], lat_axis, {"standard_name": "latitude", "units": "degrees_north"}),
+            "lon": (["lon"], lon_axis, {"standard_name": "longitude", "units": "degrees_east"}),
+        },
+    )
+    (v,) = get_variables(ds)
+
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+
+    # a mesh of the two axes, and a point is never half missing: the second
+    # latitude goes with the second longitude, and the longitudes of the missing
+    # row are missing points too, wherever they sit in the order of the mesh
+    assert lat[0] == 50.0 and lon[0] == -10.0
+    assert np.isnan(lat[1:]).all()
+    assert np.isnan(lon[1:]).all()
+
+
+def test_xarray_grid_one_valid_point_keeps_the_latlon_grid():
+    # the fallback to the points computed from x/y is for a lat/lon field which
+    # holds no point at all: one real coordinate is a field worth keeping, and
+    # its gridspec is fitted to the mesh of the axes it lives on
+    x = 4321000.0 + 5000.0 * np.arange(6)
+    y = 3210000.0 - 5000.0 * np.arange(4)
+
+    from pyproj import CRS
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_proj4(LAEA_PROJ4), x, y)
+    lat_field = ref_lat.reshape(4, 6)
+    lon_field = ref_lon.reshape(4, 6)
+    lat_field[0, 0] = NETCDF_DEFAULT_FILL
+    lon_field[0, 0] = NETCDF_DEFAULT_FILL
+
+    ds = _latlon_over_axes_dataset(x, y, lat_field, lon_field, mapping=dict(LAEA_CF, proj4_params=LAEA_PROJ4))
+    (v,) = get_variables(ds)
+
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+
+    # the lat/lon grid, with the one missing point as NaN, and no spec which
+    # could vouch for a field with a hole in it (see _grid_spec_matches)
+    assert v.xr_grid.latlon_grid is v.xr_grid._source_grid
+    assert v.xr_grid.grid_spec is None
+    assert v.ek_grid.type == "unstructured_ll"
+    assert np.isnan(lat[0]) and np.isnan(lon[0])
+    _assert_close_latlons(lat[1:], lon[1:], ref_lat[1:], ref_lon[1:])
+
+
+def test_xarray_grid_fill_latlons_fall_back_to_the_projected_axes():
+    # a lat/lon field which is nothing but the netCDF default fill says nothing
+    # about where the data sits: with x/y axes and a grid mapping to place them,
+    # the points, their gridspec, their type and their dimension order all come
+    # from that grid, and agree with each other
+    x = 4321000.0 + 5000.0 * np.arange(6)
+    y = 3210000.0 - 5000.0 * np.arange(4)
+
+    lat_field = np.full((4, 6), NETCDF_DEFAULT_FILL)
+    lon_field = np.full((4, 6), NETCDF_DEFAULT_FILL)
+
+    ds = _latlon_over_axes_dataset(x, y, lat_field, lon_field, mapping=dict(LAEA_CF, proj4_params=LAEA_PROJ4))
+    (v,) = get_variables(ds)
+
+    assert v.xr_grid._source_grid is v.xr_grid.xy_grid
+    assert v.xr_grid.grid_type == "regular_xy"
+    assert v.xr_grid.grid_spec == {
+        "type": "regular_xy",
+        "x": [x[0], x[-1], 5000.0],
+        "y": [y[0], y[-1], -5000.0],
+        "projection": {"type": "proj", "source": LAEA_PROJ4},
+    }
+    assert v.xr_grid.variable_dims == ("y", "x")
+    assert v.xr_grid.repeated_lon_dim is None
+    assert v.geo_dims == ("y", "x")
+    assert v.ek_grid.type == "regular_xy"
+    assert v.ek_grid.shape == (4, 6)
+
+    from pyproj import CRS
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_proj4(LAEA_PROJ4), x, y)
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+    ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+
+    assert not np.isnan(lat).any() and not np.isinf(lat).any()
+    _assert_close_latlons(lat, lon, ref_lat, ref_lon)
+    _assert_close_latlons(ek_lat, ek_lon, ref_lat, ref_lon)
+
+    north, south, east, west = v.xr_grid.bbox
+    assert north == pytest.approx(ref_lat.max())
+    assert south == pytest.approx(ref_lat.min())
+    assert east == pytest.approx(ref_lon.max())
+    assert west == pytest.approx(ref_lon.min())
+
+
+def test_xarray_grid_latlons_beyond_the_poles_fall_back_to_the_projected_axes():
+    # a latitude of 120 degrees is a number the file wrote, and so a value the
+    # points keep, yet a field of nothing but those is no field of points: the
+    # x/y grid is believed and the fallback holds
+    x = 4321000.0 + 5000.0 * np.arange(6)
+    y = 3210000.0 - 5000.0 * np.arange(4)
+
+    ds = _latlon_over_axes_dataset(
+        x,
+        y,
+        np.full((4, 6), 120.0),
+        np.full((4, 6), -400.0),
+        mapping=dict(LAEA_CF, proj4_params=LAEA_PROJ4),
+    )
+    (v,) = get_variables(ds)
+
+    assert v.xr_grid._source_grid is v.xr_grid.xy_grid
+    assert v.xr_grid.grid_type == "regular_xy"
+
+    from pyproj import CRS
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_proj4(LAEA_PROJ4), x, y)
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+    _assert_close_latlons(lat, lon, ref_lat, ref_lon)
 
 
 def _index_latlons(ds):
