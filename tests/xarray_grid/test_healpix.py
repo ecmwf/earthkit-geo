@@ -358,6 +358,32 @@ def test_loader_full_sphere(scheme):
     assert np.all(np.abs((lon - ref_lon + 180.0) % 360.0 - 180.0) < 1e-9)
 
 
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_loader_latlons_are_reusable(scheme):
+    # the cached latlons of a HEALPix grid are arrays of the points, not a
+    # one-shot generator: every read hands out the whole sphere again, and a
+    # bbox computed over them works as often as it is asked for
+    ds = _dataset(scheme, 2)
+    (v,) = get_variables(ds)
+    grid = v.xr_grid
+
+    latlons = grid.latlons
+    assert isinstance(latlons, tuple) and len(latlons) == 2
+    assert all(isinstance(a, np.ndarray) for a in latlons)
+
+    ref_lat, ref_lon = _full_points(scheme, 2)
+    for _ in range(3):
+        lat, lon = grid.latlons
+        assert np.array_equal(lat, ref_lat)
+        assert np.array_equal(lon, ref_lon)
+
+        north, south, east, west = grid.bbox
+        assert north == pytest.approx(ref_lat.max())
+        assert south == pytest.approx(ref_lat.min())
+        assert east == pytest.approx(ref_lon.max())
+        assert west == pytest.approx(ref_lon.min())
+
+
 def test_loader_full_sphere_without_latlon_coordinates():
     # the mapping and the index place the cells on their own: a file holding no
     # latitude and longitude of its own is detected the same way

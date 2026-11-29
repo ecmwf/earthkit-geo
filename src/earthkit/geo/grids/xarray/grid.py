@@ -1531,8 +1531,10 @@ class HealpixGrid(XarrayGrid):
         from eckit.geo import Grid as EckitGrid
 
         lat, lon = EckitGrid(self._spec).to_latlons()
+        lat = np.asarray(lat, dtype=np.float64).flatten()
+        lon = np.asarray(lon, dtype=np.float64).flatten()
 
-        return (np.asarray(a, dtype=np.float64).flatten() for a in (lat, lon))
+        return lat, lon
 
 
 class SelectiveHealpixGrid(XarrayGrid):
