@@ -671,6 +671,20 @@ class XarrayGrid:
             return None
 
     @property
+    def distinct_latlons(self) -> Optional[Tuple[Any, Any]]:
+        """Tuple[Any, Any] or None: The 1D ``(lat, lon)`` axes of :attr:`_source_grid`.
+
+        The two coordinate arrays the points of this grid are the mesh of, when
+        they are one such mesh (see :attr:`MeshedGrid.distinct_latlons`); None
+        when there is no source grid, or when its points come from anything else.
+        """
+        grid = self._source_grid
+        if grid is not None:
+            return grid.distinct_latlons
+        else:
+            return None
+
+    @property
     def variable_dims(self):
         """Tuple[str, ...] or None: The variable's grid dimension names.
 
@@ -762,6 +776,19 @@ class Grid(ABC):
     def grid_type(self) -> str:
         """str: Get the eckit-geo grid type."""
         pass
+
+    @property
+    def distinct_latlons(self) -> Optional[Tuple[Any, Any]]:
+        """None: the points of this grid are not the mesh of two 1D axes.
+
+        Only a grid whose coordinates *are* a latitude and a longitude axis, each
+        indexing one direction of the data, has a pair of axes to hand back (see
+        :attr:`MeshedGrid.distinct_latlons`). Every other grid — a scatter of
+        points, a projection plane, a reduced Gaussian — would have to invent
+        axes out of its points, and an invented axis is not a coordinate of the
+        data.
+        """
+        return None
 
     @property
     def grid_spec(self):
@@ -870,9 +897,48 @@ class MeshedGrid(LatLonGrid):
         return _clean_latlons(lat.flatten(), lon.flatten())
 
     @property
-    def grid_type(self):
-        """str: Always ``"regular-ll"``."""
-        return "regular-ll"
+    def grid_type(self) -> Optional[str]:
+        """Optional[str]: ``"regular_ll"`` when a gridspec is detected, else ``None``.
+
+        The name eckit-geo gives the grid built from :attr:`grid_spec`, the way
+        every other grid of this module names itself after the eckit-geo grid it
+        is. A mesh whose two axes fit no regular lat/lon grid is no eckit-geo grid
+        at all, and answers with ``None``, as :attr:`grid_spec` and the grid built
+        from it do. It is not called ``"unstructured"`` either: that one is a
+        one-dimensional list of points, and would hide the two-dimensional shape
+        of the mesh the axes still hold.
+        """
+        return "regular_ll" if self.grid_spec is not None else None
+
+    @thread_safe_cached_property
+    def distinct_latlons(self) -> Tuple[Any, Any]:
+        """The 1D ``(lat, lon)`` axes the mesh of :attr:`latlons` is the product of.
+
+        The points are the mesh of the two axes, with the latitude outermost and
+        the longitude fastest, so the axes are a row head and a column head of
+        them: one latitude for every row of the mesh, one longitude for every
+        column of it, in the order :attr:`latlons` numbers them. Whatever that
+        function leaves out of the points — a last column repeating the first
+        meridian of a westward scan (see :attr:`repeated_lon_dim`) — is out of the
+        axes here as well, so that the two arrays always multiply out to exactly
+        the points of the grid, in its order.
+
+        The values are the points, not the raw coordinates: a point the file never
+        wrote stays NaN, the way :attr:`latlons` answers it (see
+        :func:`_clean_latlons`).
+        """
+        lat, lon = self.latlons
+        lat = np.asarray(lat)
+        lon = np.asarray(lon)
+
+        # whichever way the variable indexes them, the points are one row of the
+        # same length for every latitude; an axis with no point in it leaves an
+        # empty mesh, with nothing to tell its rows from its columns
+        nlon = lat.size // len(self.lat.variable.values) if lat.size else 0
+        if not nlon:
+            return lat[:0], lon[:0]
+
+        return lat[::nlon], lon[:nlon]
 
     @thread_safe_cached_property
     def _detection(self) -> Tuple[Optional[dict], Optional[str]]:

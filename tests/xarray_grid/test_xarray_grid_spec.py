@@ -20,6 +20,7 @@ from earthkit.geo.grids.xarray.grid import (
     MeshProjectionGrid,
     UnstructuredGrid,
     UnstructuredProjectionGrid,
+    XarrayGrid,
 )
 from earthkit.geo.grids.xarray.grid_spec import (
     cf_reduced_gaussian_grid_spec,
@@ -744,6 +745,250 @@ def test_meshed_grid_spec_irregular():
 def test_meshed_grid_spec_too_few_points():
     grid = _meshed_grid([10.0], [0.0])
     assert grid.grid_spec is None
+
+
+# The eckit-geo name a meshed grid goes by, and the two 1D axes its points are the
+# mesh of. The name is the one of the grid eckit builds from the detected spec, and
+# there is no name at all when no spec fits the axes: "unstructured" is a
+# one-dimensional list of points and would hide the shape of a mesh which is not a
+# grid, so such a mesh answers with None, as its spec and its eckit grid do. The
+# axes, on the other hand, are two 1D coordinates of the data whatever the grid type,
+# and a reader which keeps the mesh's own layout needs them.
+
+# the value a netCDF file leaves where it never wrote a coordinate
+NETCDF_DEFAULT_FILL = 9.969209968386869e36
+
+
+def _gaussian_n8_axes():
+    """The 16 Gaussian latitudes and 32 regular longitudes of an N8 mesh.
+
+    The latitudes are the roots of the Legendre polynomial of degree 16: no regular
+    spacing relates them, so no gridspec fits this mesh, and yet its points are the
+    mesh of two 1D axes.
+    """
+    x, _ = np.polynomial.legendre.leggauss(16)
+    return np.degrees(np.arcsin(x))[::-1], np.arange(32) * 11.25
+
+
+def test_meshed_grid_type_regular():
+    # a mesh which is a regular lat/lon grid is named after the eckit grid of its
+    # spec, and not after a spelling of its own
+    grid = _meshed_grid([10.0, 9.0, 8.0], [0.0, 1.0, 2.0, 3.0])
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(spec).type
+
+
+@pytest.mark.parametrize("inc", [0.25, 1.0, 2.5])
+def test_meshed_grid_type_global(inc):
+    # a global mesh, at some of the catalogue's increments, names the very grid eckit
+    # builds from the spec its axes are detected from
+    reference = eckit_geo.Grid({"grid": [inc, inc]})
+    lat_values = np.asarray(reference.distinct_latitudes())
+    lon_values = np.asarray(reference.distinct_longitudes())
+
+    grid = _meshed_grid(lat_values, lon_values)
+
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+
+def test_meshed_grid_type_wrapped_longitudes():
+    # an axis holding both edges of the globe: the spec reads its last column as the
+    # first meridian again, and the grid is a regular one, named as such
+    lat_values = np.array([90.0, 60.0, 30.0, 0.0, -30.0, -60.0, -90.0])
+    lon_values = np.arange(0.0, 361.0, 30.0)  # 0 to 360, the two edges of the globe
+    grid = _meshed_grid(lat_values, lon_values)
+
+    assert grid.grid_spec is not None
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+    # the axes stay the coordinates of the data: the mesh of the points holds every
+    # column of them, repeated meridian included
+    lat, lon = grid.distinct_latlons
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values)
+    assert lat.size * lon.size == grid.latlons[0].size
+
+
+def test_meshed_grid_type_irregular():
+    # no spec, and so no eckit-geo name for this mesh of two axes either
+    grid = _meshed_grid([10.0, 9.0, 7.0, 6.0], [0.0, 1.0, 2.0, 3.0])
+
+    assert grid.grid_spec is None
+    assert grid.grid_type is None
+
+
+def test_meshed_grid_type_gaussian_axes():
+    # regular Gaussian latitudes are no regular lat/lon grid: the mesh holds points
+    # eckit's "regular_ll" grid cannot, and the grid says it has no type rather than
+    # claiming one it cannot build a grid from
+    lat_values, lon_values = _gaussian_n8_axes()
+    grid = _meshed_grid(lat_values, lon_values)
+
+    assert grid.grid_spec is None
+    assert grid.grid_type is None
+
+
+def test_meshed_grid_distinct_latlons_subarea():
+    # the axes are a row head and a column head of the points, which multiply out
+    # into the mesh the grid numbers
+    lat_values = np.array([10.0, 8.0, 6.0, 4.0])
+    lon_values = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+    grid = _meshed_grid(lat_values, lon_values)
+
+    lat, lon = grid.distinct_latlons
+
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values)
+    assert lat.size * lon.size == grid.latlons[0].size
+
+    # and the same axes, whichever way round the variable indexes them: the points
+    # are the mesh with the latitude outermost either way
+    lon_major = MeshedGrid(
+        _coordinate("latitude", lat_values),
+        _coordinate("longitude", lon_values),
+        variable_dims=("longitude", "latitude"),
+    )
+
+    lat, lon = lon_major.distinct_latlons
+
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values)
+    assert lat.size * lon.size == lon_major.latlons[0].size
+
+
+def test_meshed_grid_distinct_latlons_gaussian_axes():
+    # the mesh of an irregular latitude axis is still the mesh of two 1D axes, and
+    # those are the coordinates of the data, exactly
+    lat_values, lon_values = _gaussian_n8_axes()
+    grid = _meshed_grid(lat_values, lon_values)
+
+    lat, lon = grid.distinct_latlons
+
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values)
+    assert lat.size == 16 and lon.size == 32
+    assert lat.size * lon.size == grid.latlons[0].size
+
+
+def test_meshed_grid_distinct_latlons_repeated_column():
+    # a westward longitude scan closing its circle on its own first meridian holds
+    # its points without that repeated column (see :attr:`MeshedGrid.repeated_lon_dim`):
+    # the axis is cut the same way, so that the two arrays still multiply out to
+    # exactly the points of the grid
+    lat_values = 90.0 - 10.0 * np.arange(19)
+    # one westward turn of the globe, 180 down to -170, closing on the 180 it started from
+    lon_values = np.concatenate((np.arange(180.0, -180.0, -10.0), [180.0]))
+    grid = _meshed_grid(lat_values, lon_values)
+
+    assert grid.grid_spec is None
+    assert grid.grid_type is None
+    assert grid.repeated_lon_dim == "longitude"
+
+    lat, lon = grid.distinct_latlons
+
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values[:-1])
+    assert lat.size * lon.size == grid.latlons[0].size == grid.latlons[1].size
+
+
+def test_meshed_grid_distinct_latlons_missing_point():
+    # a latitude the file never wrote is no point of the grid, and the axis of the
+    # points says so the way the points themselves do: with a NaN, never the raw value
+    lat_values = np.array([10.0, NETCDF_DEFAULT_FILL, 8.0])
+    lon_values = np.array([0.0, 1.0, 2.0])
+    grid = _meshed_grid(lat_values, lon_values)
+
+    lat, lon = grid.distinct_latlons
+
+    assert np.isnan(lat[1])
+    assert np.array_equal(lat[[0, 2]], lat_values[[0, 2]])
+    assert np.array_equal(lon, lon_values)
+    assert lat.size * lon.size == grid.latlons[0].size
+
+
+@pytest.mark.parametrize("nlat, nlon", [(0, 3), (3, 0)])
+def test_meshed_grid_distinct_latlons_empty_axis(nlat, nlon):
+    # an axis with no point in it leaves the mesh with none either: there is nothing
+    # to cut out of it, and no way to tell rows from columns, so both answers are empty
+    lat_values = 10.0 - np.arange(nlat, dtype=np.float64)
+    lon_values = np.arange(nlon, dtype=np.float64)
+    grid = _meshed_grid(lat_values, lon_values)
+
+    lat, lon = grid.distinct_latlons
+
+    assert lat.size == 0
+    assert lon.size == 0
+    assert grid.latlons[0].size == 0
+
+
+def test_unstructured_grid_distinct_latlons_none():
+    # the Gaussian mesh handed over as 2D coordinates instead of two axes: its points
+    # are the same, but the data has no 1D latitude and longitude to keep, so there
+    # are no distinct axes to report even where those points are a regular grid
+    lat_values, lon_values = _gaussian_n8_axes()
+    lat_2d, lon_2d = np.meshgrid(lat_values, lon_values)
+
+    grid = _unstructured_grid(lat_2d, lon_2d, dims=("y", "x"))
+
+    assert grid.distinct_latlons is None
+    assert grid.grid_type == "unstructured"
+
+    # a regular 2D mesh, whose points are detected as a grid, is no exception: the
+    # layout of the data is what it is, and 2D coordinates are not two axes
+    regular = _unstructured_grid(
+        np.repeat([10.0, 9.0, 8.0], 4).reshape(3, 4),
+        np.tile([0.0, 1.0, 2.0, 3.0], 3).reshape(3, 4),
+        dims=("y", "x"),
+    )
+
+    assert regular.grid_spec is not None
+    assert regular.distinct_latlons is None
+
+
+def test_xarray_grid_distinct_latlons_from_source_grid():
+    # the wrapper answers for its source grid, the way it does for the grid type
+    lat_values, lon_values = _gaussian_n8_axes()
+    meshed = _meshed_grid(lat_values, lon_values)
+
+    grid = XarrayGrid(latlon_grid=meshed)
+
+    assert grid.grid_type is None
+    lat, lon = grid.distinct_latlons
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values)
+
+    # a source grid with no axes of its own hands back nothing, and so does no
+    # source grid at all
+    lat_2d, lon_2d = np.meshgrid(lat_values, lon_values)
+    unstructured = XarrayGrid(latlon_grid=_unstructured_grid(lat_2d, lon_2d, dims=("y", "x")))
+
+    assert unstructured.distinct_latlons is None
+    assert XarrayGrid().distinct_latlons is None
+    assert XarrayGrid().grid_type is None
+
+
+def test_meshed_grid_type_of_a_netcdf_regular_ll_field():
+    # the meshed grid of a NetCDF file names itself after the eckit grid of the spec
+    # detected from its axes: the two agree on the name of the same grid
+    from earthkit.geo.grids.xarray.loader import variables
+    from earthkit.geo.utils.testing import get_test_data
+
+    ds = xr.open_dataset(get_test_data("test_single.nc", subfolder="xr"))
+    (variable,) = variables(ds)
+    grid = variable.xr_grid
+
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+    # and the axes it reports are the coordinates of the file itself
+    lat, lon = grid.distinct_latlons
+    assert np.array_equal(lat, ds["latitude"].values)
+    assert np.array_equal(lon, ds["longitude"].values)
 
 
 @pytest.mark.parametrize("inc", INCREMENTS)
