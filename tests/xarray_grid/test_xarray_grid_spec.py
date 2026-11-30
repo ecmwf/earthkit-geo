@@ -14,14 +14,16 @@ import warnings
 import numpy as np
 import pytest
 
-from earthkit.geo.grids._regrid.data.xarray.coordinates import Coordinate
-from earthkit.geo.grids._regrid.data.xarray.grid import (
+from earthkit.geo.grids.xarray.coordinates import Coordinate
+from earthkit.geo.grids.xarray.grid import (
     MeshedGrid,
     MeshProjectionGrid,
     UnstructuredGrid,
     UnstructuredProjectionGrid,
+    XarrayGrid,
 )
-from earthkit.geo.grids._regrid.data.xarray.grid_spec import (
+from earthkit.geo.grids.xarray.grid_spec import (
+    cf_reduced_gaussian_grid_spec,
     healpix_grid_spec_from_points,
     reduced_gg_grid_spec_from_points,
 )
@@ -528,6 +530,192 @@ def test_meshed_grid_spec_float32_global_poles_within_noise(end, ascending):
     assert eckit_grid.shape == (nlat, nlon)
 
 
+def test_meshed_grid_spec_wrapped_longitudes():
+    # a grid holding both edges of the globe repeats its first meridian as its last
+    # longitude: -180 as the edge 360 degrees east of itself. The repeated point is
+    # read as that edge, so the axis stays regular and the spec carries east = 180
+    inc = 10.0
+    nlon = 37  # one more longitude than the 36 steps across the globe
+    north, dlat = 10.0, -1.0
+
+    lon_values = np.concatenate((-180.0 + inc * np.arange(nlon - 1), [-180.0]))
+    lat_values = north + dlat * np.arange(5)
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert spec["grid"] == [inc, abs(dlat)]  # eckit spells the increment [dlon, dlat]
+    assert spec["area"] == [north, -180.0, north + dlat * 4, 180.0]
+    assert "order" not in spec  # latitudes descending, longitudes ascending: the default scan
+
+    # the grid records the column its spec leaves out, so that the values can be
+    # cut the same way the grid is (see MeshedGrid.repeated_lon_dim)
+    assert grid.repeated_lon_dim == "longitude"
+
+    # eckit counts a full turn of the globe as its 360/inc distinct meridians,
+    # leaving the repeated edge column out of the grid it builds; the columns it
+    # keeps are the columns of the data, in the order the data holds them, which
+    # the detection checks point by point and not only by count (see
+    # MeshedGrid._detection)
+    eckit_grid = eckit_geo.Grid(spec)
+    assert eckit_grid.type == "regular_ll"
+    assert eckit_grid.shape == (5, int(360 / inc))
+    assert np.allclose(np.asarray(eckit_grid.distinct_longitudes()), -180.0 + inc * np.arange(36))
+    assert np.allclose(np.asarray(eckit_grid.distinct_latitudes()), lat_values)
+
+
+@pytest.mark.parametrize("repeated", [180.0, -180.0])
+def test_meshed_grid_spec_wrapped_longitudes_descending_falls_back(repeated):
+    # an axis which closes its circle westward, [180, 170, ..., -170] with the
+    # easternmost meridian again at its tail (+180, or the same meridian under
+    # its other name -180), is no wrap candidate: eckit holds a full turn as the
+    # meridians from the west edge to one step short of the east one, and
+    # scanning them westward it leaves the HEAD column out rather than the
+    # repeated tail; a spec would then number the values onto meridians which
+    # are not their own. The detection keeps its hands off the spec but reads
+    # the mesh as points without that repeated last column, the same column the
+    # regrid handler cuts from the values (see MeshedGrid._detection)
+    inc = 10.0
+    nlon = 37
+    lon_values = np.concatenate((180.0 - inc * np.arange(nlon - 1), [repeated]))
+    lat_values = 10.0 - 1.0 * np.arange(5)
+
+    grid = _meshed_grid(lat_values, lon_values)
+    assert grid.grid_spec is None
+    assert grid.repeated_lon_dim == "longitude"
+
+    # the unstructured points are the mesh with its last column dropped, so they
+    # are all distinct and they number the cut values
+    lat, lon = grid.latlons
+    assert lon.size == lat.size == 5 * (nlon - 1)
+    assert np.all(lon == np.tile(lon_values[:-1], 5))
+    assert len(np.unique(lon)) == nlon - 1
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+def test_meshed_grid_spec_descending_longitudes(ascending):
+    # a regional longitude axis which runs westward from its first point is stated
+    # as it scans: the order of the spec makes eckit iterate the i index downward,
+    # so that its points number the values in the order of the data rather than
+    # the other way about the globe
+    inc = 10.0
+    lon_values = np.arange(180.0, -inc, -inc)  # 180 down to 0, nineteen columns
+    lat_values = 10.0 - inc * np.arange(3)
+    if ascending:
+        lat_values = lat_values[::-1]
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert spec["grid"] == [inc, inc]
+    assert spec["area"] == [float(np.max(lat_values)), 0.0, float(np.min(lat_values)), 180.0]
+    assert spec["order"] == ("i-j+" if ascending else "i-j-")
+
+    # the points of the eckit grid, in the order eckit iterates them, are the mesh
+    # of the axes in the row-major order of the data: a value read by this spec
+    # sits on its own meridian
+    eckit_grid = eckit_geo.Grid(spec)
+    ek_lat, ek_lon = (np.asarray(value).reshape(-1) for value in eckit_grid.to_latlons())
+    data_lat, data_lon = np.meshgrid(lat_values, lon_values, indexing="ij")
+    assert ek_lat.shape == ek_lon.shape == data_lat.reshape(-1).shape
+    assert np.allclose(ek_lat, data_lat.reshape(-1))
+    assert np.allclose(ek_lon, data_lon.reshape(-1))
+
+
+def test_meshed_grid_spec_wrapped_longitudes_rejects_non_wrap():
+    # a last longitude which is not the first meridian again leaves the axis
+    # irregular: only the repeat of the first meridian is read as the east edge
+    inc = 10.0
+    lat_values = 10.0 - 1.0 * np.arange(5)
+    lon_values = np.concatenate((-180.0 + inc * np.arange(36), [-179.9]))
+
+    grid = _meshed_grid(lat_values, lon_values)
+    assert grid.grid_spec is None
+    assert grid.repeated_lon_dim is None
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+def test_meshed_grid_spec_float64_simple_fraction_noise(ascending):
+    # a float64 axis stepped by the float32 of a simple fraction, the legacy of a
+    # grid quantised once in single precision and handed on in double (see the LAI
+    # sample): its uniform steps sit 3e-10 of a degree off the fraction, so the
+    # axis is regular but drifts some 1e-8 from its lattice over a run of points.
+    # The strict bar is met, and the float32 ulp drift bar lets the fraction's
+    # lattice tidy the increment and the corners of the spec
+    unit = float(np.float32(1 / 30))
+    npts = 25
+    lat_values = 39.96666670670868 - unit * np.arange(npts)
+    lon_values = -180.0 + unit * np.arange(31)
+    if ascending:
+        lat_values = lat_values[::-1]
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert spec["grid"] == pytest.approx([0.033333333333, 0.033333333333], abs=1e-12)
+    assert spec["area"] == pytest.approx([39.966666666667, -180.0, 39.166666666667, -179.0], abs=1e-11)
+    assert "reference" not in spec  # the corners sit on the 1/30 lattice
+    if ascending:
+        assert spec["order"] == "i+j+"
+    else:
+        assert "order" not in spec
+
+    # the tidied grid still describes the file's points: the noise it absorbs is
+    # the drift of the axis, at most a few hundred ulps of a float32
+    eckit_grid = eckit_geo.Grid(spec)
+    assert eckit_grid.shape == (npts, 31)
+    assert np.allclose(eckit_grid.distinct_latitudes(), sorted(lat_values, reverse=not ascending), atol=1e-6)
+    assert np.allclose(eckit_grid.distinct_longitudes(), lon_values, atol=1e-6)
+
+
+@pytest.mark.parametrize("ascending", [False, True])
+def test_meshed_grid_spec_float64_off_lattice_noise(ascending):
+    # a float64 axis stepped by 1/60 whose corners fall between the marks of the
+    # fraction, half a step off the meridian lattice (as in the storm track
+    # sample), is tidied onto the 1/240 lattice its corners share: the spec keeps
+    # the 12-decimal increment and states the half-step offset as a reference
+    noise = 1e-14 * np.sin(np.arange(25))
+    lat_values = 30.008333333333334 + np.arange(25) / 60.0 + noise
+    lon_values = -24.991666666666667 + np.arange(31) / 60.0 + 1e-14 * np.cos(np.arange(31))
+    if not ascending:
+        lat_values = lat_values[::-1]
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert spec["grid"] == pytest.approx([0.016666666667, 0.016666666667], abs=1e-12)
+    assert spec["area"] == pytest.approx(
+        [30.408333333333, -24.991666666667, 30.008333333333, -24.491666666667], abs=1e-11
+    )
+    assert spec["reference"] == pytest.approx([0.008333333333, 0.008333333333], abs=1e-11)
+    if ascending:
+        assert spec["order"] == "i+j+"
+    else:
+        assert "order" not in spec
+
+    eckit_grid = eckit_geo.Grid(spec)
+    assert eckit_grid.shape == (25, 31)
+    assert np.allclose(eckit_grid.distinct_latitudes(), sorted(lat_values, reverse=not ascending), atol=1e-6)
+    assert np.allclose(eckit_grid.distinct_longitudes(), lon_values, atol=1e-6)
+
+
+def test_meshed_grid_spec_float64_clean_increments_untouched():
+    # a float64 axis already carried at clean increments is left exactly as it is:
+    # the tidying of a noisy axis changes nothing for one that needs none
+    inc = 0.25
+    lat_values = 10.0 - inc * np.arange(4)
+    lon_values = 20.0 + inc * np.arange(4)
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert spec == {"grid": [inc, inc], "area": [10.0, 20.0, 9.25, 20.75]}
+
+
 def test_meshed_grid_spec_specific_area():
     north, west, south, east = 73, -27, 33, 45
     inc = 4
@@ -557,6 +745,250 @@ def test_meshed_grid_spec_irregular():
 def test_meshed_grid_spec_too_few_points():
     grid = _meshed_grid([10.0], [0.0])
     assert grid.grid_spec is None
+
+
+# The eckit-geo name a meshed grid goes by, and the two 1D axes its points are the
+# mesh of. The name is the one of the grid eckit builds from the detected spec, and
+# there is no name at all when no spec fits the axes: "unstructured" is a
+# one-dimensional list of points and would hide the shape of a mesh which is not a
+# grid, so such a mesh answers with None, as its spec and its eckit grid do. The
+# axes, on the other hand, are two 1D coordinates of the data whatever the grid type,
+# and a reader which keeps the mesh's own layout needs them.
+
+# the value a netCDF file leaves where it never wrote a coordinate
+NETCDF_DEFAULT_FILL = 9.969209968386869e36
+
+
+def _gaussian_n8_axes():
+    """The 16 Gaussian latitudes and 32 regular longitudes of an N8 mesh.
+
+    The latitudes are the roots of the Legendre polynomial of degree 16: no regular
+    spacing relates them, so no gridspec fits this mesh, and yet its points are the
+    mesh of two 1D axes.
+    """
+    x, _ = np.polynomial.legendre.leggauss(16)
+    return np.degrees(np.arcsin(x))[::-1], np.arange(32) * 11.25
+
+
+def test_meshed_grid_type_regular():
+    # a mesh which is a regular lat/lon grid is named after the eckit grid of its
+    # spec, and not after a spelling of its own
+    grid = _meshed_grid([10.0, 9.0, 8.0], [0.0, 1.0, 2.0, 3.0])
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(spec).type
+
+
+@pytest.mark.parametrize("inc", [0.25, 1.0, 2.5])
+def test_meshed_grid_type_global(inc):
+    # a global mesh, at some of the catalogue's increments, names the very grid eckit
+    # builds from the spec its axes are detected from
+    reference = eckit_geo.Grid({"grid": [inc, inc]})
+    lat_values = np.asarray(reference.distinct_latitudes())
+    lon_values = np.asarray(reference.distinct_longitudes())
+
+    grid = _meshed_grid(lat_values, lon_values)
+
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+
+def test_meshed_grid_type_wrapped_longitudes():
+    # an axis holding both edges of the globe: the spec reads its last column as the
+    # first meridian again, and the grid is a regular one, named as such
+    lat_values = np.array([90.0, 60.0, 30.0, 0.0, -30.0, -60.0, -90.0])
+    lon_values = np.arange(0.0, 361.0, 30.0)  # 0 to 360, the two edges of the globe
+    grid = _meshed_grid(lat_values, lon_values)
+
+    assert grid.grid_spec is not None
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+    # the axes stay the coordinates of the data: the mesh of the points holds every
+    # column of them, repeated meridian included
+    lat, lon = grid.distinct_latlons
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values)
+    assert lat.size * lon.size == grid.latlons[0].size
+
+
+def test_meshed_grid_type_irregular():
+    # no spec, and so no eckit-geo name for this mesh of two axes either
+    grid = _meshed_grid([10.0, 9.0, 7.0, 6.0], [0.0, 1.0, 2.0, 3.0])
+
+    assert grid.grid_spec is None
+    assert grid.grid_type is None
+
+
+def test_meshed_grid_type_gaussian_axes():
+    # regular Gaussian latitudes are no regular lat/lon grid: the mesh holds points
+    # eckit's "regular_ll" grid cannot, and the grid says it has no type rather than
+    # claiming one it cannot build a grid from
+    lat_values, lon_values = _gaussian_n8_axes()
+    grid = _meshed_grid(lat_values, lon_values)
+
+    assert grid.grid_spec is None
+    assert grid.grid_type is None
+
+
+def test_meshed_grid_distinct_latlons_subarea():
+    # the axes are a row head and a column head of the points, which multiply out
+    # into the mesh the grid numbers
+    lat_values = np.array([10.0, 8.0, 6.0, 4.0])
+    lon_values = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+    grid = _meshed_grid(lat_values, lon_values)
+
+    lat, lon = grid.distinct_latlons
+
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values)
+    assert lat.size * lon.size == grid.latlons[0].size
+
+    # and the same axes, whichever way round the variable indexes them: the points
+    # are the mesh with the latitude outermost either way
+    lon_major = MeshedGrid(
+        _coordinate("latitude", lat_values),
+        _coordinate("longitude", lon_values),
+        variable_dims=("longitude", "latitude"),
+    )
+
+    lat, lon = lon_major.distinct_latlons
+
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values)
+    assert lat.size * lon.size == lon_major.latlons[0].size
+
+
+def test_meshed_grid_distinct_latlons_gaussian_axes():
+    # the mesh of an irregular latitude axis is still the mesh of two 1D axes, and
+    # those are the coordinates of the data, exactly
+    lat_values, lon_values = _gaussian_n8_axes()
+    grid = _meshed_grid(lat_values, lon_values)
+
+    lat, lon = grid.distinct_latlons
+
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values)
+    assert lat.size == 16 and lon.size == 32
+    assert lat.size * lon.size == grid.latlons[0].size
+
+
+def test_meshed_grid_distinct_latlons_repeated_column():
+    # a westward longitude scan closing its circle on its own first meridian holds
+    # its points without that repeated column (see :attr:`MeshedGrid.repeated_lon_dim`):
+    # the axis is cut the same way, so that the two arrays still multiply out to
+    # exactly the points of the grid
+    lat_values = 90.0 - 10.0 * np.arange(19)
+    # one westward turn of the globe, 180 down to -170, closing on the 180 it started from
+    lon_values = np.concatenate((np.arange(180.0, -180.0, -10.0), [180.0]))
+    grid = _meshed_grid(lat_values, lon_values)
+
+    assert grid.grid_spec is None
+    assert grid.grid_type is None
+    assert grid.repeated_lon_dim == "longitude"
+
+    lat, lon = grid.distinct_latlons
+
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values[:-1])
+    assert lat.size * lon.size == grid.latlons[0].size == grid.latlons[1].size
+
+
+def test_meshed_grid_distinct_latlons_missing_point():
+    # a latitude the file never wrote is no point of the grid, and the axis of the
+    # points says so the way the points themselves do: with a NaN, never the raw value
+    lat_values = np.array([10.0, NETCDF_DEFAULT_FILL, 8.0])
+    lon_values = np.array([0.0, 1.0, 2.0])
+    grid = _meshed_grid(lat_values, lon_values)
+
+    lat, lon = grid.distinct_latlons
+
+    assert np.isnan(lat[1])
+    assert np.array_equal(lat[[0, 2]], lat_values[[0, 2]])
+    assert np.array_equal(lon, lon_values)
+    assert lat.size * lon.size == grid.latlons[0].size
+
+
+@pytest.mark.parametrize("nlat, nlon", [(0, 3), (3, 0)])
+def test_meshed_grid_distinct_latlons_empty_axis(nlat, nlon):
+    # an axis with no point in it leaves the mesh with none either: there is nothing
+    # to cut out of it, and no way to tell rows from columns, so both answers are empty
+    lat_values = 10.0 - np.arange(nlat, dtype=np.float64)
+    lon_values = np.arange(nlon, dtype=np.float64)
+    grid = _meshed_grid(lat_values, lon_values)
+
+    lat, lon = grid.distinct_latlons
+
+    assert lat.size == 0
+    assert lon.size == 0
+    assert grid.latlons[0].size == 0
+
+
+def test_unstructured_grid_distinct_latlons_none():
+    # the Gaussian mesh handed over as 2D coordinates instead of two axes: its points
+    # are the same, but the data has no 1D latitude and longitude to keep, so there
+    # are no distinct axes to report even where those points are a regular grid
+    lat_values, lon_values = _gaussian_n8_axes()
+    lat_2d, lon_2d = np.meshgrid(lat_values, lon_values)
+
+    grid = _unstructured_grid(lat_2d, lon_2d, dims=("y", "x"))
+
+    assert grid.distinct_latlons is None
+    assert grid.grid_type == "unstructured"
+
+    # a regular 2D mesh, whose points are detected as a grid, is no exception: the
+    # layout of the data is what it is, and 2D coordinates are not two axes
+    regular = _unstructured_grid(
+        np.repeat([10.0, 9.0, 8.0], 4).reshape(3, 4),
+        np.tile([0.0, 1.0, 2.0, 3.0], 3).reshape(3, 4),
+        dims=("y", "x"),
+    )
+
+    assert regular.grid_spec is not None
+    assert regular.distinct_latlons is None
+
+
+def test_xarray_grid_distinct_latlons_from_source_grid():
+    # the wrapper answers for its source grid, the way it does for the grid type
+    lat_values, lon_values = _gaussian_n8_axes()
+    meshed = _meshed_grid(lat_values, lon_values)
+
+    grid = XarrayGrid(latlon_grid=meshed)
+
+    assert grid.grid_type is None
+    lat, lon = grid.distinct_latlons
+    assert np.array_equal(lat, lat_values)
+    assert np.array_equal(lon, lon_values)
+
+    # a source grid with no axes of its own hands back nothing, and so does no
+    # source grid at all
+    lat_2d, lon_2d = np.meshgrid(lat_values, lon_values)
+    unstructured = XarrayGrid(latlon_grid=_unstructured_grid(lat_2d, lon_2d, dims=("y", "x")))
+
+    assert unstructured.distinct_latlons is None
+    assert XarrayGrid().distinct_latlons is None
+    assert XarrayGrid().grid_type is None
+
+
+def test_meshed_grid_type_of_a_netcdf_regular_ll_field():
+    # the meshed grid of a NetCDF file names itself after the eckit grid of the spec
+    # detected from its axes: the two agree on the name of the same grid
+    from earthkit.geo.grids.xarray.loader import variables
+    from earthkit.geo.utils.testing import get_test_data
+
+    ds = xr.open_dataset(get_test_data("test_single.nc", subfolder="xr"))
+    (variable,) = variables(ds)
+    grid = variable.xr_grid
+
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+    # and the axes it reports are the coordinates of the file itself
+    lat, lon = grid.distinct_latlons
+    assert np.array_equal(lat, ds["latitude"].values)
+    assert np.array_equal(lon, ds["longitude"].values)
 
 
 @pytest.mark.parametrize("inc", INCREMENTS)
@@ -930,6 +1362,490 @@ def test_unstructured_grid_spec_reduced_gg_octahedral_vs_classical():
     assert grid_n.grid_spec == {"grid": "N32"}
 
 
+# the CF grid mapping of an octahedral reduced Gaussian grid, as the conventions
+# give it (Appendix F, "Reduced Gaussian") and as t2m_O1280.nc does
+CF_OCTAHEDRAL_MAPPING = {
+    "grid_mapping_name": "reduced_gaussian",
+    "grid_subtype": "octahedral",
+    "latitude_dimension": "lat",
+    "points_per_latitude": "pl",
+}
+CF_OCTAHEDRAL_MAPPING_ACCUMULATED = {
+    "grid_mapping_name": "reduced_gaussian",
+    "grid_subtype": "octahedral",
+    "latitude_dimension": "lat",
+    "accumulated_points_per_latitude": "apl",
+}
+# the same mapping for a classical ("normal") reduced Gaussian grid
+CF_NORMAL_MAPPING = dict(CF_OCTAHEDRAL_MAPPING, grid_subtype="normal")
+CF_NORMAL_MAPPING_ACCUMULATED = dict(CF_OCTAHEDRAL_MAPPING_ACCUMULATED, grid_subtype="normal")
+
+
+def _octahedral_pl(n, accumulated=False):
+    # the CF points per latitude of an O<n> grid: 20 points on the line closest to
+    # each pole, 4 more on every line towards the equator, the southern half of the
+    # table mirroring the northern one
+    north = 20 + 4 * np.arange(n, dtype=np.int64)
+    pl = np.concatenate((north, north[::-1]))
+    return np.cumsum(pl) if accumulated else pl
+
+
+def _row_sizes(lat):
+    # the number of points on each latitude line, in the order the points come
+    lat = np.round(np.asarray(lat, dtype=np.float64), 9)
+    changes = np.flatnonzero(np.diff(lat) != 0)
+    return np.diff(np.concatenate(([-1], changes, [len(lat) - 1])))
+
+
+def _normal_pl(n):
+    # the points per latitude of a classical reduced Gaussian grid, read off the grid
+    # eckit builds: palindromic like an octahedral table, but its rows do not grow by
+    # 4 points at a time
+    lat, _ = eckit_geo.Grid({"grid": f"N{n}"}).to_latlons()
+    return _row_sizes(lat)
+
+
+@pytest.mark.parametrize("n", [16, 80])
+@pytest.mark.parametrize("accumulated", [False, True])
+def test_cf_reduced_gaussian_grid_spec(n, accumulated):
+    pl = _octahedral_pl(n, accumulated=accumulated)
+    n_points = int(_octahedral_pl(n).sum())
+    mapping = CF_OCTAHEDRAL_MAPPING_ACCUMULATED if accumulated else CF_OCTAHEDRAL_MAPPING
+    index = np.arange(n_points, dtype=np.int32)
+
+    spec = cf_reduced_gaussian_grid_spec(mapping, pl, n_points, index, accumulated=accumulated)
+    assert spec == {"grid": f"O{n}"}
+
+    # the grid is named after the number of lines of one hemisphere, half the table
+    assert spec["grid"] == f"O{pl.size // 2}"
+
+    # the subtype is case-insensitive, and a netCDF attribute may come as bytes
+    for spelling in ("Octahedral", "  octahedral ", b"OCTAHEDRAL"):
+        attrs = dict(mapping, grid_subtype=spelling)
+        assert cf_reduced_gaussian_grid_spec(attrs, pl, n_points, index, accumulated=accumulated) == spec
+
+    # the point count is the size of the index dimension, which may be left to the index
+    assert cf_reduced_gaussian_grid_spec(mapping, pl, None, index, accumulated=accumulated) == spec
+
+    # an accumulated table is only read as one when the mapping says so
+    other = not accumulated
+    assert cf_reduced_gaussian_grid_spec(mapping, pl, n_points, index, accumulated=other) is None
+
+
+def test_cf_reduced_gaussian_grid_spec_reversed_latitude_table():
+    # a file whose latitude lines run from the South Pole describes the same grid:
+    # an octahedral table reads the same from either end, and it is the index, not
+    # the table, which says in which order the points come
+    pl = _octahedral_pl(16)
+    assert np.array_equal(pl, pl[::-1])
+
+    spec = cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl[::-1], 1600, np.arange(1600))
+    assert spec == {"grid": "O16"}
+
+
+def test_cf_reduced_gaussian_grid_spec_accumulated_table():
+    counts = _octahedral_pl(16)
+    index = np.arange(1600)
+    accumulated = np.cumsum(counts)
+    # the accumulated table of a file whose latitudes run south to north is the same
+    # cumulative sum, the table of points per latitude being palindromic
+    assert np.array_equal(accumulated, np.cumsum(counts[::-1]))
+
+    spec = cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING_ACCUMULATED, accumulated, 1600, index, True)
+    assert spec == {"grid": "O16"}
+
+    # a table which is not the cumulative sum of the counts, but that of the counts
+    # plus an offset, is not one: read as a cumulative sum, its first line would hold
+    # 21 points, where an octahedral grid has 20
+    spec = cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING_ACCUMULATED, accumulated + 1, 1600, index, True)
+    assert spec is None
+
+
+def test_cf_reduced_gaussian_grid_spec_o1280():
+    # the grid of t2m_O1280.nc: 2560 latitude lines, 6599680 points, its pl running
+    # 20, 24, 28, ... mirrored in the southern hemisphere
+    pl = _octahedral_pl(1280)
+    n_points = int(pl.sum())
+    assert pl.size == 2560
+    assert n_points == 6599680
+
+    index = np.arange(n_points, dtype=np.int64)
+    assert cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl, n_points, index) == {"grid": "O1280"}
+
+    accumulated = _octahedral_pl(1280, accumulated=True)
+    spec = cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING_ACCUMULATED, accumulated, n_points, index, True)
+    assert spec == {"grid": "O1280"}
+
+
+def test_cf_reduced_gaussian_grid_spec_is_an_eckit_grid():
+    # the gridspec the function builds is the one eckit builds the same grid from,
+    # whose points are the ones the CF metadata describes
+    for n in (16, 80):
+        pl = _octahedral_pl(n)
+        n_points = int(pl.sum())
+        spec = cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl, n_points, np.arange(n_points))
+
+        eckit_grid = eckit_geo.Grid(spec)
+        assert eckit_grid.shape == (n_points,)
+
+        lat, lon = eckit_grid.to_latlons()
+        assert np.array_equal(_row_sizes(lat), pl)
+
+        # eckit starts every line at the Greenwich meridian, which is why a grid
+        # whose first meridian is elsewhere has no O<n> gridspec
+        assert np.allclose(np.asarray(lon)[:20], 18.0 * np.arange(20))
+
+
+def test_cf_reduced_gaussian_grid_spec_needs_a_known_subtype():
+    # a subtype which names neither of the two grids eckit can build from a table
+    # names no grid at all
+    octahedral = _octahedral_pl(16)
+    unnamed = dict(CF_OCTAHEDRAL_MAPPING, grid_subtype=None)
+    for attrs in (
+        unnamed,
+        {"grid_mapping_name": "reduced_gaussian"},
+        dict(CF_OCTAHEDRAL_MAPPING, grid_subtype="linear"),
+        dict(CF_OCTAHEDRAL_MAPPING, grid_subtype=42),
+    ):
+        for pl, n in ((octahedral, 1600), (_normal_pl(16), 1688)):
+            assert cf_reduced_gaussian_grid_spec(attrs, pl, n, np.arange(n)) is None
+
+    # the table of an octahedral grid is not the classical table of the same
+    # resolution, nor the classical one octahedral: each subtype is checked
+    # against its own tables
+    for attrs, pl, n in (
+        (CF_OCTAHEDRAL_MAPPING, _normal_pl(16), 1688),
+        (CF_OCTAHEDRAL_MAPPING, _normal_pl(80), 35718),
+        (CF_NORMAL_MAPPING, octahedral, 1600),
+        (CF_NORMAL_MAPPING, _octahedral_pl(80), 28480),
+    ):
+        assert cf_reduced_gaussian_grid_spec(attrs, pl, n, np.arange(n)) is None
+
+
+@pytest.mark.parametrize("n", [16, 80])
+@pytest.mark.parametrize("accumulated", [False, True])
+def test_cf_reduced_gaussian_grid_spec_normal(n, accumulated):
+    # a classical grid is detected when its table of points per latitude is exactly
+    # the one eckit builds the N<n> grid from
+    pl = _normal_pl(n)
+    n_points = int(pl.sum())
+    mapping = CF_NORMAL_MAPPING_ACCUMULATED if accumulated else CF_NORMAL_MAPPING
+    counts = np.cumsum(pl) if accumulated else pl
+    index = np.arange(n_points, dtype=np.int32)
+
+    spec = cf_reduced_gaussian_grid_spec(mapping, counts, n_points, index, accumulated=accumulated)
+    assert spec == {"grid": f"N{n}"}
+
+    # the grid is named after the number of lines of one hemisphere, half the table
+    assert spec["grid"] == f"N{pl.size // 2}"
+
+    # the subtype is case-insensitive, and a netCDF attribute may come as bytes
+    for spelling in ("Normal", "  NORMAL ", b"normal"):
+        attrs = dict(mapping, grid_subtype=spelling)
+        assert cf_reduced_gaussian_grid_spec(attrs, counts, n_points, index, accumulated=accumulated) == spec
+
+    # the point count is the size of the index dimension, which may be left to the index
+    assert cf_reduced_gaussian_grid_spec(mapping, counts, None, index, accumulated=accumulated) == spec
+
+    # an accumulated table is only read as one when the mapping says so
+    other = not accumulated
+    assert cf_reduced_gaussian_grid_spec(mapping, counts, n_points, index, accumulated=other) is None
+
+    if not accumulated:
+        # a classical table reads the same from either end, like an octahedral one
+        assert cf_reduced_gaussian_grid_spec(mapping, pl[::-1].copy(), n_points, index) == spec
+
+        # a whole number of points per line, given as floats, is still the same table
+        assert cf_reduced_gaussian_grid_spec(mapping, pl.astype(np.float64), n_points, index) == spec
+
+
+def test_cf_reduced_gaussian_grid_spec_normal_n1280():
+    # the largest classical resolution: its table holds 2560 lines and adds up to
+    # 8505906 points, and reading that table off the eckit grid, once, takes about
+    # half a second
+    pl = _normal_pl(1280)
+    n_points = int(pl.sum())
+    assert pl.size == 2560
+    assert n_points == 8505906
+
+    index = np.arange(n_points, dtype=np.int64)
+    assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, pl, n_points, index) == {"grid": "N1280"}
+
+    accumulated = np.cumsum(pl)
+    spec = cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING_ACCUMULATED, accumulated, n_points, index, True)
+    assert spec == {"grid": "N1280"}
+
+
+def test_cf_reduced_gaussian_grid_spec_normal_is_an_eckit_grid():
+    # the gridspec built for a classical table is the one eckit builds the same
+    # grid from, whose points are the ones the CF metadata describes
+    for n in (16, 80):
+        pl = _normal_pl(n)
+        n_points = int(pl.sum())
+        spec = cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, pl, n_points, np.arange(n_points))
+
+        eckit_grid = eckit_geo.Grid(spec)
+        assert eckit_grid.shape == (n_points,)
+
+        lat, lon = eckit_grid.to_latlons()
+        assert np.array_equal(_row_sizes(lat), pl)
+
+        # as for the octahedral grid, every line starts at the Greenwich meridian
+        first_row = int(pl[0])
+        assert np.allclose(np.asarray(lon)[:first_row], 360.0 / first_row * np.arange(first_row))
+
+
+def test_cf_reduced_gaussian_grid_spec_normal_rejects():
+    # a table shaped like a Gaussian one, mirrored and adding up to the points of
+    # the grid, which is nevertheless the table of no classical resolution, names
+    # no grid: it is not detected rather than guessed at
+    pl = _normal_pl(16)
+    n_points = int(pl.sum())
+    index = np.arange(n_points)
+
+    # one line with a point more, its mirror with it too: the table still mirrors
+    # itself, and adds up to the point count of the grid it now claims
+    changed = pl.copy()
+    changed[1] += 1
+    changed[-2] += 1
+    assert np.array_equal(changed, changed[::-1])
+    assert int(changed.sum()) == n_points + 2
+    assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, changed, n_points + 2, np.arange(n_points + 2)) is None
+
+    # the two first lines swapped, and with them the last two: a table of the very
+    # same counts, in an order no grid has them
+    swapped = pl.copy()
+    swapped[[0, 1]] = swapped[[1, 0]]
+    swapped[[-2, -1]] = swapped[[-1, -2]]
+    assert np.array_equal(swapped, swapped[::-1])
+    assert int(swapped.sum()) == n_points
+    assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, swapped, n_points, index) is None
+
+    # a table of 34 lines names N17, which is no classical resolution: eckit builds
+    # no grid of that name, and the table is checked against nothing
+    longer = np.concatenate(([24], pl, [24]))
+    assert int(longer.sum()) == n_points + 48
+    assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, longer, n_points + 48, np.arange(n_points + 48)) is None
+
+    # a table which does not mirror itself
+    unmirrored = pl.copy()
+    unmirrored[1] += 3
+    unmirrored[2] -= 3
+    assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, unmirrored, n_points, index) is None
+
+    # a table which adds up to another number of points than the grid has
+    assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, pl, n_points + 8, np.arange(n_points + 8)) is None
+    assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, pl, n_points, index[:-1]) is None
+
+    # an index which does not number the points of a global grid
+    for values in (
+        index[::-1].copy(),  # reversed: the points come south to north
+        index + 1,  # offset: a regional grid keeps the numbers of the global grid
+        np.arange(0, 2 * n_points, 2),  # gapped: every other point of the global grid
+    ):
+        assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, pl, n_points, values) is None
+
+    # eckit starts an N<n> grid at Greenwich, as it does an O<n> one
+    attrs = dict(CF_NORMAL_MAPPING, longitude_of_first_meridian=2.5)
+    assert cf_reduced_gaussian_grid_spec(attrs, pl, n_points, index) is None
+
+
+@pytest.mark.parametrize("grid_mapping_name", [None, "healpix", "reduced_gaussian_grid"])
+def test_cf_reduced_gaussian_grid_spec_needs_the_cf_mapping(grid_mapping_name):
+    attrs = dict(CF_OCTAHEDRAL_MAPPING)
+    if grid_mapping_name is None:
+        del attrs["grid_mapping_name"]
+    else:
+        attrs["grid_mapping_name"] = grid_mapping_name
+
+    assert cf_reduced_gaussian_grid_spec(attrs, _octahedral_pl(16), 1600, np.arange(1600)) is None
+
+    # not a mapping at all
+    assert cf_reduced_gaussian_grid_spec(None, _octahedral_pl(16), 1600, np.arange(1600)) is None
+    assert cf_reduced_gaussian_grid_spec("reduced_gaussian", _octahedral_pl(16), 1600, np.arange(1600)) is None
+
+
+@pytest.mark.parametrize("meridian", [10.0, -0.5, np.float32(180.0), "not a number", np.array([0.0, 10.0])])
+def test_cf_reduced_gaussian_grid_spec_rejects_first_meridian(meridian):
+    # eckit starts an O<n> grid at Greenwich, so a grid whose first line starts
+    # elsewhere cannot be described by the gridspec
+    attrs = dict(CF_OCTAHEDRAL_MAPPING, longitude_of_first_meridian=meridian)
+    assert cf_reduced_gaussian_grid_spec(attrs, _octahedral_pl(16), 1600, np.arange(1600)) is None
+
+    # absent, None, or 0, is the Greenwich meridian eckit builds
+    for value in (None, 0, 0.0, np.float64(0.0), "0.0"):
+        attrs = dict(CF_OCTAHEDRAL_MAPPING, longitude_of_first_meridian=value)
+        assert cf_reduced_gaussian_grid_spec(attrs, _octahedral_pl(16), 1600, np.arange(1600)) == {"grid": "O16"}
+
+
+def test_cf_reduced_gaussian_grid_spec_rejects_index():
+    pl = _octahedral_pl(16)
+    index = np.arange(1600)
+
+    # west to east, north to south, from 0 to the last point: an index which does not
+    # number the points that way is not a global grid's index
+    for values in (
+        index[::-1].copy(),  # reversed: the points come south to north
+        index + 1,  # offset: a regional grid keeps the numbers of the global grid
+        np.arange(0, 3200, 2),  # gapped: every other point of the global grid
+        np.zeros(1600, dtype=np.int64),  # no numbering at all
+        index[:-1],  # one point short of the count the table adds up to
+        np.full(1600, np.nan),  # a point no index has a number for
+        None,  # no index to check the order of the points against
+    ):
+        assert cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl, 1600, values) is None
+
+    # a non-integer index does not number the points either
+    assert cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl, 1600, index + 0.5) is None
+
+
+def test_cf_reduced_gaussian_grid_spec_rejects_points_per_latitude():
+    pl = _octahedral_pl(16)
+
+    # a table whose rows do not hold 20, 24, ... points, mirrored in the south
+    for values in (
+        np.r_[pl[:3], pl[3] + 4, pl[4:]],  # one line with too many points
+        20 + 4 * (np.arange(32) // 2),  # every line twice: a table which is not mirrored
+        np.full(32, 20),  # the same number of points on every line
+        pl[:31],  # an odd number of lines, which is no table of two hemispheres
+        np.array([], dtype=np.int64),  # no lines at all
+        pl.astype(np.float64).reshape(2, 16),  # not a 1D table
+        np.array(["20"] * 32),  # a table of strings, not of counts
+        np.full(32, 2**64 - 1, dtype=np.uint64),  # counts no number of points adds up to
+        [20, [24] * 31],  # not an array at all
+        None,  # the mapping names a variable the dataset does not have
+    ):
+        assert cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, values, 1600, np.arange(1600)) is None
+
+    # a whole number of points per line, given as floats, is still the same table
+    spec = cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl.astype(np.float64), 1600, np.arange(1600))
+    assert spec == {"grid": "O16"}
+
+
+def test_cf_reduced_gaussian_grid_spec_rejects_point_count():
+    pl = _octahedral_pl(16)
+
+    # the table adds up to fewer points than the grid has
+    assert cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl, 1604, np.arange(1604)) is None
+
+    # and more points than it has: the table of an O80 grid, which sums up to 28480,
+    # against an index over 1600 points
+    assert cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, _octahedral_pl(80), 1600, np.arange(1600)) is None
+
+    # the count and the index disagree on how many points the grid has
+    assert cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl, 1600, np.arange(1601)) is None
+
+    # a count which is not a number of points
+    assert cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl, 1600.5, np.arange(1600)) is None
+    assert cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl, -1600, np.arange(1600)) is None
+    assert cf_reduced_gaussian_grid_spec(CF_OCTAHEDRAL_MAPPING, pl, 10**20, np.arange(1600)) is None
+
+
+def _spy_classical_pl(monkeypatch):
+    """Record the calls :func:`cf_reduced_gaussian_grid_spec` makes on the eckit reference table.
+
+    The spy delegates to the real :func:`_classical_pl`, so an input which does
+    reach it still gets its table and the detection itself is unchanged, and
+    ``monkeypatch`` takes the spy away once the test is done. Recording the calls
+    is more robust than counting cache misses: a lookup served from the cache is
+    still a lookup, while what these tests ask is whether the function was called
+    at all.
+
+    Returns
+    -------
+    list
+        The list of ``rows`` the spy saw, filled in as the calls are made.
+    """
+    from earthkit.geo.grids.xarray import grid_spec
+
+    calls = []
+    reference = grid_spec._classical_pl
+
+    def spy(rows):
+        calls.append(rows)
+        return reference(rows)
+
+    monkeypatch.setattr(grid_spec, "_classical_pl", spy)
+    return calls
+
+
+def test_cf_reduced_gaussian_grid_spec_normal_rejects_before_the_eckit_table(monkeypatch):
+    # a classical grid is only checked against the eckit table once the cheap
+    # checks have found the candidate to be shaped like a grid at all: building
+    # the table means generating every point of the N<n> grid, and a table which
+    # does not mirror itself, or does not hold the points of the grid it claims,
+    # or an index which does not number those points, is no grid whoever's table
+    # it might be, and must not cost a grid build
+    pl = _normal_pl(16)
+    n_points = int(pl.sum())
+    index = np.arange(n_points)
+
+    unmirrored = pl.copy()
+    unmirrored[1] += 3
+    unmirrored[2] -= 3
+
+    off_greenwich = dict(CF_NORMAL_MAPPING, longitude_of_first_meridian=2.5)
+    gapped = np.arange(0, 2 * n_points, 2)
+
+    # each case fails one cheap check, on an input which is otherwise the very
+    # table, count and index of the N16 grid
+    cases = [
+        ("a first meridian which is not Greenwich", off_greenwich, pl, n_points, index),
+        ("a table which does not mirror itself", CF_NORMAL_MAPPING, unmirrored, n_points, index),
+        ("a table with an odd number of lines", CF_NORMAL_MAPPING, pl[:-1], n_points, index),
+        ("a table the dataset does not hold", CF_NORMAL_MAPPING, None, n_points, index),
+        ("a number of points which is not one", CF_NORMAL_MAPPING, pl, n_points + 0.5, index),
+        # the table of an O16 grid, on the point count of the N16 grid it claims
+        ("a table short of the points of its grid", CF_NORMAL_MAPPING, _octahedral_pl(16), n_points, index),
+        ("an index with one point too few", CF_NORMAL_MAPPING, pl, n_points, index[:-1]),
+        ("no index at all", CF_NORMAL_MAPPING, pl, n_points, None),
+        ("an index which does not number whole points", CF_NORMAL_MAPPING, pl, n_points, index + 0.5),
+        ("an index numbered from 1", CF_NORMAL_MAPPING, pl, n_points, index + 1),
+        ("an index numbered from the last point", CF_NORMAL_MAPPING, pl, n_points, index[::-1].copy()),
+        ("an index numbering every other point", CF_NORMAL_MAPPING, pl, n_points, gapped),
+    ]
+
+    calls = _spy_classical_pl(monkeypatch)
+
+    for label, attrs, values, n, numbered in cases:
+        assert cf_reduced_gaussian_grid_spec(attrs, values, n, numbered) is None
+        assert calls == [], f"'{label}' was rejected only after building the eckit table"
+
+    # the positive control, without which the assertions above could pass on a
+    # spy nobody calls: the one input here for which the cheap checks are all it
+    # has to say is a valid classical grid, and that one does reach the table,
+    # once, and is detected
+    assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, pl, n_points, index) == {"grid": "N16"}
+    assert calls == [16]
+
+    # an octahedral table which holds its own 1600 points is the one candidate no
+    # cheap check can dismiss: it mirrors, and it counts. Only the eckit table can
+    # say it is no N16's, so that is what rejects it, at the cost of the lookup
+    assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, _octahedral_pl(16), 1600, np.arange(1600)) is None
+    assert calls == [16, 16]
+
+
+def test_cf_reduced_gaussian_grid_spec_normal_caches_the_eckit_table():
+    # the table of N<n> is read off the eckit grid once per resolution and kept:
+    # detecting the same classical grid again costs no second grid build, which
+    # for the larger resolutions is the expensive part of checking a file
+    from earthkit.geo.grids.xarray import grid_spec
+
+    pl = _normal_pl(16)
+    n_points = int(pl.sum())
+    index = np.arange(n_points)
+
+    # cleared here, so the counts below are this test's own whatever ran before it
+    grid_spec._classical_pl.cache_clear()
+
+    for _ in range(3):
+        assert cf_reduced_gaussian_grid_spec(CF_NORMAL_MAPPING, pl, n_points, index) == {"grid": "N16"}
+
+    info = grid_spec._classical_pl.cache_info()
+    assert info.misses == 1, "the reference table of N16 was built more than once"
+    assert info.hits == 2
+
+
 # the CF grid mapping attributes of a rotated latitude/longitude grid whose
 # north pole sits at (39.25, -162), as in the cordex sample
 ROTATED_MAPPING = {
@@ -1018,7 +1934,7 @@ def test_unstructured_grid_spec_rotated_unrecognised_axes():
 
 
 def test_rotation_projection():
-    from earthkit.geo.grids._regrid.data.xarray.grid_spec import rotation_projection
+    from earthkit.geo.grids.xarray.grid_spec import rotation_projection
 
     projection = rotation_projection(ROTATED_MAPPING)
     # eckit describes the rotation by its south pole, [longitude, latitude]
@@ -1419,7 +2335,7 @@ def test_unstructured_grid_spec_projected_nan_free_shift_is_rejected():
 def test_grid_spec_matches_rejects_non_finite_points():
     # the point check itself, on a plain regular lat/lon grid: a non-finite
     # coordinate of either side fails it, it never passes on a NaN
-    from earthkit.geo.grids._regrid.data.xarray.grid import _grid_spec_matches
+    from earthkit.geo.grids.xarray.grid import _grid_spec_matches
 
     spec = {"grid": [10.0, 10.0], "area": [50.0, 0.0, -50.0, 50.0]}
     grid = eckit_geo.Grid(spec)
@@ -1640,12 +2556,20 @@ def test_mesh_projection_grid_spec_projected_metadata_mismatch():
 
 def test_mesh_projection_grid_spec_projected_without_proj_string():
     # a mapping holding its projection in the CF parameters only, with neither
-    # proj4_params nor crs_wkt: the points are computable, but there is nothing
-    # a gridspec can be built from, so the grid falls back to unstructured
+    # proj4_params nor crs_wkt: pyproj makes a PROJ description of them, and the
+    # regular_xy spec is built from that
     grid = _mesh_projected_grid(X_VALUES, Y_VALUES, mapping=LAEA_CF)
+    spec = grid.grid_spec
 
-    assert grid.grid_spec is None
-    assert grid.grid_type == "unstructured"
+    assert isinstance(spec, dict)
+    assert spec["type"] == "regular_xy"
+    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
+    assert spec["y"] == pytest.approx([3210000.0, 3195000.0, -5000.0])
+    # the source is pyproj's own spelling of the CF parameters: the point check
+    # below is what vouches for it, not the string
+    assert spec["projection"]["type"] == "proj"
+    assert eckit_geo.Grid(spec).shape == (4, 6)
+    _assert_mesh_points_match(grid, spec)
 
     lat, lon = grid.latlons
     assert np.isfinite(lat).all() and np.isfinite(lon).all()
@@ -1821,7 +2745,7 @@ def test_unstructured_projection_grid_points_2d(caplog):
     # which the grid says out loud rather than handing out a mis-ordered scatter
     transposed = _unstructured_projected_grid(x_values, y_values, variable_dims=("j", "i"), dim_names=("i", "j"))
 
-    with caplog.at_level(logging.WARNING, logger="earthkit.geo.grids._regrid.data.xarray.grid"):
+    with caplog.at_level(logging.WARNING, logger="earthkit.geo.grids.xarray.grid"):
         x, y = transposed.xys
 
     assert "does not match grid indexing" in caplog.text
@@ -1882,7 +2806,7 @@ def test_unstructured_projection_grid_rejects_unpaired_coordinates():
 
 
 def test_proj_projection():
-    from earthkit.geo.grids._regrid.data.xarray.grid_spec import proj_projection
+    from earthkit.geo.grids.xarray.grid_spec import proj_projection
 
     assert proj_projection(PROJECTED_MAPPING) == {"type": "proj", "source": LAEA_PROJ4}
 
@@ -1894,8 +2818,16 @@ def test_proj_projection():
     assert proj_projection({}) is None
     assert proj_projection(None) is None
     assert proj_projection("not a mapping") is None
-    assert proj_projection({"grid_mapping_name": "lambert_azimuthal_equal_area"}) is None
-    assert proj_projection(dict(PROJECTED_MAPPING, proj4_params="   ")) is None
+
+    # a mapping which only names its projection: pyproj makes a CRS of the name
+    # alone, on default parameters and figure, and that is the description the
+    # gridspec is built from -- to be vetoed by the point check if it disagrees
+    named = proj_projection({"grid_mapping_name": "lambert_azimuthal_equal_area"})
+    assert named["type"] == "proj"
+    assert named["source"].startswith("+proj=laea")
+
+    # the same, when the PROJ string the mapping holds is blank
+    assert proj_projection(dict(PROJECTED_MAPPING, proj4_params="   ")) == named
 
     # a rotated grid mapping is left to rotation_projection, even with a PROJ string
     rotated = dict(ROTATED_MAPPING, proj4_params=LAEA_PROJ4)
@@ -1903,7 +2835,7 @@ def test_proj_projection():
 
 
 def test_regular_xy_grid_spec():
-    from earthkit.geo.grids._regrid.data.xarray.grid_spec import regular_xy_grid_spec
+    from earthkit.geo.grids.xarray.grid_spec import regular_xy_grid_spec
 
     projection = {"type": "proj", "source": LAEA_PROJ4}
 
