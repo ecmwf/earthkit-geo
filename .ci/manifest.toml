@@ -1,3 +1,12 @@
+[package]
+allow-stale-deps = true
+ci-pre-commit = false
+compiler-inputs = []
+full-history = true
+name = "earthkit-geo"
+repo = "ecmwf/earthkit-geo"
+visibility = "public"
+
 # An island for now: eckit, mir, and earthkit-data come from PyPI.
 [[deps]]
 build-type-input = "python-build-type"
@@ -36,16 +45,6 @@ python-version = "3.12"
 
 [[matrix.test.include]]
 python-version = "3.13"
-
-[package]
-allow-stale-deps = true
-ci-pre-commit = false
-compiler-inputs = []
-fork-pull-requests = false
-full-history = true
-name = "earthkit-geo"
-repo = "ecmwf/earthkit-geo"
-visibility = "public"
 
 [[trigger-downstream]]
 ref = "develop"
