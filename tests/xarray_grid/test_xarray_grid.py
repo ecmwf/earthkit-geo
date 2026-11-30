@@ -10,7 +10,7 @@
 import numpy as np
 import pytest
 
-from earthkit.geo.grids._regrid.data.xarray.loader import variables as get_variables
+from earthkit.geo.grids.xarray.loader import variables as get_variables
 from earthkit.geo.utils.testing import NO_COVJSON, covjson_to_xarray, get_test_data
 
 xr = pytest.importorskip("xarray")
@@ -321,6 +321,309 @@ def test_xarray_grid_netcdf_ll_twelfths():
 @pytest.mark.long_test
 @pytest.mark.download
 @pytest.mark.timeout(90)
+def test_xarray_grid_netcdf_ll_thirtieths_wrapped():
+    # a 1/30 degree float64 grid over the whole globe whose steps were quantised
+    # once in single precision, and whose longitude axis holds both edges: its
+    # last column repeats its first meridian, read as the eastern edge (see
+    # _inclusive_east_edge), and the residue of the quantisation is tidied onto
+    # the 1/30 lattice (see _regular_axis)
+    path = get_test_data("lai_subarea_latlon_1_per_30_jminus.nc", subfolder="xr")
+    ds = xr.open_dataset(path)
+
+    lat_num, lon_num = 2400, 10801
+
+    variables = get_variables(ds)
+    assert len(variables) == 3
+
+    for v in variables:
+        # the detected gridspec carries the tidied increment and the inclusive
+        # east edge, and no reference: the corners sit on the 1/30 lattice
+        spec = v.xr_grid.grid_spec
+        assert spec["grid"] == pytest.approx([0.033333333333, 0.033333333333], abs=1e-12)
+        assert spec["area"] == pytest.approx([39.966666666667, -180.0, -40.0, 180.0], abs=1e-9)
+        assert "order" not in spec  # the default, north to south latitude order
+        assert "reference" not in spec
+
+        ek_grid = v.ek_grid
+        assert ek_grid.type == "regular_ll"
+        # eckit counts a full turn of the globe as its 360/dlon distinct
+        # meridians, leaving the repeated edge column out of the grid
+        assert ek_grid.shape == (lat_num, round(360 / 0.033333333333))
+
+    v = variables[0]
+    ek_grid = v.ek_grid
+    assert v.xr_grid.variable_dims == ("lat", "lon")
+    # the loader records, on the variable too, the column the grid left out, so
+    # that the regridder can cut the values to the number of the grid's points
+    assert v.repeated_lon_dim == "lon"
+    lat, lon = v.xr_grid.latlons
+    assert lat.shape == (lat_num * lon_num,)
+
+    # the distinct meridians and parallels of the eckit grid are the file's
+    # coordinates, to within the noise of the axis (its last longitude repeats
+    # its first and is not a point of the grid)
+    assert np.allclose(ek_grid.distinct_latitudes(), ds["lat"].values, rtol=0, atol=1e-6)
+    data_lon = ds["lon"].values
+    assert abs((data_lon[-1] - data_lon[0] + 180.0) % 360.0 - 180.0) < 1e-9  # the wrap
+    dlon = (np.asarray(ek_grid.distinct_longitudes()) - data_lon[:-1] + 180.0) % 360.0 - 180.0
+    assert np.max(np.abs(dlon)) < 1e-6
+
+
+@pytest.mark.download
+@pytest.mark.timeout(90)
+def test_xarray_grid_netcdf_ll_sixtieths_off_lattice():
+    # a 1/60 degree float64 grid whose corners fall half an increment off the
+    # meridian and equator lattice: the increment and the corners are tidied
+    # onto the 1/240 lattice they share, and the offset is stated as a
+    # reference (see _snapped_axis)
+    path = get_test_data("storm_track_id_latlon_1_per_60_jminus.nc", subfolder="xr")
+    ds = xr.open_dataset(path)
+
+    lat_num, lon_num = 2400, 3600
+    variable_grid_dims = ("latitude", "longitude")
+
+    variables = get_variables(ds)
+    assert len(variables) == 1
+    v = variables[0]
+
+    spec = v.xr_grid.grid_spec
+    assert spec["grid"] == pytest.approx([0.016666666667, 0.016666666667], abs=1e-12)
+    assert spec["area"] == pytest.approx(
+        [69.991666666667, -24.991666666667, 30.008333333333, 34.991666666667], abs=1e-9
+    )
+    assert spec["order"] == "i+j+"
+    assert spec["reference"] == pytest.approx([0.008333333333, 0.008333333333], abs=1e-9)
+
+    ek_grid = v.ek_grid
+    assert ek_grid.type == "regular_ll"
+    assert ek_grid.order == "i+j+"
+    assert ek_grid.shape == (lat_num, lon_num)
+
+    # the grid built from the tidied spec sits on the file's lattice, to within
+    # the float64 noise of its coordinates
+    assert np.allclose(ek_grid.distinct_latitudes(), ds["latitude"].values, rtol=0, atol=1e-6)
+    assert np.allclose(ek_grid.distinct_longitudes(), ds["longitude"].values, rtol=0, atol=1e-6)
+
+    assert v.xr_grid.variable_dims == variable_grid_dims
+    lat, lon = v.xr_grid.latlons
+    assert lat.shape == (lat_num * lon_num,)
+    assert lon.shape == (lat_num * lon_num,)
+
+
+def _global_ll_dataset(n_extra_lon=0, as_points=False):
+    """A small synthetic global 10 degree lat/lon Dataset, optionally with a repeated last meridian.
+
+    ``n_extra_lon`` adds that many longitudes which repeat the first meridian (the
+    way a file holding both edges of the globe closes its circle, see
+    :func:`~earthkit.geo.grids.xarray.grid_spec._inclusive_east_edge`). With
+    ``as_points`` the coordinates come as the 2D fields of an unstructured scatter
+    over the values dimension, as a file which holds its grid per point writes
+    them; the extra longitudes then carry the eastern edge, +180, rather than the
+    repeated -180 of the mesh, which is the value a mesh cannot hold twice.
+    """
+    lats = 90.0 - 10.0 * np.arange(19)
+    lons = np.arange(-180.0, 180.0, 10.0)
+    if n_extra_lon:
+        lons = np.concatenate((lons, [-180.0 if not as_points else 180.0] * n_extra_lon))
+
+    if as_points:
+        lat2d, lon2d = np.meshgrid(lats, lons)
+        return xr.Dataset(
+            {"a": xr.Variable(["values"], np.arange(lat2d.size, dtype=np.float64))},
+            coords={
+                "lat2": ("values", lat2d.reshape(-1), {"standard_name": "latitude"}),
+                "lon2": ("values", lon2d.reshape(-1), {"standard_name": "longitude"}),
+            },
+        )
+
+    values = np.arange(len(lats) * len(lons), dtype=np.float64).reshape(len(lats), len(lons))
+    return xr.Dataset(
+        {"a": xr.Variable(["lat", "lon"], values)},
+        coords={"lat": lats, "lon": lons},
+    )
+
+
+def test_xarray_grid_meshed_spec_point_count_guard_falls_back(monkeypatch):
+    # a detected gridspec which builds a grid that does not hold as many points as
+    # the data does is rejected, and the grid keeps its unstructured treatment:
+    # only the longitude column which repeats the first meridian, and which the
+    # detection itself marks (see _detection), may be missing from the grid
+    ds = _global_ll_dataset()
+    (v,) = get_variables(ds)
+    assert v.ek_grid.type == "regular_ll"
+    assert v.ek_grid.shape == (19, 36)
+    assert v.repeated_lon_dim is None
+
+    # the same area on a 20 degree grid: half the latitudes, half the longitudes
+    monkeypatch.setattr(
+        "earthkit.geo.grids.xarray.grid.regular_ll_grid_spec",
+        lambda lats, lons: {"grid": [20.0, 20.0], "area": [90.0, -180.0, -90.0, 180.0]},
+    )
+
+    (v,) = get_variables(ds)
+    assert v.xr_grid.grid_spec is None
+    assert v.xr_grid.repeated_lon_dim is None
+    assert v.repeated_lon_dim is None
+    assert v.ek_grid.type == "unstructured_ll"
+
+    # the fallback points are still every point of the mesh
+    lat, lon = v.xr_grid.latlons
+    assert lat.size == 19 * 36
+    assert v.ek_grid.shape == (19 * 36,)
+
+
+def test_xarray_grid_inclusive_global_points_fall_back():
+    # a scatter of points which spans the globe to both edges, its last longitude
+    # stating the eastern meridian as +180 where its first says -180: the two are
+    # the same meridian, so the regular grid fitted to the distinct values holds
+    # fewer points than the data, and the point count guard rejects the spec (see
+    # UnstructuredGrid.grid_spec) -- the meshed reading of the same axes can drop
+    # a whole repeated column, a scatter of points cannot
+    ds = _global_ll_dataset(n_extra_lon=1, as_points=True)
+
+    (v,) = get_variables(ds)
+    assert v.xr_grid.grid_spec is None
+    assert v.repeated_lon_dim is None
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (19 * 37,)
+
+
+def _descending_global_dataset(repeat_at_tail=True):
+    """A small synthetic global Dataset scanned westward: 180 down to -180, with the first meridian repeated.
+
+    The mesh of :func:`_global_ll_dataset` turned about: 19 latitudes from pole to
+    pole by -10 degrees and one more longitude than the 36 that step once around
+    the globe, the eastermost meridian stated at the head of the axis and again at
+    its tail (there as +180, or as its twin -180, the value a mesh holds by the
+    other name). Such an axis is no wrap candidate (see
+    :func:`~earthkit.geo.grids.xarray.grid_spec._wrapped_lon_edge`).
+    """
+    lats = 90.0 - 10.0 * np.arange(19)
+    lons = np.concatenate((180.0 - 10.0 * np.arange(36), [180.0 if repeat_at_tail else -180.0]))
+    values = (1.0 + np.arange(19 * len(lons), dtype=np.float64)).reshape(19, len(lons))
+    values[:, -1] = values[:, 0]  # the repeated meridian holds the values of the first column
+
+    return xr.Dataset(
+        {"a": xr.Variable(["lat", "lon"], values)},
+        coords={"lat": lats, "lon": lons},
+    )
+
+
+@pytest.mark.parametrize("repeat_at_tail", [True, False])
+def test_xarray_grid_descending_wrapped_longitudes_fall_back(repeat_at_tail):
+    # a global mesh which closes its circle westward keeps its unstructured
+    # treatment, held one column short: the repeated first meridian sits at the
+    # tail of such an axis, where the values can be cut, so the points are the
+    # mesh without that column and the regrid handler drops it from the values
+    # too (see MeshedGrid._detection)
+    ds = _descending_global_dataset(repeat_at_tail=repeat_at_tail)
+
+    (v,) = get_variables(ds)
+    assert v.xr_grid.grid_spec is None
+    assert v.xr_grid.repeated_lon_dim == "lon"
+    assert v.repeated_lon_dim == "lon"
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (19 * 36,)
+
+    # the points are all distinct: no meridian is held twice, and they number
+    # the 36-column values the loader keeps
+    ek_lat, ek_lon = (np.asarray(value).reshape(-1) for value in v.ek_grid.to_latlons())
+    lons = ds.lon.values[:-1]
+    assert ek_lon.size == 19 * 36
+    assert np.all(ek_lon == np.tile(lons, 19))
+    assert len(np.unique(ek_lon)) == 36
+
+
+@pytest.mark.parametrize("repeat_at_tail", [True, False])
+def test_xarray_grid_descending_wrapped_longitudes_fall_back_lon_lat_stored(repeat_at_tail):
+    # the same westward mesh held the other way round: the fallback points do NOT
+    # follow the variable's dimension order, they follow the order the regrid
+    # handler flattens the values in -- the (lat, lon) the loader names as the
+    # grid dimensions of any meshed lat/lon data (adjust_variable_dim_order), the
+    # same flattening a wrapped grid's detection checks its spec's points against
+    # (see MeshedGrid._detection and MeshedGrid.latlons)
+    ds = _descending_global_dataset(repeat_at_tail=repeat_at_tail)
+    ds["a"] = ds["a"].transpose("lon", "lat")  # every value moved to another cell
+
+    (v,) = get_variables(ds)
+    assert v.xr_grid.grid_spec is None
+    assert v.xr_grid.repeated_lon_dim == "lon"
+    assert v.repeated_lon_dim == "lon"
+    assert list(v.geo_dims) == ["lat", "lon"]
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (19 * 36,)
+
+    # the points number the trimmed values exactly as the handler lays them out
+    # along geo_dims: the mesh, latitude outermost, longitude fastest, without
+    # the repeated column on either side
+    lats = ds.lat.values
+    lons = ds.lon.values[:-1]
+    lat, lon = v.xr_grid.latlons
+    assert np.all(lat == np.repeat(lats, len(lons)))
+    assert np.all(lon == np.tile(lons, len(lats)))
+    assert v.xr_grid.latlons[0].size == lats.size * lons.size
+
+    # a field whose values name their own meridian: on the point order above,
+    # every value lands on its own longitude; on the mesh in dimension order of
+    # the (lon, lat) storage, no value beyond the first row would
+    named = xr.Dataset(
+        {"a": xr.Variable(["lon", "lat"], np.tile(ds.lon.values, (19, 1)).T)},
+        coords={"lat": lats, "lon": ds.lon.values},
+    )
+    (vn,) = get_variables(named)
+    assert tuple(vn.geo_dims) == ("lat", "lon")
+    n_lat, n_lon = vn.xr_grid.latlons
+    flat = named["a"].isel(lon=slice(0, -1)).transpose("lat", "lon").values.reshape(-1)
+    assert np.all(n_lon == flat)  # the point's longitude is its value's
+    assert np.allclose(n_lat, np.repeat(lats, 36))
+
+
+def test_xarray_grid_meshed_spec_wrapped_point_order_guard(monkeypatch):
+    # a gridspec which leaves the repeated column out of its count but numbers the
+    # points in the wrong order is caught too: a wrapped axis may only become the
+    # grid whose points are the mesh of the data without that column, in the order
+    # of the data (see MeshedGrid._detection); here the honest spec is replaced by
+    # one eckit scans westward, and the detection rejects it on the points alone
+    ds = _global_ll_dataset(n_extra_lon=1)
+    (v,) = get_variables(ds)
+    assert v.ek_grid.type == "regular_ll"
+    assert v.repeated_lon_dim == "lon"
+
+    monkeypatch.setattr(
+        "earthkit.geo.grids.xarray.grid.regular_ll_grid_spec",
+        lambda lats, lons: {"grid": [10.0, 10.0], "area": [90.0, -180.0, -90.0, 180.0], "order": "i-j-"},
+    )
+
+    (v,) = get_variables(ds)
+    assert v.xr_grid.grid_spec is None
+    assert v.xr_grid.repeated_lon_dim is None
+    assert v.repeated_lon_dim is None
+    assert v.ek_grid.type == "unstructured_ll"
+
+
+def test_xarray_grid_descending_longitudes_are_detected_in_order():
+    # a regional mesh scanned westward is a regular grid: the spec states the
+    # descending scan, and the eckit grid numbers the points the way the data
+    # holds them -- every value on its own meridian
+    lats = 80.0 - 10.0 * np.arange(9)
+    lons = np.arange(180.0, -1.0, -10.0)
+    values = (1.0 + np.arange(9 * len(lons), dtype=np.float64)).reshape(9, len(lons))
+    ds = xr.Dataset({"a": xr.Variable(["lat", "lon"], values)}, coords={"lat": lats, "lon": lons})
+
+    (v,) = get_variables(ds)
+    assert v.ek_grid.type == "regular_ll"
+    assert v.xr_grid.grid_spec["order"] == "i-j-"
+    assert v.repeated_lon_dim is None
+
+    ek_lat, ek_lon = (np.asarray(value).reshape(-1) for value in v.ek_grid.to_latlons())
+    data_lat, data_lon = np.meshgrid(lats, lons, indexing="ij")
+    assert np.allclose(ek_lat, data_lat.reshape(-1))
+    assert np.allclose(ek_lon, data_lon.reshape(-1))
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
 def test_xarray_grid_laea():
     path = get_test_data("efas.nc", subfolder="xr")
     ds = xr.open_dataset(path)
@@ -399,7 +702,7 @@ def test_xarray_grid_polar_stereo_north():
     assert spec["x"] == [-3846875.0, 3746875.0, 6250.0]
     assert spec["y"] == [-5346875.0, 5846875.0, 6250.0]
 
-    from earthkit.geo.grids._regrid.data.xarray.grid_spec import proj_projection
+    from earthkit.geo.grids.xarray.grid_spec import proj_projection
 
     projection = proj_projection(dict(ds["polar_stereographic"].attrs))
     assert projection["type"] == "proj"
@@ -421,6 +724,279 @@ def test_xarray_grid_polar_stereo_north():
     assert np.max(np.abs(ek_lat - lat)) <= 1e-3
     dlon = np.max(np.abs((ek_lon - lon + 180.0) % 360.0 - 180.0))
     assert dlon <= 1e-3
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
+def test_xarray_grid_reduced_gaussian_O1280():
+    # a real IFS sample on an O1280 octahedral reduced Gaussian grid: the data
+    # variable carries no latitudes or longitudes of its own, only the
+    # "reduced_gaussian" grid mapping, so the grid has to be detected from that
+    path = get_test_data("t2m_O1280.nc", subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        points_num = 6599680
+
+        variables = get_variables(ds)
+
+        # only the data variable is returned: the "pl" Gaussian latitude coordinate
+        # and the scalar "reduced_gaussian" grid mapping are not
+        assert len(variables) == 1
+        v = variables[0]
+        assert v.name == "air_temperature"
+
+        assert v.xr_grid.grid_spec == {"grid": "O1280"}
+
+        assert v.xr_grid.variable_dims == ("reduced_gaussian_index",)
+        assert v.geo_dims == ("reduced_gaussian_index",)
+
+        assert v.ek_grid.type == "reduced_gg"
+        assert v.ek_grid.shape == (points_num,)
+
+        lat, lon = v.xr_grid.latlons
+        assert lat.shape == (points_num,)
+        assert lon.shape == (points_num,)
+
+        # the northernmost Gaussian parallel, held as its full row of 20 points
+        assert lat[:20] == pytest.approx(89.946, abs=1e-3)
+        assert lat[20] < lat[0]
+        assert lat[-1] == pytest.approx(-89.946, abs=1e-3)
+        assert lon[:20] == pytest.approx(18.0 * np.arange(20), abs=1e-3)
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
+def test_xarray_grid_reduced_gaussian_O32():
+    # a small synthetic file on an octahedral (grid_subtype "octahedral") reduced
+    # Gaussian grid, laid out like the real O1280 sample: the grid has to be
+    # detected from the "reduced_gaussian" grid mapping alone
+    path = get_test_data("t2m_O32.nc", subfolder="xr")
+
+    points_num = 5248
+
+    with xr.open_dataset(path) as ds:
+        variables = get_variables(ds)
+
+        # only the data variable is returned: the "pl" table and the scalar
+        # "reduced_gaussian" grid mapping are not
+        assert [v.name for v in variables] == ["air_temperature"]
+
+        v = variables[0]
+        assert v.xr_grid.grid_spec == {"grid": "O32"}
+        assert v.xr_grid.variable_dims == ("reduced_gaussian_index",)
+        assert v.geo_dims == ("reduced_gaussian_index",)
+
+        assert v.ek_grid.type == "reduced_gg"
+        assert v.ek_grid.shape == (points_num,)
+
+        lat, lon = v.xr_grid.latlons
+        assert lat.shape == (points_num,)
+        assert lon.shape == (points_num,)
+
+        # the northernmost Gaussian parallel, held as its full row of 20 points
+        assert np.allclose(lat[:20], lat[0])
+        assert lat[20] < lat[0]
+        assert np.allclose(lon[:20], 18.0 * np.arange(20))
+
+        # the points are the ones of the eckit grid built from the same spec
+        ek_lat, ek_lon = (np.asarray(a, dtype=np.float64) for a in v.ek_grid.to_latlons())
+        assert np.array_equal(lat, ek_lat)
+        assert np.array_equal(lon, ek_lon)
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("n, points_num", [(16, 1688), (80, 35718)])
+def test_xarray_grid_reduced_gaussian_normal_netcdf(n, points_num):
+    # a synthetic file on a classical (grid_subtype "normal") reduced Gaussian
+    # grid, written the way the real O1280 sample is: its attributes, its integer
+    # table of points per latitude and its scalar grid mapping come through the
+    # netCDF encoding, and the grid has to be detected from them
+    path = get_test_data(f"t2m_N{n}.nc", subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        variables = get_variables(ds)
+
+        # the grid mapping and the point table are skipped, as before: only the
+        # data variable is left, on the grid the mapping describes
+        assert [v.name for v in variables] == ["air_temperature"]
+
+        v = variables[0]
+        assert v.xr_grid.grid_spec == {"grid": f"N{n}"}
+        assert v.xr_grid.variable_dims == ("reduced_gaussian_index",)
+        assert v.geo_dims == ("reduced_gaussian_index",)
+
+        assert v.ek_grid.type == "reduced_gg"
+        assert v.ek_grid.shape == (points_num,)
+
+        lat, lon = v.xr_grid.latlons
+        assert lat.shape == (points_num,)
+        assert lon.shape == (points_num,)
+
+        # the northernmost Gaussian parallel, held as its full row of points: one
+        # latitude, longitudes spaced all the way round the globe from Greenwich
+        first_row = int(ds["pl"].values[0])
+        assert np.allclose(lat[:first_row], lat[0])
+        assert np.allclose(lon[:first_row], 360.0 / first_row * np.arange(first_row))
+
+        # the points are the ones of the eckit grid built from the same spec
+        ek_lat, ek_lon = (np.asarray(a, dtype=np.float64) for a in v.ek_grid.to_latlons())
+        assert np.array_equal(lat, ek_lat)
+        assert np.array_equal(lon, ek_lon)
+
+
+# the twelve CF reduced Gaussian sub-area files of the download server, cut by
+# tools/test-data/make_cf_reduced_gaussian_files.py from the real t2m_O1280 sample
+# and from the fixed global t2m_O32 and t2m_N80 files: the file, the global grid it
+# cuts, the case it holds, the number of points it keeps, and the [north, west,
+# south, east] area those points sit in -- None for the selective subset, which is
+# a scatter of points no area of the grid describes
+T2M_SUBAREA_FILES = [
+    pytest.param("t2m_O1280_area_east.nc", "O1280", "east", 10184, [50.0, 10.0, 40.0, 20.0], id="O1280-area-east"),
+    pytest.param("t2m_O1280_area_cross0.nc", "O1280", "cross0", 9058, [55.0, -5.0, 45.0, 5.0], id="O1280-area-cross0"),
+    pytest.param("t2m_O1280_band.nc", "O1280", "band", 10344, [45.0, 0.0, 44.7, 360.0], id="O1280-band"),
+    pytest.param("t2m_O1280_selective.nc", "O1280", "selective", 3101, None, id="O1280-selective"),
+    pytest.param("t2m_O32_area_east.nc", "O32", "east", 75, [60.0, 10.0, 30.0, 40.0], id="O32-area-east"),
+    pytest.param("t2m_O32_area_cross0.nc", "O32", "cross0", 123, [60.0, -10.0, 30.0, 40.0], id="O32-area-cross0"),
+    pytest.param("t2m_O32_band.nc", "O32", "band", 728, [40.0, 0.0, 20.0, 360.0], id="O32-band"),
+    pytest.param("t2m_O32_selective.nc", "O32", "selective", 852, None, id="O32-selective"),
+    pytest.param("t2m_N80_area_east.nc", "N80", "east", 571, [60.0, 10.0, 30.0, 40.0], id="N80-area-east"),
+    pytest.param("t2m_N80_area_cross0.nc", "N80", "cross0", 947, [60.0, -10.0, 30.0, 40.0], id="N80-area-cross0"),
+    pytest.param("t2m_N80_band.nc", "N80", "band", 5424, [40.0, 0.0, 20.0, 360.0], id="N80-band"),
+    pytest.param("t2m_N80_selective.nc", "N80", "selective", 5155, None, id="N80-selective"),
+]
+
+# the tolerance of the checks against the area a cut was made with: its points are
+# the exact ones of the global grid, so only their float representation can differ
+SUBAREA_TOL = 1e-6
+
+
+def _assert_in_area(lat, lon, area, tol=SUBAREA_TOL):
+    """Check flat points against the [north, west, south, east] area they were cut with.
+
+    Their latitudes are bounded by those of the area. Their longitudes are counted
+    from its western edge, modulo 360, so an area which crosses the Greenwich
+    meridian -- and whose points the file numbers from that meridian round the
+    globe -- holds the ones east of it and the ones west of it alike.
+    """
+    north, west, south, east = area
+    lat, lon = np.asarray(lat, dtype=np.float64), np.asarray(lon, dtype=np.float64)
+
+    assert lat.min() >= south - tol and lat.max() <= north + tol, (float(lat.min()), float(lat.max()))
+    offset = (lon - west) % 360.0
+    assert float(offset.max()) <= east - west + tol, (float(offset.max()), east - west)
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("filename,grid,kind,points,area", T2M_SUBAREA_FILES)
+def test_xarray_grid_reduced_gaussian_subarea_files(filename, grid, kind, points, area):
+    # a cut of a CF reduced Gaussian file keeps the global mapping and table of its
+    # source and holds a strictly increasing subset of the global index: the reader
+    # finds the area of the grid those points are, or, for a subset no area describes,
+    # the unstructured scatter of points the file holds
+    path = get_test_data(filename, subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        variables = get_variables(ds)
+        values = ds["air_temperature"].values
+
+        assert [v.name for v in variables] == ["air_temperature"]
+        (v,) = variables
+
+        assert v.xr_grid.variable_dims == ("reduced_gaussian_index",)
+        assert v.geo_dims == ("reduced_gaussian_index",)
+        assert v.ek_grid.shape == (points,)
+        assert values.shape == (1, 1, points)
+
+        # the file holds the temperatures of its source, within the range the
+        # generator checked them against, and not the zeros some test files used to
+        assert np.all(np.isfinite(values))
+        assert float(values.min()) >= 200.0 and float(values.max()) <= 330.0
+
+        lat, lon = v.xr_grid.latlons
+        spec = v.xr_grid.grid_spec
+        order = v.xr_grid.point_order
+
+        if kind == "selective":
+            # the points are a scatter, and the grid is built from them
+            assert spec is None
+            assert v.xr_grid.grid_type == "unstructured"
+            assert v.ek_grid.type == "unstructured_ll"
+            assert order is None
+
+            # the file's points are the global grid's points its CF index names:
+            # the same latitudes, and the same longitudes modulo 360
+            index = np.asarray(ds["reduced_gaussian_index"].values, dtype=np.int64)
+            assert index.size == points
+            assert np.array_equal(index, np.unique(index))
+            _assert_points_at_index(grid, index, lat, lon)
+        else:
+            assert v.xr_grid.grid_type == "reduced_gg"
+            assert v.ek_grid.type == "reduced_gg"
+            assert set(spec) == {"grid", "area"}
+            assert spec["grid"] == grid
+
+            north, west, south, east = spec["area"]
+            assert south <= north
+            # the area the detection names is the one the points were cut with, its
+            # latitudes the outermost lines the file holds, and a band of full lines
+            # the whole longitude circle from 0 to 360
+            if kind == "band":
+                assert west == pytest.approx(0.0, abs=SUBAREA_TOL)
+                assert east == pytest.approx(360.0, abs=SUBAREA_TOL)
+            else:
+                assert west % 360.0 == pytest.approx(area[1] % 360.0, abs=SUBAREA_TOL)
+                assert east % 360.0 == pytest.approx(area[3] % 360.0, abs=SUBAREA_TOL)
+            assert south >= area[2] - SUBAREA_TOL and north <= area[0] + SUBAREA_TOL
+
+            # an area crossing the Greenwich meridian is not the order eckit iterates
+            # its points in, which the grid carries as a permutation; the others are
+            if kind == "cross0":
+                assert order is not None
+                assert not np.array_equal(order, np.arange(order.size))
+            else:
+                assert order is None
+
+            _assert_in_area(lat, lon, area)
+
+            # the eckit grid of the spec holds the file's points, and its own point p
+            # sits at position order[p] of the file
+            ek_lat, ek_lon = _eckit_points(v.ek_grid)
+            index = np.arange(points) if order is None else np.asarray(order)
+            assert np.array_equal(np.asarray(lat)[index], ek_lat)
+            assert np.array_equal(np.asarray(lon)[index], ek_lon)
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("grid,points", [("O32", 5248), ("N16", 1688), ("N80", 35718)])
+def test_xarray_grid_reduced_gaussian_t2m_global_values(grid, points):
+    # the three small global files of the server used to hold all-zero values: the
+    # fixed ones hold the temperature of the t2m_O1280 sample regridded onto their
+    # grid, which they are still detected as, mapping and table unchanged
+    path = get_test_data(f"t2m_{grid}.nc", subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        variables = get_variables(ds)
+        values = ds["air_temperature"].values
+
+        assert [v.name for v in variables] == ["air_temperature"]
+        (v,) = variables
+
+        assert v.xr_grid.grid_spec == {"grid": grid}
+        assert v.ek_grid.type == "reduced_gg"
+        assert v.ek_grid.shape == (points,)
+        assert values.shape == (1, 1, points)
+
+        assert np.all(np.isfinite(values))
+        assert int(np.count_nonzero(values)) == values.size  # no point left at zero
+        assert float(values.min()) >= 200.0 and float(values.max()) <= 330.0
 
 
 # a Lambert azimuthal equal-area projection on GRS80, with the false easting and
@@ -789,20 +1365,33 @@ def test_xarray_grid_projected_axes_only_irregular_x():
 
 def test_xarray_grid_projected_axes_only_without_proj_string():
     # a grid mapping carrying its projection in the CF parameters alone: pyproj
-    # computes the points from them, but there is no PROJ description to build a
-    # gridspec from, so the grid keeps its unstructured treatment
+    # turns them into a PROJ description, so the regular_xy grid is detected from
+    # the axes, the mapping and that description alike
     ds = _projected_axes_only_dataset(mapping="cf")
 
     v = get_variables(ds)[0]
 
-    assert v.xr_grid.grid_spec is None
-    assert v.ek_grid.type == "unstructured_ll"
-    assert v.ek_grid.shape == (24,)
+    spec = v.xr_grid.grid_spec
+    assert spec["type"] == "regular_xy"
+    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
+    assert spec["y"] == pytest.approx([3210000.0, 3195000.0, -5000.0])
+    # the source is the PROJ description pyproj made of the CF parameters, whose
+    # exact spelling is its own; the point checks below are what vouches for it
+    assert spec["projection"]["type"] == "proj"
+
+    assert v.ek_grid.type == "regular_xy"
+    assert v.ek_grid.shape == (4, 6)
 
     lat, lon = v.xr_grid.latlons
     ref_lat, ref_lon = (a.reshape(-1) for a in _plane_latlons(ds["x"].values, ds["y"].values))
+    assert lat.shape == (24,)
     assert np.max(np.abs(lat - ref_lat)) <= 1e-3
     assert np.max(np.abs((lon - ref_lon + 180.0) % 360.0 - 180.0)) <= 1e-3
+
+    # the eckit grid built from the spec holds the same points, in the same order
+    ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+    assert np.max(np.abs(ek_lat - lat)) <= 1e-3
+    assert np.max(np.abs((ek_lon - lon + 180.0) % 360.0 - 180.0)) <= 1e-3
 
 
 # the plane coordinates of the scattered points of _projected_scatter_dataset:
@@ -1077,7 +1666,7 @@ def test_xarray_grid_explicit_grid_from_accessor(monkeypatch):
     # loader reorders (x, y) data onto it when it scans x fastest, and keeps
     # the order when it does not (the accessor is the loader's
     # grid_from_earthkit, replaced here so no earthkit-data is needed)
-    from earthkit.geo.grids._regrid.data.xarray import loader
+    from earthkit.geo.grids.xarray import loader
 
     ds = _projected_dataset()
     ds_t = ds.transpose("x", "y")
@@ -1092,6 +1681,639 @@ def test_xarray_grid_explicit_grid_from_accessor(monkeypatch):
     variable = get_variables(ds_t)[0]
     assert list(variable.geo_dims) == ["x", "y"]
     assert variable.ek_grid is unstructured
+
+
+def _cf_area_index(name: str, area) -> np.ndarray:
+    """The global CF indices, increasing, of the points of an eckit area grid.
+
+    Parameters
+    ----------
+    name : str
+        The name of the global grid, e.g. ``"O32"``.
+    area : Any
+        The ``[north, west, south, east]`` area of it.
+
+    Returns
+    -------
+    np.ndarray
+        The index of every point of the grid ``{"grid": name, "area": area}``,
+        sorted into the increasing order a CF file must hold them in.
+    """
+    from eckit.geo import Grid
+
+    from earthkit.geo.grids.xarray.reduced_gaussian import cf_reduced_gaussian_encoding
+
+    encoding = cf_reduced_gaussian_encoding(Grid({"grid": name, "area": area}))
+    assert encoding is not None, (name, area)
+
+    indices = np.asarray(encoding.indices, dtype=np.int64)
+    if encoding.order is None:
+        return indices
+    return indices[np.asarray(encoding.order)]
+
+
+def _global_grid_points(name: str) -> tuple:
+    """The flat ``(lat, lon)`` points of the global grid ``name``, in its index order.
+
+    A reduced Gaussian grid built without an area iterates exactly the points
+    the CF global index numbers, west to east and north to south, so its point
+    ``i`` is the one the index ``i`` names.
+    """
+    from eckit.geo import Grid
+
+    lat, lon = Grid({"grid": name}).to_latlons()
+    return np.asarray(lat, dtype=np.float64).reshape(-1), np.asarray(lon, dtype=np.float64).reshape(-1)
+
+
+def _selective_index(name: str = "O32") -> np.ndarray:
+    """The increasing global indices of a subset of ``name`` no area describes.
+
+    Two patches far apart: the latitude lines between them hold no point of the
+    file, and no area which keeps the lines of the one keeps the lines of the
+    other without the rows in between, so the subset is a selective one.
+    """
+    return np.union1d(_cf_area_index(name, [80, -170, 75, -130]), _cf_area_index(name, [-75, 10, -80, 50]))
+
+
+def _reduced_gaussian_dataset(n: int, **changes) -> xr.Dataset:
+    """A small synthetic dataset on a CF reduced Gaussian grid, ``O<n>`` or ``N<n>``.
+
+    Mirrors the structure of a real ``t2m_O1280.nc`` file: the data variable has
+    no per-point latitudes and longitudes, only a ``reduced_gaussian_index``
+    dimension numbering its points, and the grid those points sit on is
+    described by the scalar ``reduced_gaussian`` grid mapping variable and the
+    table of points per latitude it names.
+
+    Parameters
+    ----------
+    n : int
+        The Gaussian resolution of the grid: the dataset describes ``O<n>``, or
+        ``N<n>`` when ``classical``.
+    **changes
+        How to depart from the grid that is detected:
+
+        - ``classical``: describe a classical reduced Gaussian grid, with the
+          subtype "normal" and the table of points per latitude eckit builds the
+          ``N<n>`` grid from, instead of an octahedral one.
+        - ``ascending_lat``: run the table of latitudes south to north instead
+          of the usual north to south.
+        - ``accumulated``: hold the running total of the points per latitude,
+          named by ``accumulated_points_per_latitude``, instead of the counts.
+        - ``index_offset``: number the points from that value instead of 0, as a
+          subset of the global grid does.
+        - ``index_values``: number the points with these global indices instead
+          of the canonical numbering; the data variable then holds one value per
+          index, whichever part of the grid the file covers.
+        - ``index_reversed``: number them from the last point to the first.
+        - ``with_points``: hold the latitude and longitude of every point as 1D
+          auxiliary coordinates of the data variable along the point dimension,
+          as CF allows next to the mapping and the index.
+        - ``points_offset``: add that value to every auxiliary longitude (only
+          meaningful with ``with_points``).
+        - ``extra_index``: the name of an unrelated data variable which holds the
+          canonical numbering this variable's points do not, named as a reduced
+          Gaussian index; it comes first among the dataset's variables.
+        - ``second_index``: the name of a second coordinate of the data variable on
+          its point dimension, named as a reduced Gaussian index.
+        - ``second_variable``: the name of a copy of the data variable, adding a
+          second variable on the same grid to the dataset.
+        - ``pl_offset``: add that value to every line's point count.
+        - ``pl_swap``: swap the first two lines of the table, and with them the
+          last two: a table which still mirrors itself and adds up to the points
+          of the grid, but is the table of no grid eckit can name.
+        - ``grid_subtype``: the subtype the mapping declares, e.g. "normal".
+        - ``longitude_of_first_point``: the meridian the first point of every
+          line sits on.
+        - ``no_mapping``: drop the grid mapping variable.
+        - ``no_attr``: drop the data variable's ``grid_mapping`` attribute.
+
+    Returns
+    -------
+    xr.Dataset
+        The dataset.
+    """
+    from eckit.geo import Grid
+
+    if changes.get("classical"):
+        # a classical grid follows no rule a table could be computed from: its
+        # points per latitude, and its latitudes, are read off the grid eckit
+        # builds under the N<n> name the CF subtype "normal" stands for
+        lat_flat = np.asarray(Grid({"grid": f"N{n}"}).to_latlons()[0], dtype=np.float64)
+        starts = np.concatenate(([0], np.flatnonzero(np.diff(lat_flat) != 0) + 1))
+        counts = np.diff(np.concatenate((starts, [lat_flat.size]))).astype(np.int32)
+        latitudes = lat_flat[starts]
+    else:
+        counts = np.concatenate((20 + 4 * np.arange(n), (20 + 4 * np.arange(n))[::-1])).astype(np.int32)
+
+        # the Gaussian latitudes, one per line, north to south, as eckit's own grid gives them
+        lat_flat = np.asarray(Grid({"grid": f"O{n}"}).to_latlons()[0], dtype=np.float64)
+        lines = [lat_flat[0]]
+        for value in lat_flat[1:]:
+            if value != lines[-1]:
+                lines.append(value)
+        latitudes = np.asarray(lines)
+
+    points = int(counts.sum())
+
+    if changes.get("pl_swap"):
+        counts = counts[[1, 0, *range(2, counts.size - 2), counts.size - 1, counts.size - 2]]
+
+    if changes.get("pl_offset"):
+        counts = counts + changes["pl_offset"]
+
+    if changes.get("accumulated"):
+        pl_name, pl_values = "apl", np.cumsum(counts)
+    else:
+        pl_name, pl_values = "pl", counts
+
+    mapping = {
+        "grid_mapping_name": "reduced_gaussian",
+        "grid_subtype": changes.get("grid_subtype", "normal" if changes.get("classical") else "octahedral"),
+        "latitude_dimension": "lat",
+        "points_per_latitude" if pl_name == "pl" else "accumulated_points_per_latitude": pl_name,
+    }
+    if "longitude_of_first_point" in changes:
+        mapping["longitude_of_first_point"] = changes["longitude_of_first_point"]
+
+    index_values = changes.get("index_values")
+    if index_values is None:
+        index = np.arange(points, dtype=np.int32) + changes.get("index_offset", 0)
+    else:
+        index = np.asarray(index_values, dtype=np.int64)
+    if changes.get("index_reversed"):
+        index = index[::-1]
+    points = int(index.size)
+
+    index_attrs = {"standard_name": "reduced_gaussian_index", "units": "1"}
+
+    data_vars = {
+        "air_temperature": xr.Variable(
+            ("time", "height", "reduced_gaussian_index"),
+            np.zeros((1, 1, points), dtype=np.float32),
+            attrs={"standard_name": "air_temperature", "units": "K", "grid_mapping": "reduced_gaussian"},
+        ),
+        pl_name: xr.Variable(("lat",), pl_values, attrs={"long_name": "number of points per latitude", "units": "1"}),
+    }
+    if changes.get("extra_index"):
+        # a variable of the dataset which is not one of the data variable's
+        # coordinates, holding the numbering its points do not have
+        data_vars[changes["extra_index"]] = xr.Variable(
+            "reduced_gaussian_index", np.arange(points, dtype=np.int32), attrs=index_attrs
+        )
+
+    coords = {
+        "time": ("time", np.array(["2024-12-16"], dtype="datetime64[ns]")),
+        "height": ("height", np.array([2.0]), {"units": "m"}),
+        "reduced_gaussian_index": ("reduced_gaussian_index", index, index_attrs),
+        "lat": ("lat", latitudes, {"standard_name": "latitude", "units": "degrees_north"}),
+    }
+    if changes.get("second_index"):
+        # a second coordinate numbering the same points, so that the one the data
+        # follows cannot be told
+        coords[changes["second_index"]] = ("reduced_gaussian_index", np.arange(points, dtype=np.int32), index_attrs)
+
+    if changes.get("with_points"):
+        # CF lets a reduced Gaussian file hold the latitude and longitude of
+        # every point as 1D auxiliary coordinates, alongside the index and the
+        # mapping which place them just as well
+        grid_name = f"N{n}" if changes.get("classical") else f"O{n}"
+        point_lat, point_lon = _global_grid_points(grid_name)
+        coords["latitude"] = (
+            "reduced_gaussian_index",
+            point_lat[index],
+            {"standard_name": "latitude", "units": "degrees_north"},
+        )
+        coords["longitude"] = (
+            "reduced_gaussian_index",
+            point_lon[index] + changes.get("points_offset", 0.0),
+            {"standard_name": "longitude", "units": "degrees_east"},
+        )
+
+    ds = xr.Dataset(data_vars, coords=coords)
+    ds["reduced_gaussian"] = xr.DataArray(0, attrs=mapping)
+
+    if changes.get("ascending_lat"):
+        ds["lat"] = ("lat", latitudes[::-1])
+
+    if changes.get("no_mapping"):
+        del ds["reduced_gaussian"]
+    if changes.get("no_attr"):
+        del ds["air_temperature"].attrs["grid_mapping"]
+
+    if changes.get("second_variable"):
+        # another data variable of the dataset on the same grid, indexed by the
+        # same coordinate: a copy with the final attributes of the first
+        ds[changes["second_variable"]] = ds["air_temperature"]
+
+    return ds
+
+
+@pytest.mark.parametrize("n", [16, 80])
+def test_xarray_grid_reduced_gaussian(n):
+    from earthkit.geo.grids.xarray import ReducedGaussianGrid
+
+    ds = _reduced_gaussian_dataset(n)
+    points = ds.sizes["reduced_gaussian_index"]
+
+    variables = get_variables(ds)
+
+    # the grid mapping variable is skipped, and the point table has no grid
+    # coordinate of its own: only the data variable is left
+    assert [v.name for v in variables] == ["air_temperature"]
+
+    v = variables[0]
+    assert isinstance(v.xr_grid, ReducedGaussianGrid)
+    assert v.xr_grid.grid_spec == {"grid": f"O{n}"}
+    assert v.xr_grid.variable_dims == ("reduced_gaussian_index",)
+    assert v.geo_dims == ("reduced_gaussian_index",)
+
+    # the eckit grid is the octahedral one the spec names, built by eckit rather
+    # than gathered from coordinates the dataset does not hold
+    assert v.ek_grid.type == "reduced_gg"
+    assert v.ek_grid.shape == (points,)
+
+    lat, lon = v.xr_grid.latlons
+    assert lat.shape == (points,)
+    assert lon.shape == (points,)
+
+    # the first latitude line, the one closest to the north pole: points at the
+    # same latitude, spaced all the way round the globe from Greenwich
+    first_row = int(ds["pl"].values[0])
+    assert np.allclose(lat[:first_row], lat[0])
+    assert np.allclose(lon[:first_row], 360.0 / first_row * np.arange(first_row))
+
+
+def test_xarray_grid_reduced_gaussian_ascending_latitudes():
+    # the direction the table of latitudes runs in says nothing about the points,
+    # which the index numbers: the same grid, with the same points in the same order
+    descending = _reduced_gaussian_dataset(16)
+    ascending = _reduced_gaussian_dataset(16, ascending_lat=True)
+
+    v = get_variables(ascending)[0]
+    assert v.xr_grid.grid_spec == get_variables(descending)[0].xr_grid.grid_spec
+    assert "order" not in v.ek_grid.spec
+
+    lat, lon = v.xr_grid.latlons
+    ek_lat, ek_lon = (np.asarray(a, dtype=np.float64) for a in v.ek_grid.to_latlons())
+    assert np.array_equal(lat, ek_lat)
+    assert np.array_equal(lon, ek_lon)
+
+
+def test_xarray_grid_reduced_gaussian_accumulated():
+    # CF spells the table of points per latitude either as the counts themselves
+    # or as their running total along the latitude dimension
+    v = get_variables(_reduced_gaussian_dataset(16, accumulated=True))[0]
+    assert v.xr_grid.grid_spec == {"grid": "O16"}
+
+
+@pytest.mark.parametrize("changes", [{}, {"accumulated": True}, {"ascending_lat": True}])
+def test_xarray_grid_reduced_gaussian_normal(changes):
+    # a classical grid, subtype "normal", is detected from the table of points per
+    # latitude eckit builds the N<n> grid from: the same grid, the same points in
+    # the same order, whichever way its table is spelled
+    n = 16
+    reference = get_variables(_reduced_gaussian_dataset(n, classical=True))[0]
+    v = get_variables(_reduced_gaussian_dataset(n, classical=True, **changes))[0]
+
+    assert v.xr_grid.grid_spec == {"grid": f"N{n}"}
+    assert "order" not in v.ek_grid.spec
+
+    lat, lon = v.xr_grid.latlons
+    ref_lat, ref_lon = reference.xr_grid.latlons
+    assert np.array_equal(lat, ref_lat)
+    assert np.array_equal(lon, ref_lon)
+
+
+def test_xarray_grid_reduced_gaussian_normal_netcdf_ascending(tmp_path):
+    # the direction the table of latitudes runs in says nothing about the points,
+    # even once the file has been written and read back: both spellings describe
+    # the same grid, with the same points in the same order
+    pytest.importorskip("netCDF4")
+
+    paths = []
+    for name, changes in (("t2m_N16.nc", {}), ("t2m_N16_ascending.nc", {"ascending_lat": True})):
+        ds = _reduced_gaussian_dataset(16, classical=True, **changes)
+        path = tmp_path / name
+        ds.to_netcdf(path)
+        paths.append(path)
+
+    specs, points = [], []
+    for path in paths:
+        with xr.open_dataset(path) as reopened:
+            v = get_variables(reopened)[0]
+            specs.append(v.xr_grid.grid_spec)
+            points.append(v.xr_grid.latlons)
+
+    assert specs[0] == specs[1] == {"grid": "N16"}
+    assert np.array_equal(points[0][0], points[1][0])
+    assert np.array_equal(points[0][1], points[1][1])
+
+
+def test_xarray_grid_reduced_gaussian_normal_netcdf_not_detected(tmp_path):
+    # a normal mapping whose table belongs to no classical grid is left alone once
+    # on disk too: reading the file back finds no variable and raises nothing
+    pytest.importorskip("netCDF4")
+
+    ds = _reduced_gaussian_dataset(16, classical=True, pl_swap=True)
+    path = tmp_path / "t2m_not_a_classical_grid.nc"
+    ds.to_netcdf(path)
+
+    with xr.open_dataset(path) as reopened:
+        assert get_variables(reopened) == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"grid_subtype": "normal"},  # the table of an O<n> grid is no classical table
+        {"classical": True, "pl_swap": True},  # a mirrored table of the right count which is no grid's
+        {"classical": True, "grid_subtype": "octahedral"},  # a classical table is no octahedral one
+        {"index_offset": 1},  # the points keep the numbers they have on the global grid
+        {"index_reversed": True},  # the points are numbered from the last one to the first
+        {"pl_offset": 4},  # a table which is not an octahedral one
+        {"longitude_of_first_point": 3.0},  # a grid which does not start at Greenwich
+        {"no_mapping": True},  # the mapping variable is gone
+        {"no_attr": True},  # the variable does not name it
+    ],
+)
+def test_xarray_grid_reduced_gaussian_not_detected(changes):
+    # a grid the mapping does not describe as a global reduced Gaussian one,
+    # octahedral or classical, is skipped: a variable with fewer than two grid
+    # coordinates is no more a variable than it was before, and nothing is raised
+    # for the metadata which cannot be used
+    assert get_variables(_reduced_gaussian_dataset(16, **changes)) == []
+
+
+def test_xarray_grid_reduced_gaussian_index_from_the_variable():
+    # the numbering a grid is detected from is the coordinate of the variable
+    # itself: another variable of the dataset which carries the same standard name,
+    # and the canonical index the variable's own coordinate does not, cannot stand
+    # in for it, whichever of the two the dataset lists first
+    ds = _reduced_gaussian_dataset(16, index_reversed=True, extra_index="global_index")
+
+    assert list(ds.variables).index("global_index") < list(ds.variables).index("reduced_gaussian_index")
+    assert list(ds["air_temperature"].coords) == ["time", "height", "reduced_gaussian_index"]
+
+    assert get_variables(ds) == []
+
+
+def test_xarray_grid_reduced_gaussian_index_ambiguous():
+    # two coordinates of the variable number the same points, each one the index of
+    # a global O<n> grid: which of them the data follows cannot be told, so the grid
+    # is not detected rather than guessed at
+    ds = _reduced_gaussian_dataset(16, second_index="other_index")
+
+    named = [
+        c for c, v in ds["air_temperature"].coords.items() if v.attrs.get("standard_name") == "reduced_gaussian_index"
+    ]
+    assert sorted(named) == ["other_index", "reduced_gaussian_index"]
+
+    assert get_variables(ds) == []
+
+
+# the areas of a global grid a CF index can hold: ones eckit iterates in the
+# increasing index order the file holds its points in, and ones crossing the
+# Greenwich meridian or wrapping round the globe, which it does not
+SUBAREA_IDENTITY = [("O32", [60, 10, 30, 40]), ("N32", [60, 10, 30, 40])]
+SUBAREA_ORDERED = [("O32", [60, -10, 30, 40]), ("N32", [60, -10, 30, 40]), ("O32", [60, 80, 30, 438])]
+
+
+def _subarea_dataset(name: str, area, **changes) -> xr.Dataset:
+    """A CF dataset on ``name`` holding exactly the points of one of its areas."""
+    index = _cf_area_index(name, area)
+    return _reduced_gaussian_dataset(int(name[1:]), classical=name[0] == "N", index_values=index, **changes)
+
+
+def _eckit_points(grid) -> tuple:
+    """The flat ``(lat, lon)`` points of an eckit grid, in its own order."""
+    lat, lon = grid.to_latlons()
+    return np.asarray(lat, dtype=np.float64).reshape(-1), np.asarray(lon, dtype=np.float64).reshape(-1)
+
+
+def _assert_points_at_index(name: str, index: np.ndarray, lat, lon):
+    """Check flat point arrays against the global grid's points an increasing index names."""
+    global_lat, global_lon = _global_grid_points(name)
+    assert np.allclose(lat, global_lat[index], atol=1e-9)
+    dlon = np.abs((np.asarray(lon) - global_lon[index] + 180.0) % 360.0 - 180.0)
+    assert np.allclose(dlon, 0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("name,area", SUBAREA_IDENTITY)
+def test_xarray_grid_reduced_gaussian_subarea_rectangular(name, area):
+    # a CF index holding the points of an area of the global grid is detected as
+    # that grid with that area, and eckit builds the file's points from the spec
+    from earthkit.geo.grids.xarray import ReducedGaussianGrid
+
+    index = _cf_area_index(name, area)
+    ds = _reduced_gaussian_dataset(int(name[1:]), classical=name[0] == "N", index_values=index)
+
+    # a proper subset of the global grid
+    assert index.size < int(ds["pl"].values.sum(dtype=np.int64))
+
+    (v,) = get_variables(ds)
+    assert v.name == "air_temperature"
+
+    assert isinstance(v.xr_grid, ReducedGaussianGrid)
+    assert v.xr_grid.grid_type == "reduced_gg"
+    assert set(v.xr_grid.grid_spec) == {"grid", "area"}
+    assert v.xr_grid.grid_spec["grid"] == name
+    assert v.xr_grid.variable_dims == ("reduced_gaussian_index",)
+    assert v.geo_dims == ("reduced_gaussian_index",)
+
+    # this area eckit iterates the way the file holds it: no permutation
+    assert v.xr_grid.point_order is None
+
+    assert v.ek_grid.type == "reduced_gg"
+    assert v.ek_grid.shape == (index.size,)
+
+    # the grid's latlons are the eckit grid's own, the file's points being its
+    # first ones, and the global grid's points the index names
+    lat, lon = v.xr_grid.latlons
+    ek_lat, ek_lon = _eckit_points(v.ek_grid)
+    assert np.array_equal(lat, ek_lat)
+    assert np.array_equal(lon, ek_lon)
+
+    _assert_points_at_index(name, index, lat, lon)
+
+
+@pytest.mark.parametrize("name,area", SUBAREA_ORDERED)
+def test_xarray_grid_reduced_gaussian_subarea_ordered(name, area):
+    # an area crossing the Greenwich meridian, or wrapping round the globe: the
+    # eckit grid of the spec runs each of its lines from the west edge of the
+    # area, another order than the file's, and the grid carries the permutation
+    # between the two
+    from earthkit.geo.grids.xarray import ReducedGaussianGrid
+
+    index = _cf_area_index(name, area)
+    ds = _reduced_gaussian_dataset(int(name[1:]), classical=name[0] == "N", index_values=index)
+
+    (v,) = get_variables(ds)
+
+    assert isinstance(v.xr_grid, ReducedGaussianGrid)
+    assert v.xr_grid.grid_spec["grid"] == name
+    assert v.xr_grid.variable_dims == ("reduced_gaussian_index",)
+    assert v.geo_dims == ("reduced_gaussian_index",)
+
+    assert v.ek_grid.type == "reduced_gg"
+    assert v.ek_grid.shape == (index.size,)
+
+    order = v.xr_grid.point_order
+    assert order is not None
+    assert not np.array_equal(order, np.arange(order.size))
+    assert np.array_equal(np.sort(order), np.arange(order.size))
+
+    # the eckit grid's point p sits at position order[p] of the file
+    lat, lon = v.xr_grid.latlons
+    ek_lat, ek_lon = _eckit_points(v.ek_grid)
+    assert np.array_equal(ek_lat, lat[order])
+    assert np.array_equal(ek_lon, lon[order])
+
+    # and the file holds the global grid's points the index names, in its order
+    _assert_points_at_index(name, index, lat, lon)
+
+
+def test_xarray_grid_reduced_gaussian_subarea_two_variables():
+    # two variables indexed by one coordinate describe one grid: each is
+    # returned, both sit on the very same grid object, and a variable which
+    # looks its points up through another coordinate of another name, i.e. of
+    # other contents, is never served this one from the cache
+    name, area = "O32", [60, -10, 30, 40]
+    ds = _subarea_dataset(name, area, second_variable="geopotential")
+
+    variables = get_variables(ds)
+    assert [v.name for v in variables] == ["air_temperature", "geopotential"]
+
+    air_temperature, geopotential = variables
+    assert air_temperature.xr_grid is geopotential.xr_grid
+    assert air_temperature.geo_dims == geopotential.geo_dims == ("reduced_gaussian_index",)
+    assert air_temperature.xr_grid.grid_spec == geopotential.xr_grid.grid_spec
+    assert geopotential.ek_grid.type == "reduced_gg"
+    assert geopotential.ek_grid.shape == air_temperature.ek_grid.shape
+
+
+def test_xarray_grid_reduced_gaussian_subarea_selective():
+    # a subset no area of the grid describes: the points keep the global grid's
+    # latitudes and longitudes their indices name them with, and the loader
+    # builds an unstructured eckit grid out of them
+    from earthkit.geo.grids.xarray.grid import SelectiveReducedGaussianGrid
+
+    index = _selective_index()
+    ds = _reduced_gaussian_dataset(32, index_values=index)
+
+    assert index.size < int(ds["pl"].values.sum(dtype=np.int64))
+
+    (v,) = get_variables(ds)
+
+    assert isinstance(v.xr_grid, SelectiveReducedGaussianGrid)
+    assert v.xr_grid.grid_spec is None
+    assert v.xr_grid.grid_type == "unstructured"
+    assert v.xr_grid.point_order is None
+    assert v.xr_grid.variable_dims == ("reduced_gaussian_index",)
+    assert v.geo_dims == ("reduced_gaussian_index",)
+
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (index.size,)
+
+    lat, lon = v.xr_grid.latlons
+    _assert_points_at_index("O32", index, lat, lon)
+
+    ek_lat, ek_lon = _eckit_points(v.ek_grid)
+    assert np.allclose(lat, ek_lat)
+    assert np.allclose(lon, ek_lon)
+
+
+def _assert_same_grid(ds_without_points, ds_with_points):
+    """Check that per-point coordinates added to a dataset change nothing detected."""
+    # the coordinates make the variable one with two grid coordinates: read
+    # without the mapping it would go through the lat/lon path now
+    assert "latitude" in ds_with_points["air_temperature"].coords
+    assert "longitude" in ds_with_points["air_temperature"].coords
+
+    (plain,) = get_variables(ds_without_points)
+    (points,) = get_variables(ds_with_points)
+
+    assert type(points.xr_grid) is type(plain.xr_grid)
+    assert points.xr_grid.grid_spec == plain.xr_grid.grid_spec
+    assert points.geo_dims == plain.geo_dims
+    assert points.ek_grid.type == plain.ek_grid.type
+    assert points.ek_grid.shape == plain.ek_grid.shape
+
+    order, plain_order = points.xr_grid.point_order, plain.xr_grid.point_order
+    assert (order is None) == (plain_order is None)
+    if order is not None:
+        assert np.array_equal(order, plain_order)
+
+    lat, lon = points.xr_grid.latlons
+    plain_lat, plain_lon = plain.xr_grid.latlons
+    assert np.array_equal(lat, plain_lat)
+    assert np.array_equal(lon, plain_lon)
+
+
+def test_xarray_grid_reduced_gaussian_with_points():
+    # a global grid which also holds its points as auxiliary coordinates is
+    # still detected from the mapping: the grid, the points and the eckit grid
+    # are the ones the mapping and the index describe (decision A5)
+    _assert_same_grid(_reduced_gaussian_dataset(16), _reduced_gaussian_dataset(16, with_points=True))
+
+
+@pytest.mark.parametrize("name,area", SUBAREA_IDENTITY + SUBAREA_ORDERED)
+def test_xarray_grid_reduced_gaussian_subarea_with_points(name, area):
+    # the same for a sub-area: the auxiliary coordinates, or the absence of
+    # them, make no difference to the area spec and the point order
+    _assert_same_grid(
+        _subarea_dataset(name, area),
+        _subarea_dataset(name, area, with_points=True),
+    )
+
+
+def test_xarray_grid_reduced_gaussian_subarea_selective_with_points():
+    _assert_same_grid(
+        _reduced_gaussian_dataset(32, index_values=_selective_index()),
+        _reduced_gaussian_dataset(32, index_values=_selective_index(), with_points=True),
+    )
+
+
+@pytest.mark.parametrize("name,area", SUBAREA_IDENTITY + SUBAREA_ORDERED)
+def test_xarray_grid_reduced_gaussian_subarea_points_do_not_count(name, area):
+    # the auxiliary coordinates are not what the grid is built from: shifted a
+    # tenth of a degree away from the points the mapping names, the detection
+    # does not notice — the mapping wins (decision A5)
+    _assert_same_grid(
+        _subarea_dataset(name, area),
+        _subarea_dataset(name, area, with_points=True, points_offset=0.1),
+    )
+
+
+@pytest.mark.parametrize("change", ["bad_index", "bad_table", "bad_meridian"])
+def test_xarray_grid_reduced_gaussian_subarea_invalid_with_points_falls_back(change):
+    # a subset the metadata cannot resolve to no reduced Gaussian grid is not
+    # detected through it: with per-point coordinates the variable goes on
+    # through the lat/lon path, as the unstructured scatter of points it holds,
+    # and without them it is skipped, as it was before any of this
+    from earthkit.geo.grids.xarray import ReducedGaussianGrid
+    from earthkit.geo.grids.xarray.grid import SelectiveReducedGaussianGrid
+
+    name, area = "O32", [60, 10, 30, 40]
+    index = _cf_area_index(name, area)
+
+    changes = {}
+    if change == "bad_index":
+        index = index.copy()
+        index[40], index[41] = index[41], index[40]  # not strictly increasing
+    elif change == "bad_table":
+        changes = {"pl_offset": 4}  # the table of no grid
+    else:
+        changes = {"longitude_of_first_point": 3.0}  # not the Greenwich meridian
+
+    ds = _reduced_gaussian_dataset(32, index_values=index, with_points=True, **changes)
+    (v,) = get_variables(ds)
+
+    assert not isinstance(v.xr_grid, (ReducedGaussianGrid, SelectiveReducedGaussianGrid))
+    assert v.geo_dims == ("reduced_gaussian_index",)
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (index.size,)
+
+    assert get_variables(_reduced_gaussian_dataset(32, index_values=index, **changes)) == []
 
 
 @pytest.mark.download
