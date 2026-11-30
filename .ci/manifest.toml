@@ -1,23 +1,31 @@
-# mir-python and its *lib wheels come from PyPI: mir's python leg publishes no wheel.
+# An island for now: eckit, mir, and earthkit-data come from PyPI.
 [[deps]]
+build-type-input = "python-build-type"
 compiler-inputs = []
-package = "earthkit-data"
+package = "multiurl"
+platform-input = "python-platform"
 python-version-input = "python-version"
 ref = "develop"
-repo = "ecmwf/earthkit-data"
+repo = "ecmwf/multiurl"
+
+[[deps]]
+build-type-input = "python-build-type"
+compiler-inputs = []
+package = "earthkit-utils"
+platform-input = "python-platform"
+python-version-input = "python-version"
+ref = "develop"
+repo = "ecmwf/earthkit-utils"
 
 [matrix.test]
 triggers = ["upstream-change", "rebuild-request"]
 
-# The container and compiler of the eccodes, odc, and fdb builds, whose libraries the tests load.
 [matrix.test.defaults]
-build-type = "RelWithDebInfo"
-c-compiler = "gcc-13"
-container = "eccr.ecmwf.int/public-ci-images/ubuntu24.04-gcc13-gfortran13"
-cxx-compiler = "g++-13"
 extras = "all,test,ci"
 job-script = "./.ci/test.sh.j2"
-platform = "ubuntu-24.04"
+platform = "gh-ubuntu-26.04"
+python-build-type = "Release"
+python-platform = "gh-ubuntu-26.04"
 runs-on = "ubuntu-latest"
 
 [[matrix.test.include]]
@@ -38,6 +46,10 @@ full-history = true
 name = "earthkit-geo"
 repo = "ecmwf/earthkit-geo"
 visibility = "public"
+
+[[trigger-downstream]]
+ref = "develop"
+repo = "ecmwf/earthkit-data"
 
 [[trigger-downstream]]
 ref = "develop"
