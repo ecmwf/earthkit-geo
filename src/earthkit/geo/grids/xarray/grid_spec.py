@@ -485,6 +485,124 @@ def regular_ll_grid_spec(lats: Any, lons: Any) -> Optional[dict]:
     return spec
 
 
+# how far the points of a candidate regular Gaussian axis may sit from the lattice or the
+# Gaussian latitudes they are compared to, in degrees: the floor of the tolerance, which a
+# single-precision axis exceeds by its own quantisation (see :func:`_axis_atol`). A latitude
+# line of a grid is at least a hundredth of a degree from its neighbours up to N5000, so a
+# genuinely different axis misses by far more
+_GAUSSIAN_AXIS_ATOL = 1e-6
+
+
+@lru_cache(maxsize=16)
+def _gaussian_latitudes(n: int) -> Optional[np.ndarray]:
+    """The ``2 * n`` latitudes of the regular Gaussian grid ``F<n>``, north to south.
+
+    They are read off eckit itself, from a one-column area of the grid, so that only
+    the latitude lines are generated and not the whole mesh. ``None`` when eckit does
+    not build such a grid. The result is cached per resolution and read-only.
+    """
+    try:
+        from eckit.geo import Grid as EckitGrid
+
+        lats, _ = EckitGrid({"grid": f"F{n}", "area": [90.0, 0.0, -90.0, 45.0 / n]}).to_latlons()
+    except Exception:
+        return None
+
+    lats = np.asarray(lats, dtype=np.float64)
+    if lats.size != 2 * n:
+        return None
+
+    lats.flags.writeable = False
+    return lats
+
+
+def regular_gg_grid_spec(lats: Any, lons: Any) -> Optional[dict]:
+    """Build the gridspec for a global regular Gaussian grid.
+
+    Parameters
+    ----------
+    lats : Any
+        The distinct latitudes.
+    lons : Any
+        The distinct longitudes.
+
+    Returns
+    -------
+    dict or None
+        The gridspec ``{"grid": "F<N>"}`` as a dict, or ``None`` if ``lats``/``lons``
+        do not describe a whole regular Gaussian grid.
+
+    Notes
+    -----
+    The axes are those of the grid ``F<N>``: ``2 * N`` Gaussian latitudes, as eckit
+    computes them, and ``4 * N`` longitudes ``90 / N`` degrees apart. The
+    latitudes may run north to south (the eckit default) or south to north, in
+    which case the spec carries ``"order": "i+j+"``; the longitudes must ascend from
+    0 or from -180 degrees, and the spec carries an ``"area"`` starting at -180 for
+    the latter. A part of such a grid, a rotated one, descending longitudes or any
+    other axes give ``None``.
+
+    Only the axes are looked at, cheapest checks first, and the Gaussian latitudes
+    of the candidate ``N`` are only asked of eckit once the lengths, the longitude
+    lattice and the symmetry of the latitudes agree. A caller still has to check
+    the points of the eckit grid of the returned spec against the data (see
+    :func:`~.grid._grid_spec_matches`).
+    """
+    try:
+        lats = np.asarray(lats)
+        lons = np.asarray(lons)
+        if lats.ndim != 1 or lons.ndim != 1:
+            return None
+        lats64 = lats.astype(np.float64)
+        lons64 = lons.astype(np.float64)
+    except (TypeError, ValueError):
+        return None
+
+    nlat = len(lats)
+    if nlat < 2 or nlat % 2 or len(lons) != 2 * nlat:
+        return None
+    n = nlat // 2
+
+    if not (np.isfinite(lats64).all() and np.isfinite(lons64).all()):
+        return None
+
+    # longitudes: 4N points 90/N degrees apart, from Greenwich or from the antimeridian
+    step = 90.0 / n
+    lon_atol = max(_GAUSSIAN_AXIS_ATOL, _axis_atol(lons) if _is_single_precision(lons) else 0.0)
+    start = float(lons64[0])
+    if abs(start) <= lon_atol:
+        west = 0.0
+    elif abs(start + 180.0) <= lon_atol:
+        west = -180.0
+    else:
+        return None
+    if float(np.max(np.abs(lons64 - (west + step * np.arange(len(lons64)))))) > lon_atol:
+        return None
+
+    # latitudes: monotonic, and mirrored about the equator
+    south_to_north = bool(lats64[1] > lats64[0])
+    ascending = lats64 if south_to_north else lats64[::-1]
+    if not bool(np.all(np.diff(ascending) > 0)):
+        return None
+    lat_atol = max(_GAUSSIAN_AXIS_ATOL, _axis_atol(lats) if _is_single_precision(lats) else 0.0)
+    if float(np.max(np.abs(ascending + ascending[::-1]))) > lat_atol:
+        return None
+
+    gaussian = _gaussian_latitudes(n)
+    if gaussian is None:
+        return None
+    if float(np.max(np.abs(lats64 - (gaussian[::-1] if south_to_north else gaussian)))) > lat_atol:
+        return None
+
+    spec: dict = {"grid": f"F{n}"}
+    if south_to_north:
+        spec["order"] = "i+j+"
+    if west != 0.0:
+        spec["area"] = [90.0, west, -90.0, west + 360.0 - step]
+
+    return spec
+
+
 def rotation_projection(mapping: Any) -> Optional[dict]:
     """Build the eckit-geo rotation projection of a CF rotated latitude-longitude grid.
 

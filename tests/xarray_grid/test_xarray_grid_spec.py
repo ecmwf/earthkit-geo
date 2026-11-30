@@ -26,6 +26,8 @@ from earthkit.geo.grids.xarray.grid_spec import (
     cf_reduced_gaussian_grid_spec,
     healpix_grid_spec_from_points,
     reduced_gg_grid_spec_from_points,
+    regular_gg_grid_spec,
+    regular_ll_grid_spec,
 )
 
 xr = pytest.importorskip("xarray")
@@ -759,15 +761,31 @@ def test_meshed_grid_spec_too_few_points():
 NETCDF_DEFAULT_FILL = 9.969209968386869e36
 
 
-def _gaussian_n8_axes():
-    """The 16 Gaussian latitudes and 32 regular longitudes of an N8 mesh.
+def _gaussian_axes(n):
+    """The ``2 * n`` Gaussian latitudes, north to south, and ``4 * n`` longitudes of ``F<n>``.
 
-    The latitudes are the roots of the Legendre polynomial of degree 16: no regular
-    spacing relates them, so no gridspec fits this mesh, and yet its points are the
-    mesh of two 1D axes.
+    The latitudes are the roots of the Legendre polynomial of degree ``2 * n``: no
+    regular spacing relates them. A mesh of these two 1D axes is the whole regular
+    Gaussian grid ``F<n>`` of eckit-geo.
     """
-    x, _ = np.polynomial.legendre.leggauss(16)
-    return np.degrees(np.arcsin(x))[::-1], np.arange(32) * 11.25
+    x, _ = np.polynomial.legendre.leggauss(2 * n)
+    return np.degrees(np.arcsin(x))[::-1], np.arange(4 * n) * (90.0 / n)
+
+
+def _gaussian_n8_axes():
+    """The 16 Gaussian latitudes and 32 regular longitudes of the grid ``F8``."""
+    return _gaussian_axes(8)
+
+
+def _irregular_axes():
+    """16 latitudes and 32 longitudes which are the axes of no grid eckit-geo knows.
+
+    The latitudes are as many as the Gaussian ones of ``F8`` and mirrored about the
+    equator like them, but spaced by the arc sine of a regular lattice instead of the
+    roots of a Legendre polynomial: no regular spacing relates them and no Gaussian
+    grid has them, and yet the points are the mesh of two 1D axes.
+    """
+    return np.degrees(np.arcsin(np.linspace(0.95, -0.95, 16))), np.arange(32) * 11.25
 
 
 def test_meshed_grid_type_regular():
@@ -822,15 +840,257 @@ def test_meshed_grid_type_irregular():
     assert grid.grid_type is None
 
 
-def test_meshed_grid_type_gaussian_axes():
-    # regular Gaussian latitudes are no regular lat/lon grid: the mesh holds points
-    # eckit's "regular_ll" grid cannot, and the grid says it has no type rather than
-    # claiming one it cannot build a grid from
-    lat_values, lon_values = _gaussian_n8_axes()
+def test_meshed_grid_type_irregular_axes():
+    # latitudes which are neither regular nor Gaussian are no grid eckit-geo has: the
+    # mesh says it has no type rather than claiming one it cannot build a grid from
+    lat_values, lon_values = _irregular_axes()
     grid = _meshed_grid(lat_values, lon_values)
 
     assert grid.grid_spec is None
     assert grid.grid_type is None
+
+
+# Whole regular Gaussian grids, ``F<N>``, from two 1D axes: 2N Gaussian latitudes and 4N
+# longitudes 90/N degrees apart. The axes may be scanned either way north-south, and
+# the longitudes start at Greenwich or at the antimeridian; each is stated the way the
+# regular lat/lon detection states it, and each is checked against the points eckit-geo
+# numbers for the spec, in the order of the data.
+
+
+def _gaussian_mesh(n, south_to_north, west):
+    lat_values, lon_values = _gaussian_axes(n)
+    if south_to_north:
+        lat_values = lat_values[::-1]
+    if west != 0.0:
+        lon_values = lon_values + west
+    return lat_values, lon_values
+
+
+@pytest.mark.parametrize("n", [8, 48])
+@pytest.mark.parametrize("south_to_north", [False, True])
+@pytest.mark.parametrize("west", [0.0, -180.0])
+def test_meshed_grid_spec_regular_gg(n, south_to_north, west):
+    lat_values, lon_values = _gaussian_mesh(n, south_to_north, west)
+    grid = _meshed_grid(lat_values, lon_values)
+
+    spec = grid.grid_spec
+
+    assert spec is not None
+    assert spec["grid"] == f"F{n}"
+    assert ("order" in spec) == south_to_north
+    assert ("area" in spec) == (west != 0.0)
+    assert grid.grid_type == "regular_gg"
+    assert grid.grid_type == eckit_geo.Grid(spec).type
+    assert grid.repeated_lon_dim is None
+
+    # the points of the eckit grid are the points of the data, in the order of the data
+    ek_lat, ek_lon = eckit_geo.Grid(spec).to_latlons()
+    lat, lon = grid.latlons
+    assert np.allclose(ek_lat, lat, atol=1e-6)
+    assert np.allclose(ek_lon, lon, atol=1e-6)
+
+    # the axes stay the coordinates of the data
+    distinct_lat, distinct_lon = grid.distinct_latlons
+    assert np.array_equal(distinct_lat, lat_values)
+    assert np.array_equal(distinct_lon, lon_values)
+
+
+def test_meshed_grid_spec_regular_gg_plain():
+    # the default scan of eckit-geo needs nothing but the name
+    lat_values, lon_values = _gaussian_axes(8)
+
+    assert _meshed_grid(lat_values, lon_values).grid_spec == {"grid": "F8"}
+
+
+def test_meshed_grid_spec_regular_gg_float32():
+    # axes read from a file in single precision are the same grid
+    lat_values, lon_values = _gaussian_axes(16)
+    grid = _meshed_grid(lat_values.astype(np.float32), lon_values.astype(np.float32))
+
+    assert grid.grid_spec == {"grid": "F16"}
+    assert grid.grid_type == "regular_gg"
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("south_to_north", [False, True])
+@pytest.mark.parametrize("west", [0.0, -180.0])
+def test_meshed_grid_spec_regular_gg_coarsest(dtype, south_to_north, west):
+    # the coarsest Gaussian grid has two latitudes, which are a regular axis as well: the
+    # data is on the Gaussian grid, and a regular lat/lon spec, which is found for these
+    # axes too (any two latitudes are a regular axis, and a single-precision axis is
+    # regular to a tolerance), must not take its name
+    lat_values, lon_values = _gaussian_mesh(1, south_to_north, west)
+    lat_values = lat_values.astype(dtype)
+    lon_values = lon_values.astype(dtype)
+
+    # the regular lat/lon fit is a candidate for these axes, so the choice is real
+    assert regular_ll_grid_spec(lat_values, lon_values) is not None
+
+    grid = _meshed_grid(lat_values, lon_values)
+    spec = grid.grid_spec
+
+    assert spec is not None
+    assert spec["grid"] == "F1"
+    assert ("order" in spec) == south_to_north
+    assert ("area" in spec) == (west != 0.0)
+    assert grid.grid_type == "regular_gg"
+    assert grid.repeated_lon_dim is None
+
+    ek_lat, ek_lon = eckit_geo.Grid(spec).to_latlons()
+    lat, lon = grid.latlons
+    assert np.allclose(ek_lat, lat, atol=1e-4)
+    assert np.allclose(ek_lon, lon, atol=1e-4)
+
+
+@pytest.mark.parametrize("n", [1, 2, 8])
+@pytest.mark.parametrize("south_to_north", [False, True])
+def test_meshed_grid_spec_regular_gg_float32_coarse(n, south_to_north):
+    lat_values, lon_values = _gaussian_mesh(n, south_to_north, 0.0)
+    grid = _meshed_grid(lat_values.astype(np.float32), lon_values.astype(np.float32))
+
+    assert grid.grid_spec["grid"] == f"F{n}"
+    assert grid.grid_type == "regular_gg"
+
+
+def test_meshed_grid_spec_regular_gg_float32_f2():
+    lat_values, lon_values = _gaussian_axes(2)
+    grid = _meshed_grid(lat_values.astype(np.float32), lon_values.astype(np.float32))
+
+    assert grid.grid_spec == {"grid": "F2"}
+    assert grid.grid_type == "regular_gg"
+
+
+@pytest.mark.parametrize(
+    "lat_values, lon_values",
+    [
+        ([45.0, -45.0], np.arange(4) * 90.0),  # 2 rows, 4 columns: the lengths of F1
+        ([60.0, 20.0, -20.0, -60.0], np.arange(8) * 45.0),  # 4 rows, 8 columns: F2
+        ([60.0, 20.0, -20.0, -60.0], np.arange(16) * 22.5),  # 4 rows, 16 columns
+        ([45.0, -45.0], np.arange(8) * 45.0),  # 2 rows, 8 columns
+        (89.0 - 2.0 * np.arange(90), np.arange(180) * 2.0),  # 2 degrees, no poles: the lengths of F45
+    ],
+)
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_meshed_grid_type_regular_with_gaussian_lengths(lat_values, lon_values, dtype):
+    # a regular lat/lon grid whose axes happen to be as long as a Gaussian grid's, and
+    # even to be mirrored about the equator, is no Gaussian grid unless its latitudes are
+    # the Gaussian ones: it stays a regular lat/lon grid
+    grid = _meshed_grid(np.asarray(lat_values, dtype=dtype), np.asarray(lon_values, dtype=dtype))
+
+    assert grid.grid_type == "regular_ll"
+    assert isinstance(grid.grid_spec["grid"], list)
+
+
+def test_meshed_grid_type_is_cached(monkeypatch):
+    # reading the type again does not build an eckit grid again
+    grids = [
+        _meshed_grid([10.0, 9.0, 8.0], [0.0, 1.0, 2.0, 3.0]),
+        _meshed_grid(*_gaussian_axes(8)),
+        _unstructured_grid([10.0, 9.0, 8.0, 7.0], [0.0, 1.0, 2.0, 3.0], ("values",)),
+    ]
+    first = [grid.grid_type for grid in grids]
+    assert first[0] == "regular_ll"
+    assert first[1] == "regular_gg"
+
+    calls = []
+    original = eckit_geo.Grid
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(eckit_geo, "Grid", counting)
+
+    assert [grid.grid_type for grid in grids] == first
+    assert [grid.grid_type for grid in grids] == first
+    assert not calls
+
+    # the counter does see a new grid's type
+    assert _meshed_grid([10.0, 9.0, 8.0], [0.0, 1.0, 2.0, 3.0]).grid_type == "regular_ll"
+    assert calls
+
+
+@pytest.mark.parametrize("n", [8, 48])
+def test_meshed_grid_spec_regular_gg_partial_latitudes(n):
+    # a part of the latitudes is no whole grid, even when the points it holds are
+    # those of one, and so are the longitudes of a sub-area
+    lat_values, lon_values = _gaussian_axes(n)
+
+    for lats, lons in (
+        (lat_values[2:], lon_values),
+        (lat_values[: n + 2], lon_values),
+        (lat_values[n - 2 : n + 2], lon_values),
+        (lat_values, lon_values[:n]),
+        (lat_values, lon_values[: 2 * n]),
+        (lat_values[1:-1], lon_values),
+    ):
+        grid = _meshed_grid(lats, lons)
+
+        assert grid.grid_spec is None
+        assert grid.grid_type is None
+
+
+def test_meshed_grid_spec_regular_gg_wrong_longitudes():
+    lat_values, lon_values = _gaussian_axes(8)
+
+    for lons in (
+        lon_values[:-1],  # one longitude short
+        np.append(lon_values, 360.0),  # one longitude over: the meridian repeated
+        lon_values[::-1],  # westward
+        lon_values + 11.25,  # starting off the first meridian
+        np.arange(32) * 11.0,  # the wrong increment
+        lon_values + 90.0,
+    ):
+        grid = _meshed_grid(lat_values, lons)
+
+        assert grid.grid_spec is None
+        assert grid.grid_type is None
+
+
+def test_meshed_grid_spec_regular_gg_perturbed_latitudes():
+    lat_values, lon_values = _gaussian_axes(8)
+
+    # a hundredth of a degree off one latitude, and a shift of the whole axis
+    for lats in (lat_values + np.where(np.arange(16) == 5, 1e-2, 0.0), lat_values + 1e-2):
+        grid = _meshed_grid(lats, lon_values)
+
+        assert grid.grid_spec is None
+        assert grid.grid_type is None
+
+    # a swapped pair of latitudes, and an axis out of order
+    swapped = lat_values.copy()
+    swapped[[3, 4]] = swapped[[4, 3]]
+    assert _meshed_grid(swapped, lon_values).grid_spec is None
+
+    # another resolution's latitudes: 16 of the 32 of F16
+    assert _meshed_grid(_gaussian_axes(16)[0][::2], lon_values).grid_spec is None
+
+    # a coordinate the file never wrote
+    missing = lat_values.copy()
+    missing[2] = np.nan
+    assert _meshed_grid(missing, lon_values).grid_spec is None
+
+
+def test_meshed_grid_spec_regular_gg_lengths_with_regular_latitudes():
+    # regular latitudes with the lengths of a Gaussian grid are a regular lat/lon grid
+    lon_values = np.arange(32) * 11.25
+    lat_values = 87.5 - 11.0 * np.arange(16)
+    grid = _meshed_grid(lat_values, lon_values)
+
+    assert grid.grid_type == "regular_ll"
+
+
+def test_regular_gg_grid_spec_rejects_bad_input():
+    lat_values, lon_values = _gaussian_axes(8)
+
+    assert regular_gg_grid_spec(lat_values, lon_values) == {"grid": "F8"}
+    assert regular_gg_grid_spec(lat_values.reshape(4, 4), lon_values) is None
+    assert regular_gg_grid_spec(lat_values, lon_values.reshape(4, 8)) is None
+    assert regular_gg_grid_spec([], []) is None
+    assert regular_gg_grid_spec([10.0], [0.0]) is None
+    assert regular_gg_grid_spec(lat_values, np.full(32, np.nan)) is None
+    assert regular_gg_grid_spec(np.full(16, np.nan), lon_values) is None
+    assert regular_gg_grid_spec(["a"] * 16, lon_values) is None
 
 
 def test_meshed_grid_distinct_latlons_subarea():
@@ -861,10 +1121,10 @@ def test_meshed_grid_distinct_latlons_subarea():
     assert lat.size * lon.size == lon_major.latlons[0].size
 
 
-def test_meshed_grid_distinct_latlons_gaussian_axes():
+def test_meshed_grid_distinct_latlons_irregular_axes():
     # the mesh of an irregular latitude axis is still the mesh of two 1D axes, and
     # those are the coordinates of the data, exactly
-    lat_values, lon_values = _gaussian_n8_axes()
+    lat_values, lon_values = _irregular_axes()
     grid = _meshed_grid(lat_values, lon_values)
 
     lat, lon = grid.distinct_latlons
@@ -936,7 +1196,7 @@ def test_unstructured_grid_distinct_latlons_none():
     grid = _unstructured_grid(lat_2d, lon_2d, dims=("y", "x"))
 
     assert grid.distinct_latlons is None
-    assert grid.grid_type == "unstructured"
+    assert grid.grid_type is None
 
     # a regular 2D mesh, whose points are detected as a grid, is no exception: the
     # layout of the data is what it is, and 2D coordinates are not two axes
@@ -948,11 +1208,12 @@ def test_unstructured_grid_distinct_latlons_none():
 
     assert regular.grid_spec is not None
     assert regular.distinct_latlons is None
+    assert regular.grid_type == "regular_ll"
 
 
 def test_xarray_grid_distinct_latlons_from_source_grid():
     # the wrapper answers for its source grid, the way it does for the grid type
-    lat_values, lon_values = _gaussian_n8_axes()
+    lat_values, lon_values = _irregular_axes()
     meshed = _meshed_grid(lat_values, lon_values)
 
     grid = XarrayGrid(latlon_grid=meshed)
@@ -2529,7 +2790,7 @@ def test_mesh_projection_grid_spec_projected_irregular_x():
     grid = _mesh_projected_grid(x_values, Y_VALUES)
 
     assert grid.grid_spec is None
-    assert grid.grid_type == "unstructured"
+    assert grid.grid_type is None
     assert grid.latlons[0].shape == (24,)
 
 
@@ -2538,7 +2799,7 @@ def test_mesh_projection_grid_spec_projected_too_few_points():
     grid = _mesh_projected_grid(X_VALUES, Y_VALUES[:1])
 
     assert grid.grid_spec is None
-    assert grid.grid_type == "unstructured"
+    assert grid.grid_type is None
     assert grid.latlons[0].shape == (6,)
 
 
@@ -2550,7 +2811,7 @@ def test_mesh_projection_grid_spec_projected_metadata_mismatch():
     grid = _mesh_projected_grid(X_VALUES, Y_VALUES, mapping=mapping)
 
     assert grid.grid_spec is None
-    assert grid.grid_type == "unstructured"
+    assert grid.grid_type is None
     assert grid.latlons[0].shape == (24,)
 
 
@@ -2585,7 +2846,7 @@ def test_mesh_projection_grid_spec_projected_y_major():
 
     assert grid.variable_dims == ("x", "y")
     assert grid.grid_spec is None
-    assert grid.grid_type == "unstructured"
+    assert grid.grid_type is None
 
     # the points are the mesh of the axes with y fastest, in the order the data
     # is flattened into them, not the x-fastest one
@@ -2623,7 +2884,7 @@ def test_mesh_projection_grid_spec_projected_renamed_dims():
     grid = _mesh_projected_grid(X_VALUES, Y_VALUES, variable_dims=("i", "j"), dim_names=("i", "j"))
 
     assert grid.grid_spec is None
-    assert grid.grid_type == "unstructured"
+    assert grid.grid_type is None
 
     x, y = grid.xys
     assert np.max(np.abs(x - np.repeat(X_VALUES, 4))) == 0.0
@@ -2637,7 +2898,7 @@ def test_mesh_projection_grid_spec_projected_unknown_dim_order():
     grid = _mesh_projected_grid(X_VALUES, Y_VALUES, variable_dims=("p", "q"), dim_names=("i", "j"))
 
     assert grid.grid_spec is None
-    assert grid.grid_type == "unstructured"
+    assert grid.grid_type is None
 
     lat, lon = grid.latlons
     assert lat.shape == (24,)
@@ -2850,3 +3111,225 @@ def test_regular_xy_grid_spec():
     # an irregular axis, or an axis with a single point, is not a grid
     assert regular_xy_grid_spec(np.array([0.0, 5000.0, 12000.0]), Y_VALUES, projection) is None
     assert regular_xy_grid_spec(X_VALUES, np.array([3210000.0]), projection) is None
+
+
+# the grid type of the classes which name themselves after their gridspec: the
+# type eckit-geo gives the grid of the spec, whether the points are two- or
+# one-dimensional; without a spec None for two-dimensional points and
+# "unstructured" for a one-dimensional list of them
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"grid": [1.0, 1.0]},
+        {"grid": "H4"},
+        {"grid": "H4", "order": "nested"},
+        {"grid": "O16"},
+        {"grid": "N16"},
+        {"grid": "F8"},
+        {
+            "grid": [2.0, 2.0],
+            "area": [4.0, -4.0, -4.0, 8.0],
+            "projection": {"type": "rotation", "south_pole": [18, -39]},
+        },
+        {
+            "type": "regular_xy",
+            "x": [0.0, 10.0, 1.0],
+            "y": [0.0, 10.0, 1.0],
+            "projection": {"type": "proj", "source": LAEA_PROJ4},
+        },
+    ],
+)
+def test_grid_spec_type_is_the_eckit_type(spec):
+    from earthkit.geo.grids.xarray.grid import _grid_spec_type
+
+    assert _grid_spec_type(spec) == eckit_geo.Grid(spec).type
+
+
+@pytest.mark.parametrize("name", ["ORCA2_T", "ORCA1_U", "eORCA1_V", "ORCA025_T", "eORCA025_F", "ORCA12_T"])
+def test_grid_spec_type_orca_builds_no_grid(monkeypatch, name):
+    # the points of an ORCA grid are downloaded when eckit first needs them: the
+    # type is read off the name, and no grid is built for it
+    from earthkit.geo.grids.xarray.grid import _grid_spec_type
+
+    def fail(*args, **kwargs):
+        raise AssertionError("an eckit grid was built for an ORCA spec")
+
+    monkeypatch.setattr(eckit_geo, "Grid", fail)
+
+    assert _grid_spec_type({"grid": name}) == "ORCA"
+
+
+def test_grid_spec_type_none_without_spec():
+    from earthkit.geo.grids.xarray.grid import _grid_spec_type
+
+    assert _grid_spec_type(None) is None
+
+
+@pytest.mark.parametrize("spec", [{"grid": "no-such-grid"}, {"grid": [1.0]}, {"nothing": 1}, {}, "H4", 4, [1, 2]])
+def test_grid_spec_type_bad_spec_is_none(spec, caplog):
+    # never an exception: the caller falls back on the shape of the data
+    from earthkit.geo.grids.xarray.grid import _grid_spec_type
+
+    with caplog.at_level(logging.DEBUG, logger="earthkit.geo.grids.xarray.grid"):
+        assert _grid_spec_type(spec) is None
+
+    assert "no grid type for gridspec" in caplog.text
+
+
+def test_grid_spec_type_failing_eckit_is_none(monkeypatch):
+    from earthkit.geo.grids.xarray.grid import _grid_spec_type
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("no grid")
+
+    monkeypatch.setattr(eckit_geo, "Grid", fail)
+
+    assert _grid_spec_type({"grid": "H4"}) is None
+
+
+def test_meshed_grid_type_is_the_type_of_its_spec():
+    grid = _meshed_grid(10.0 - np.arange(4.0), np.arange(5.0))
+
+    assert grid.grid_spec is not None
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+    irregular = _meshed_grid([10.0, 9.0, 5.0, 4.0], np.arange(5.0))
+    assert irregular.grid_spec is None
+    assert irregular.grid_type is None
+
+
+def test_unstructured_grid_type_rotated():
+    rlat_values = np.arange(-4.0, 4.5, 2.0)
+    rlon_values = np.arange(-4.0, 9.0, 2.0)
+    lat2d, lon2d = _rotated_points(rlat_values, rlon_values, {"type": "rotation", "south_pole": [18.0, -39.25]})
+
+    grid = _rotated_grid(rlat_values, rlon_values, lat2d, lon2d)
+
+    assert grid.grid_spec is not None
+    assert len(grid.grid_dims) == 2
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+
+def test_unstructured_grid_type_regular_2d_coordinates():
+    grid = _unstructured_grid(
+        np.repeat([10.0, 9.0, 8.0], 4).reshape(3, 4),
+        np.tile([0.0, 1.0, 2.0, 3.0], 3).reshape(3, 4),
+        dims=("y", "x"),
+    )
+
+    assert grid.grid_spec is not None
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+
+def test_unstructured_grid_type_regular_1d_points():
+    grid = _unstructured_grid(np.repeat([10.0, 9.0, 8.0], 4), np.tile([0.0, 1.0, 2.0, 3.0], 3), dims=("values",))
+
+    assert grid.grid_spec is not None
+    assert grid.grid_type == "regular_ll"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+
+@pytest.mark.parametrize("order", ["ring", "nested"])
+def test_unstructured_grid_type_healpix_1d_points(order):
+    # a spec names a one-dimensional list of points too
+    lat_values, lon_values = eckit_geo.Grid({"grid": "H4", "order": order}).to_latlons()
+
+    grid = _unstructured_grid(lat_values, lon_values, dims=("values",))
+
+    assert grid.grid_spec is not None
+    assert grid.grid_type == "HEALPix"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+
+def test_unstructured_grid_type_reduced_gg_1d_points():
+    lat_values, lon_values = eckit_geo.Grid({"grid": "O16"}).to_latlons()
+
+    grid = _unstructured_grid(lat_values, lon_values, dims=("values",))
+
+    assert grid.grid_spec is not None
+    assert grid.grid_type == "reduced_gg"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+
+def test_unstructured_grid_type_orca_spec_builds_no_grid(monkeypatch):
+    # an ORCA grid is 2D data with a spec: named "ORCA", the eckit grid never built
+    def fail(*args, **kwargs):
+        raise AssertionError("an eckit grid was built for an ORCA spec")
+
+    monkeypatch.setattr(eckit_geo, "Grid", fail)
+    monkeypatch.setattr(UnstructuredGrid, "grid_spec", property(lambda self: {"grid": "ORCA025_T"}))
+
+    grid = _unstructured_grid(
+        np.repeat([10.0, 9.0, 8.0], 4).reshape(3, 4),
+        np.tile([0.0, 1.0, 2.0, 3.0], 3).reshape(3, 4),
+        dims=("y", "x"),
+    )
+
+    assert grid.grid_type == "ORCA"
+
+
+def test_unstructured_grid_type_without_spec():
+    # two dimensions no eckit-geo grid describes: None; a one-dimensional list
+    # of points without a spec is eckit-geo's "unstructured" grid
+    lat_values, lon_values = _gaussian_n8_axes()
+    lat_2d, lon_2d = np.meshgrid(lat_values, lon_values)
+    grid_2d = _unstructured_grid(lat_2d, lon_2d, dims=("y", "x"))
+
+    assert grid_2d.grid_spec is None
+    assert grid_2d.grid_type is None
+
+    grid_1d = _unstructured_grid([10.0, 7.0, 3.0, -4.0], [0.0, 5.0, 1.0, 9.0], dims=("values",))
+
+    assert grid_1d.grid_spec is None
+    assert grid_1d.grid_type == "unstructured"
+
+
+def test_mesh_projection_grid_type_projected():
+    grid = _mesh_projected_grid(X_VALUES, Y_VALUES)
+
+    assert grid.grid_spec is not None
+    assert grid.grid_type == "regular_xy"
+    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+
+
+def test_mesh_projection_grid_type_orca_spec_builds_no_grid(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError("an eckit grid was built for an ORCA spec")
+
+    monkeypatch.setattr(eckit_geo, "Grid", fail)
+    monkeypatch.setattr(MeshProjectionGrid, "grid_spec", property(lambda self: {"grid": "eORCA1_U"}))
+
+    assert _mesh_projected_grid(X_VALUES, Y_VALUES).grid_type == "ORCA"
+
+
+def test_unstructured_projection_grid_type_by_shape():
+    # a scatter of projected points has no spec: a list of points is
+    # "unstructured", points held in two dimensions are None
+    one_d = _unstructured_projected_grid(SCATTER_X, SCATTER_Y, variable_dims=("values",))
+
+    assert one_d.grid_spec is None
+    assert one_d.grid_type == "unstructured"
+
+    x_values = np.arange(6, dtype=np.float64).reshape(2, 3) * 5000.0 + 4321000.0
+    y_values = 3210000.0 - np.arange(6, dtype=np.float64).reshape(2, 3) * 5000.0
+    two_d = _unstructured_projected_grid(x_values, y_values, variable_dims=("i", "j"), dim_names=("i", "j"))
+
+    assert two_d.grid_spec is None
+    assert two_d.grid_type is None
+
+    # indexed the other way round the points are still two-dimensional
+    transposed = _unstructured_projected_grid(x_values, y_values, variable_dims=("j", "i"), dim_names=("i", "j"))
+
+    assert transposed.grid_type is None
+
+
+def test_unstructured_projection_grid_type_of_a_spec(monkeypatch):
+    # a spec, were the class to hold one, names the grid whatever its shape
+    monkeypatch.setattr(UnstructuredProjectionGrid, "grid_spec", property(lambda self: {"grid": "H4"}))
+
+    assert _unstructured_projected_grid(SCATTER_X, SCATTER_Y, variable_dims=("values",)).grid_type == "HEALPix"

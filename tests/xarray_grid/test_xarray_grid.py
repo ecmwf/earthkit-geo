@@ -2337,6 +2337,7 @@ def test_xarray_grid_cordex():
     ek_grid = v.ek_grid
     assert ek_grid.type == "regular_ll"
     assert ek_grid.shape == (19, 15)
+    assert v.xr_grid.grid_type == "regular_ll"
 
     projection = ek_grid.spec["projection"]
     assert projection["type"] == "rotation"
