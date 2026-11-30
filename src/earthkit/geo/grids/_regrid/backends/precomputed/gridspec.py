@@ -119,7 +119,7 @@ class _GridWrapper(dict):
 
     @property
     def type(self):
-        """Str or None: The eckit-geo grid type, e.g. ``"regular-ll"``, ``"healpix"``."""
+        """Str or None: The eckit-geo grid type, e.g. ``"regular_ll"``, ``"HEALPix"``."""
         return None
 
     @property
@@ -237,7 +237,7 @@ class _EckitGridWrapper(_GridWrapper):
 
     @property
     def type(self):
-        """str: The eckit-geo grid type, e.g. ``"regular-ll"``, ``"healpix"``."""
+        """str: The eckit-geo grid type, e.g. ``"regular_ll"``, ``"HEALPix"``."""
         return self._grid_object.type
 
     @property

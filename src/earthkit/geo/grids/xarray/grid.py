@@ -26,6 +26,7 @@ one, the unstructured cell centres of a subset of it for the other.
 """
 
 import logging
+import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional, Tuple
 
@@ -41,6 +42,7 @@ from .grid_spec import (
     proj_projection,
     projection_plane_scale,
     reduced_gg_grid_spec_from_points,
+    regular_gg_grid_spec,
     regular_ll_grid_spec,
     regular_ll_grid_spec_from_points,
     regular_xy_grid_spec,
@@ -53,6 +55,9 @@ LOG = logging.getLogger(__name__)
 # how far the points of the eckit grid built from a candidate gridspec may sit
 # from the dataset's own coordinates before the spec is rejected, in degrees
 _GRID_MATCH_ATOL = 1e-3
+
+# the name of a NEMO ORCA grid in a gridspec, e.g. "ORCA025_T" or "eORCA1_U"
+_ORCA_NAME = re.compile(r"e?ORCA\d+(_[A-Z])?")
 
 # the eckit regular_ll orders which iterate the grid with its longitude axis
 # outermost, keyed by the order which iterates it with the latitude axis
@@ -505,6 +510,50 @@ def _grid_spec_point_count(spec: Any) -> Optional[int]:
     return int(np.prod(shape))
 
 
+def _grid_spec_type(spec: Any) -> Optional[str]:
+    """The eckit-geo grid type of ``spec``, as ``Grid(spec).type`` names it, or ``None``.
+
+    Parameters
+    ----------
+    spec : Any
+        A gridspec, or ``None``.
+
+    Returns
+    -------
+    Optional[str]
+        The ``"type"`` of the spec when it has one, ``"ORCA"`` for the spec of a
+        NEMO ORCA grid (``{"grid": "ORCA025_T"}``) and else the type of the
+        eckit-geo grid built from it. ``None`` when ``spec`` is ``None`` or no
+        name can be had for it; the failure is logged at debug level, and
+        nothing is ever raised.
+
+    Notes
+    -----
+    The type of an ORCA spec is read off its name: eckit-geo downloads the points
+    of an ORCA grid the first time it is asked for them, and building the grid
+    for the name of its type is not worth that.
+    """
+    if spec is None:
+        return None
+
+    try:
+        name = spec.get("type")
+        if isinstance(name, str) and name:
+            return name
+
+        name = spec.get("grid")
+        if isinstance(name, str) and _ORCA_NAME.fullmatch(name):
+            return "ORCA"
+
+        from eckit.geo import Grid
+
+        name = Grid(spec).type
+        return str(name) if name else None
+    except Exception as e:
+        LOG.debug("no grid type for gridspec %s: %s", spec, e)
+        return None
+
+
 def _westward_repeated_column(lat_values: Any, lon_values: Any) -> bool:
     """Whether a failed westward-scan mesh is usable as points without its last column.
 
@@ -896,19 +945,21 @@ class MeshedGrid(LatLonGrid):
 
         return _clean_latlons(lat.flatten(), lon.flatten())
 
-    @property
+    @thread_safe_cached_property
     def grid_type(self) -> Optional[str]:
-        """Optional[str]: ``"regular_ll"`` when a gridspec is detected, else ``None``.
+        """Optional[str]: The eckit-geo type of the detected gridspec, else ``None``.
 
-        The name eckit-geo gives the grid built from :attr:`grid_spec`, the way
-        every other grid of this module names itself after the eckit-geo grid it
-        is. A mesh whose two axes fit no regular lat/lon grid is no eckit-geo grid
-        at all, and answers with ``None``, as :attr:`grid_spec` and the grid built
-        from it do. It is not called ``"unstructured"`` either: that one is a
-        one-dimensional list of points, and would hide the two-dimensional shape
-        of the mesh the axes still hold.
+        The name eckit-geo gives the grid built from :attr:`grid_spec` (see
+        :func:`_grid_spec_type`; ``"regular_ll"`` for a regular lat/lon grid and
+        ``"regular_gg"`` for a whole regular Gaussian grid ``F<N>``), the way every
+        other grid of this module names itself after the eckit-geo grid it is. A mesh
+        whose two axes fit neither is no eckit-geo grid at all, and answers with
+        ``None``, as :attr:`grid_spec` and the grid built from it do. It is not
+        called ``"unstructured"`` either: that one is a one-dimensional list of
+        points, and would hide the two-dimensional shape of the mesh the axes still
+        hold.
         """
-        return "regular_ll" if self.grid_spec is not None else None
+        return _grid_spec_type(self.grid_spec)
 
     @thread_safe_cached_property
     def distinct_latlons(self) -> Tuple[Any, Any]:
@@ -948,7 +999,10 @@ class MeshedGrid(LatLonGrid):
         fitted to the two axes (see :func:`~.grid_spec.regular_ll_grid_spec`)
         with its point count checked against the coordinates, or ``(None, None)``
         when no regular grid fits them or the eckit grid built from the spec
-        holds a different number of points than the mesh of the axes does. The
+        holds a different number of points than the mesh of the axes does. A mesh
+        which is a whole regular Gaussian grid (see :meth:`_regular_gg_spec`) is
+        given that grid's spec instead, also where a regular lat/lon grid fits it
+        too: it is tried before the regular lat/lon grid, and wins when it matches. The
         only difference the check allows is the one detection itself makes: a
         longitude axis which closes the circle by repeating its first meridian
         is read with that column as the eastern edge, and eckit counts the edge
@@ -984,9 +1038,22 @@ class MeshedGrid(LatLonGrid):
         lon_dim = str(self.lon.variable.dims[0])
         westward = _westward_repeated_column(lat_values, lon_values)
 
+        # a whole regular Gaussian grid, ``F<N>``, is a regular lat/lon grid as well when
+        # it is small (any two latitudes are a regular axis, and a float32 axis is regular
+        # to a tolerance), but it is the Gaussian grid the data is on: it is tried first
+        # when it fits. Its own checks reject every other mesh on the lengths of the axes
+        # and on their symmetry before eckit is asked for anything
+        gaussian = self._regular_gg_spec(lat_values, lon_values)
+        if gaussian is not None:
+            return gaussian, None
+
+        # the unstructured treatment is the last resort
+        def fallback():
+            return None, (lon_dim if westward else None)
+
         spec = regular_ll_grid_spec(lat_values, lon_values)
         if spec is None:
-            return None, (lon_dim if westward else None)
+            return fallback()
 
         wraps = lon_axis_wraps(lon_values)
         shape = _grid_spec_shape(spec)
@@ -999,7 +1066,7 @@ class MeshedGrid(LatLonGrid):
                 shape,
                 (len(lat_values), len(lon_values)),
             )
-            return None, (lon_dim if westward else None)
+            return fallback()
 
         if wraps and not _grid_spec_matches(
             spec,
@@ -1017,13 +1084,50 @@ class MeshedGrid(LatLonGrid):
                 spec,
                 shape,
             )
-            return None, (lon_dim if westward else None)
+            return fallback()
 
         return spec, (lon_dim if wraps else None)
 
+    @staticmethod
+    def _regular_gg_spec(lat_values: Any, lon_values: Any) -> Optional[dict]:
+        """The ``F<N>`` gridspec of axes which are a whole regular Gaussian grid, or ``None``.
+
+        The spec fitted by :func:`~.grid_spec.regular_gg_grid_spec` is only returned
+        when the points of the eckit grid built from it are the mesh of the axes, in
+        the row-major order of the data (the same check a wrapped regular grid
+        gets), so that the values are numbered the way the grid numbers its points.
+        """
+        spec = regular_gg_grid_spec(lat_values, lon_values)
+        if spec is None:
+            return None
+
+        shape = (len(lat_values), len(lon_values))
+        if not _grid_spec_matches(
+            spec,
+            shape,
+            np.repeat(lat_values, len(lon_values)),
+            np.tile(lon_values, len(lat_values)),
+        ):
+            LOG.debug(
+                "MeshedGrid: gridspec %s builds a grid whose points are not the coordinates, "
+                "in the order of the data: not a gridspec for this data",
+                spec,
+            )
+            return None
+
+        return spec
+
     @property
     def grid_spec(self):
-        """Dict or None: The gridspec for a regular lat/lon grid, or ``None`` if not regular.
+        """Dict or None: The gridspec for a regular lat/lon or regular Gaussian grid, or ``None``.
+
+        A mesh which is the whole regular Gaussian grid ``F<N>`` (its latitudes north
+        to south or south to north, its longitudes from 0 or from -180 degrees) gets
+        ``{"grid": "F<N>"}`` with the ``"order"`` and ``"area"`` its scan needs (see
+        :func:`~.grid_spec.regular_gg_grid_spec`), once the points of the eckit grid
+        are those of the mesh, in the order of the data. It does so even where a
+        regular lat/lon grid fits the same points as well (the coarsest Gaussian
+        grids, or a single-precision axis).
 
         ``None`` also when the eckit grid built from the fitted spec does not
         hold as many points as the data does, the coordinates taken one column
@@ -1109,10 +1213,22 @@ class UnstructuredGrid(LatLonGrid):
 
         return _clean_latlons(lat.flatten(), lon.flatten())
 
-    @property
-    def grid_type(self):
-        """str: Always ``"unstructured"``."""
-        return "unstructured"
+    @thread_safe_cached_property
+    def grid_type(self) -> Optional[str]:
+        """Optional[str]: The eckit-geo type of the detected gridspec, else by the grid's shape.
+
+        With a :attr:`grid_spec` the name eckit-geo gives the grid built from it
+        (see :func:`_grid_spec_type`), e.g. ``"regular_xy"``, ``"regular_ll"``,
+        ``"HEALPix"`` or ``"ORCA"``, whether the points are two-dimensional or a
+        list. Without one, ``None`` for points held in two dimensions, which no
+        eckit-geo grid describes (its ``"unstructured"`` grid is a
+        one-dimensional list of points and would hide the two-dimensional shape),
+        and ``"unstructured"`` for a one-dimensional list of points.
+        """
+        name = _grid_spec_type(self.grid_spec)
+        if name is not None:
+            return name
+        return "unstructured" if len(self.grid_dims) == 1 else None
 
     @thread_safe_cached_property
     def grid_spec(self):
@@ -1579,10 +1695,18 @@ class MeshProjectionGrid(ProjectionGrid):
         """Get the x and y points for the mesh projection grid."""
         return self._points
 
-    @property
-    def grid_type(self):
-        """str: ``"regular_xy"`` when a gridspec is detected, else ``"unstructured"``."""
-        return "regular_xy" if self.grid_spec is not None else "unstructured"
+    @thread_safe_cached_property
+    def grid_type(self) -> Optional[str]:
+        """Optional[str]: The eckit-geo type of the detected gridspec, else ``None``.
+
+        The name eckit-geo gives the grid built from :attr:`grid_spec` (see
+        :func:`_grid_spec_type`; ``"regular_xy"`` for the specs detected today).
+        The points are always a two-dimensional mesh of the two axes, so a mesh
+        whose axes fit no regular projected grid answers with ``None``: no
+        eckit-geo grid describes it, and its ``"unstructured"`` grid is a
+        one-dimensional list of points which would hide the shape of the mesh.
+        """
+        return _grid_spec_type(self.grid_spec)
 
     @thread_safe_cached_property
     def grid_spec(self) -> Optional[dict]:
@@ -1715,10 +1839,21 @@ class UnstructuredProjectionGrid(ProjectionGrid):
 
         return self._points
 
-    @property
-    def grid_type(self) -> str:
-        """str: Always ``"unstructured"``: the points are a scatter over the plane."""
-        return "unstructured"
+    @thread_safe_cached_property
+    def grid_type(self) -> Optional[str]:
+        """Optional[str]: The eckit-geo type of the gridspec, else by the grid's shape.
+
+        A scatter of projected points has no :attr:`grid_spec`, so the grid
+        answers by its shape: ``"unstructured"`` for a one-dimensional list of
+        points, and ``None`` for points held in two dimensions, which no
+        eckit-geo grid describes (its ``"unstructured"`` grid is a
+        one-dimensional list of points and would hide the two-dimensional shape).
+        A grid with a spec would be named by it (see :func:`_grid_spec_type`).
+        """
+        name = _grid_spec_type(self.grid_spec)
+        if name is not None:
+            return name
+        return "unstructured" if len(self.grid_dims) == 1 else None
 
     @property
     def grid_spec(self) -> None:
