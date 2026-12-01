@@ -258,16 +258,21 @@ def test_xarray_grid_cf_projected_files(name, expected, shape, latlon_names):
                 assert spec["projection"]["type"] == "proj"
                 assert v.ek_grid.type == "regular_xy"
                 assert v.ek_grid.shape == shape
+                assert v.xr_grid.grid_type == "regular_xy"
 
             elif expected == LL:
                 assert spec is not None
                 assert v.ek_grid.type == "regular_ll"
                 assert v.ek_grid.shape == shape
+                assert v.xr_grid.grid_type == "regular_ll"
 
             else:
                 assert spec is None
                 assert v.ek_grid.type == "unstructured_ll"
                 assert v.ek_grid.shape == shape
+                # no gridspec: None for points held in two dimensions,
+                # "unstructured" for a list of points
+                assert v.xr_grid.grid_type == (None if len(v.geo_dims) == 2 else "unstructured")
 
             lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
             ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
@@ -472,11 +477,11 @@ def _lazy_latlons(ds, counts, chunks=(4, 5)):
 @pytest.mark.download
 @pytest.mark.timeout(180)
 def test_xarray_grid_field_construction_does_not_load_latlons():
-    # a reader asks the grid which dimensions its points sit on, and what kind
-    # of grid it is, when it makes a field of a variable — long before it asks
-    # for a single point. The dimensions are what both of its grids name alike;
-    # the kind of grid is the source grid's answer, and the source of a lat/lon
-    # grid which holds a point beside a projected x/y grid is the lat/lon grid:
+    # a reader asks the grid which dimensions its points sit on, and which of
+    # its grids is the source, when it makes a field of a variable — long before
+    # it asks for a single point. The dimensions are what both of its grids name
+    # alike; the source of a lat/lon grid which holds a point beside a projected
+    # x/y grid is the lat/lon grid:
     # one usable pair at the heads of the coordinates proves it, and the
     # coordinate fields themselves have to stay on disk for the asking (one
     # element of each, read lazily, is all the judgement costs)
@@ -495,7 +500,6 @@ def test_xarray_grid_field_construction_does_not_load_latlons():
     assert not counts
 
     assert g.variable_dims == ("y", "x")
-    assert g.grid_type == "unstructured"
     assert g.repeated_lon_dim is None
     assert g.point_order is None
     assert g._source_grid is g.latlon_grid
@@ -513,6 +517,13 @@ def test_xarray_grid_field_construction_does_not_load_latlons():
     assert counts.get("latitude:blocks") and counts.get("longitude:blocks")
     assert lat.size == 600 and lon.size == 600
     assert np.isfinite(lat).all() and np.isfinite(lon).all()
+
+    # the kind of grid is the eckit-geo type of the gridspec detected from the
+    # points, so it is not answered before they are read; with them read it
+    # costs no further block
+    counts.clear()
+    assert g.grid_type == "regular_xy"
+    assert not counts
 
 
 @pytest.mark.long_test
@@ -534,7 +545,7 @@ def test_xarray_grid_missing_head_of_latlon_still_holds_a_point():
 
     assert g._source_grid is g.latlon_grid
     assert g.variable_dims == ("y", "x")
-    assert g.grid_type == "unstructured"
+    assert g.grid_type is None
 
     lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in g.latlons)
     assert np.isnan(lat[0]) and np.isnan(lon[0])
@@ -1236,6 +1247,7 @@ def test_xarray_grid_cf_healpix_files(name, scheme, spec):
         assert v.ek_grid.type == "HEALPix"
         assert v.ek_grid.spec == spec
         assert v.ek_grid.shape == (192,)
+        assert v.xr_grid.grid_type == "HEALPix"
 
         lat, lon = v.xr_grid.latlons
         ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
@@ -1264,6 +1276,7 @@ def test_xarray_grid_cf_healpix_subset_file():
         assert v.xr_grid.grid_spec is None
         assert v.ek_grid.type == "unstructured_ll"
         assert v.ek_grid.shape == (160,)
+        assert v.xr_grid.grid_type == "unstructured"
 
         index = np.asarray(ds["healpix_index"].values, dtype=np.int64)
         assert bool(np.all(np.diff(index) > 0)) and index[0] == 100 and index[-1] == 259
