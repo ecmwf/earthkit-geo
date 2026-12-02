@@ -3113,6 +3113,161 @@ def test_regular_xy_grid_spec():
     assert regular_xy_grid_spec(X_VALUES, np.array([3210000.0]), projection) is None
 
 
+# The Swiss grids held as a pyproj CF mapping: a regrid output for a Swiss target
+# carries CRS.from_epsg(2056|21781).to_cf(), an oblique_mercator mapping whose CF
+# parameters alone lose the angle of the rectified grid — only its crs_wkt states
+# the CRS completely. The code that WKT resolves to is what recognises these as the
+# eckit named projections the fieldextra names already give.
+
+
+def _cf_mapping(epsg):
+    """The pyproj CF grid mapping of an EPSG code, as a regrid output writes it."""
+    from pyproj import CRS
+
+    with warnings.catch_warnings():
+        # pyproj warns that the Swiss oblique_mercator form loses the angle from
+        # the rectified to the skew grid: that loss is the point of these tests
+        warnings.simplefilter("ignore")
+        return CRS.from_epsg(epsg).to_cf()
+
+
+def _epsg_points(epsg, x_values, y_values):
+    """The lat/lon of the mesh of two plane axes (x fastest), per pyproj's CRS."""
+    from pyproj import CRS, Transformer
+
+    transformer = Transformer.from_crs(CRS.from_epsg(epsg), "EPSG:4326", always_xy=True)
+    xv, yv = np.meshgrid(np.asarray(x_values, dtype=np.float64), np.asarray(y_values, dtype=np.float64))
+    lon, lat = transformer.transform(xv, yv)
+    return lat, lon
+
+
+# the axes of small synthetic Swiss grids, in the metres of each plane around its
+# false origin: LV95 at 2600000/1200000, LV03 at 600000/200000
+SWISS_CASES = [
+    pytest.param(2056, "swisslv95", 2500000.0 + 1000.0 * np.arange(6), 1100000.0 + 1000.0 * np.arange(4), id="lv95"),
+    pytest.param(21781, "swisslv03", 590000.0 + 1000.0 * np.arange(6), 190000.0 + 1000.0 * np.arange(4), id="lv03"),
+]
+
+
+def test_swiss_projection_reads_the_crs_wkt():
+    from earthkit.geo.grids.xarray.grid_spec import proj_projection, swiss_projection
+
+    # the two Swiss CRSs, recognised by the EPSG code their crs_wkt resolves to
+    assert swiss_projection(_cf_mapping(2056)) == ("swisslv95", 2056)
+    assert swiss_projection(_cf_mapping(21781)) == ("swisslv03", 21781)
+    assert proj_projection(_cf_mapping(2056)) == "swisslv95"
+    assert proj_projection(_cf_mapping(21781)) == "swisslv03"
+
+    # a crs_wkt which names no Swiss CRS is no Swiss grid, and a mapping with
+    # nothing to resolve stays unrecognised, as it was before the WKT was read
+    assert swiss_projection(_cf_mapping(3035)) is None
+    assert swiss_projection({"grid_mapping_name": "oblique_mercator"}) is None
+    assert swiss_projection({"crs_wkt": "not a WKT"}) is None
+
+    # and a mapping the WKT lifts to a named projection gives no PROJ dict
+    laea = proj_projection(_cf_mapping(3035))
+    assert laea["type"] == "proj"
+    assert "+proj=laea" in laea["source"]
+
+
+@pytest.mark.parametrize("epsg,projection,x,y", SWISS_CASES)
+def test_unstructured_grid_spec_swiss_crs_wkt(epsg, projection, x, y):
+    # a Swiss file shape — plane axes, a 2D lat/lon field and the pyproj mapping —
+    # is detected as the eckit named projection, as the fieldextra name is; the
+    # CF oblique_mercator parameters which come with that mapping are not read
+    lat2d, lon2d = _epsg_points(epsg, x, y)
+    grid = _projected_grid(x, y, lat2d, lon2d, mapping=_cf_mapping(epsg))
+    spec = grid.grid_spec
+
+    assert spec == {
+        "type": "regular_xy",
+        "x": [float(x[0]), float(x[-1]), 1000.0],
+        "y": [float(y[0]), float(y[-1]), 1000.0],
+        "projection": projection,
+    }
+
+    # the eckit grid of the named projection holds the file's own points
+    eckit_grid = eckit_geo.Grid(spec)
+    assert eckit_grid.type == "regular_xy"
+    assert eckit_grid.shape == (len(y), len(x))
+    ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in eckit_grid.to_latlons())
+    data_lat, data_lon = grid.latlons
+    assert np.max(np.abs(ek_lat - data_lat)) <= 1e-3
+    dlon = (ek_lon - data_lon + 180.0) % 360.0 - 180.0
+    assert np.max(np.abs(dlon)) <= 1e-3
+
+
+@pytest.mark.parametrize("epsg,projection,x,y", SWISS_CASES)
+def test_mesh_projection_grid_spec_swiss_crs_wkt(epsg, projection, x, y):
+    # the same grid without the 2D lat/lon field: the plane axes and the mapping
+    # are enough, the points being computed through the EPSG code of the CRS the
+    # crs_wkt names, and the spec is the named projection's regular_xy grid
+    grid = _mesh_projected_grid(x, y, mapping=_cf_mapping(epsg))
+    spec = grid.grid_spec
+
+    assert grid.grid_type == "regular_xy"
+    assert spec == {
+        "type": "regular_xy",
+        "x": [float(x[0]), float(x[-1]), 1000.0],
+        "y": [float(y[0]), float(y[-1]), 1000.0],
+        "projection": projection,
+    }
+    assert eckit_geo.Grid(spec).shape == (len(y), len(x))
+
+    # the grid's points are the ones the CRS places on the globe, and the eckit
+    # grid of the spec reproduces them in the same order
+    ref_lat, ref_lon = _epsg_points(epsg, x, y)
+    lat, lon = grid.latlons
+    assert np.max(np.abs(lat - ref_lat.reshape(-1))) <= 1e-3
+    assert np.max(np.abs(lon - ref_lon.reshape(-1))) <= 1e-3
+    _assert_mesh_points_match(grid, spec)
+
+
+def test_unstructured_grid_spec_non_swiss_crs_wkt_keeps_the_proj_reading():
+    # EPSG:3035 is the LAEA projection of the synthetic plane axes, and its pyproj
+    # CF form is no Swiss mapping: it keeps the {"type": "proj"} reading a crs_wkt
+    # gets today, with its points checked against the PROJ definition
+    mapping = _cf_mapping(3035)
+    lat2d, lon2d = _epsg_points(3035, X_VALUES, Y_VALUES)
+
+    grid = _projected_grid(X_VALUES, Y_VALUES, lat2d, lon2d, mapping=mapping)
+    spec = grid.grid_spec
+
+    assert isinstance(spec, dict)
+    assert spec["projection"]["type"] == "proj"
+    assert "+proj=laea" in spec["projection"]["source"]
+    assert eckit_geo.Grid(spec).shape == (4, 6)
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
+def test_swiss_grid_spec_of_a_pyproj_cf_mapping():
+    # the LV95 sample with its fieldextra mapping replaced by the CF form pyproj
+    # writes for EPSG:2056: the grid is read back as the same grid_spec the
+    # original mapping gives, named projection included
+    from earthkit.geo.grids.xarray.loader import variables as get_variables
+    from earthkit.geo.utils.testing import get_test_data
+
+    path = get_test_data("swiss_grid_lv95.nc", subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        (v,) = get_variables(ds)
+        expected = v.xr_grid.grid_spec
+        assert expected["projection"] == "swisslv95"
+
+        ds = ds.drop_vars("grid_mapping_1")
+        ds = ds.assign_coords(crs=xr.DataArray(0.0, attrs=dict(_cf_mapping(2056))))
+        ds["PS"].attrs["grid_mapping"] = "crs"
+
+        (v,) = get_variables(ds)
+
+        assert v.xr_grid.grid_spec == expected
+        assert v.xr_grid.grid_type == "regular_xy"
+        assert v.ek_grid.type == "regular_xy"
+        assert v.ek_grid.shape == (231, 361)
+
+
 # the grid type of the classes which name themselves after their gridspec: the
 # type eckit-geo gives the grid of the spec, whether the points are two- or
 # one-dimensional; without a spec None for two-dimensional points and

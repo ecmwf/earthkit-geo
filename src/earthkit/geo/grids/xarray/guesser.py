@@ -19,7 +19,11 @@ coordinates into a :class:`~.grid.Grid`/:class:`~.grid.XarrayGrid` for a
 given variable; a variable whose points are not described by coordinates of
 their own, but numbered by a CF reduced Gaussian or HEALPix grid mapping, gets
 its grid from :meth:`CoordinateGuesser.reduced_gaussian_grid` or
-:meth:`CoordinateGuesser.healpix_grid`.
+:meth:`CoordinateGuesser.healpix_grid`. A variable refers to its grid mapping by
+the ``grid_mapping`` attribute, which :func:`cf_reference` reads from the
+attributes of the variable and, failing that, from its encoding, and a reference
+which names no variable of the dataset is reported by a warning: the projection
+it would have described is lost to that variable (:meth:`CoordinateGuesser._grid_mapping`).
 :class:`DefaultCoordinateGuesser` is the concrete
 implementation used by :mod:`~.loader`; :class:`RulesCoordinateGuesser`
 classifies the geography coordinates from user-supplied rules (the format
@@ -30,8 +34,9 @@ and :meth:`CoordinateGuesser._grid_cache_key` hooks.
 """
 
 import logging
+import warnings
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Hashable, Optional, Tuple
+from typing import Any, Dict, Hashable, Optional, Set, Tuple
 
 import xarray as xr
 
@@ -125,6 +130,50 @@ def parse_grid_mapping(attr: str) -> list:
     return [(name, tuple(coords)) for name, coords in entries]
 
 
+# the CF attributes by which a variable names other variables of the object it
+# sits in: its auxiliary coordinates, its cell bounds, the variable its
+# climatology lives in, and the grid mapping which locates its points
+CF_REFERENCES = ("coordinates", "bounds", "climatology", "grid_mapping")
+
+
+def cf_reference(variable: Any, attribute: str) -> Optional[str]:
+    """The variables a CF attribute of a variable refers to, read from its attributes or its encoding.
+
+    Parameters
+    ----------
+    variable : Any
+        The variable to read, e.g. an ``xr.DataArray``.
+    attribute : str
+        The name of the referring attribute, one of :data:`CF_REFERENCES`.
+
+    Returns
+    -------
+    Optional[str]
+        The whitespace-separated names the attribute holds, or ``None`` when the
+        variable holds no usable reference under that name.
+
+    Notes
+    -----
+    The reference is looked for in the variable's ``attrs`` and, failing that, in
+    its ``encoding``: when xarray turns the variable an attribute names into a
+    coordinate of the dataset, as it does for the grid mapping of
+    ``xr.open_dataset(path, decode_coords="all")``, it moves the attribute out of
+    the attributes of the referring variable, which describe the data, and into
+    its encoding, which describe how the data was read, to be restored when the
+    data is written back. A reader which only looks at the attributes sees no
+    reference at all in a dataset opened that way.
+    """
+    for holder in (getattr(variable, "attrs", None), getattr(variable, "encoding", None)):
+        if not hasattr(holder, "get"):
+            continue
+
+        value = holder.get(attribute)
+        if isinstance(value, str) and value.strip():
+            return value
+
+    return None
+
+
 class CoordinateAttributes(DotDict):
     """Dict-with-attribute-access holding a coordinate's CF-relevant attributes.
 
@@ -159,6 +208,10 @@ class CoordinateGuesser(ABC):
         # the grids of the variables whose points a HEALPix grid mapping numbers,
         # keyed the same way, checked once each
         self._healpix_cache: Dict[Hashable, Optional[XarrayGrid]] = {}
+        # the variables whose grid mapping was reported missing, so that a
+        # variable which is asked for its grid several times over, as the loader
+        # walks the mapping paths one after the other, is warned about once
+        self._missing_mappings: Set[Hashable] = set()
 
     def guess(self, c: xr.DataArray, coord: Hashable) -> Coordinate:
         """Guesses the type of a coordinate.
@@ -417,13 +470,20 @@ class CoordinateGuesser(ABC):
         The variable's ``grid_mapping`` attribute names the (scalar)
         variable in the dataset carrying the mapping's attributes, e.g. a
         ``rotated_latitude_longitude`` or a ``lambert_azimuthal_equal_area``
-        grid description. The expanded form of the attribute (CF 5.6, e.g.
+        grid description. The attribute is read from the variable's attributes
+        and, failing that, from its encoding, which is where xarray leaves it
+        once the mapping it names has been decoded into a coordinate (see
+        :func:`cf_reference`). The expanded form of the attribute (CF 5.6, e.g.
         ``"crsOSGB: x y crsWGS84: lat lon"``) names several mappings and pairs
         each with the coordinates it locates (see :func:`parse_grid_mapping`);
         of those, the mapping returned is the one so paired with
         ``coord_names``, failing that the one paired with a projection
         coordinate, failing that the first which names a variable of the
         dataset.
+
+        A reference which names no variable of the dataset is reported by
+        :meth:`_warn_missing_mapping`, and answers None like any other
+        reference the resolver cannot use.
 
         Parameters
         ----------
@@ -440,17 +500,56 @@ class CoordinateGuesser(ABC):
             The grid mapping attributes, or None if the variable carries no
             usable ``grid_mapping`` reference.
         """
-        attr = variable.attrs.get("grid_mapping")
-        if not isinstance(attr, str) or not attr:
+        attr = cf_reference(variable, "grid_mapping")
+        if attr is None:
             return None
 
-        found = [(name, coords) for name, coords in parse_grid_mapping(attr) if name in self.ds.variables]
+        entries = parse_grid_mapping(attr)
+        found = [(name, coords) for name, coords in entries if name in self.ds.variables]
         if not found:
-            LOG.debug(f"Grid mapping variable '{attr.strip()}' not found in dataset")
+            self._warn_missing_mapping(variable, entries)
             return None
 
         name = self._pick_mapping(found, coord_names)
         return dict(self.ds[name].attrs)
+
+    def _warn_missing_mapping(self, variable: Any, entries: list) -> None:
+        """Report a variable whose ``grid_mapping`` names no variable of the dataset.
+
+        The names the attribute spells are reported, and the ways to keep the
+        mapping with the variable which refers to it. The report is made once per
+        variable per guesser, whatever number of the grid paths leading to a
+        mapping are walked over it.
+
+        Parameters
+        ----------
+        variable : Any
+            The variable which refers to mappings the dataset does not hold.
+        entries : list
+            The ``(name, coordinates)`` pairs of its attribute, none of which
+            names a variable of the dataset.
+        """
+        name = getattr(variable, "name", None)
+        key = name if name is not None else str(entries)
+        if key in self._missing_mappings:
+            return
+        self._missing_mappings.add(key)
+
+        missing = ", ".join(f"'{str(mapping)}'" for mapping, _ in entries)
+        who = f"variable '{name}'" if name is not None else "a variable without a name"
+        warnings.warn(
+            f"Grid mapping {missing} of {who} names no variable of the dataset,"
+            f" so the projection it describes cannot be read: the grid of the variable is"
+            f" detected from its coordinates alone. Keep the mapping with the variable"
+            f" which refers to it, by passing the whole Dataset, by"
+            f" earthkit.geo.grids.xarray.promote_grid_mappings(ds) or by opening the file"
+            f" with xr.open_dataset(..., decode_coords='all'). A variable of a reduced"
+            f" Gaussian grid needs the whole Dataset: the table of points per latitude its"
+            f" mapping names runs along the latitudes of the grid and can never be a"
+            f" coordinate of the variable.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     def _pick_mapping(self, found: list, coord_names: Any) -> Hashable:
         """The name of the mapping, from the entries of a resolved attribute, that locates ``coord_names``.
@@ -488,8 +587,9 @@ class CoordinateGuesser(ABC):
         The grid derived for a coordinate pair can depend on the variable that uses
         it: an unstructured lat/lon grid carries the variable's resolved grid
         mapping (see :meth:`_grid_mapping`), and the projected or plain x/y grid
-        follows the variable's own ``grid_mapping`` attribute, falling back to its
-        ``crs`` attribute or to a candidate probed from the dataset. Everything the
+        follows the variable's own ``grid_mapping`` attribute, wherever xarray
+        left it, falling back to its ``crs`` attribute or to a candidate probed
+        from the dataset. Everything the
         resolution takes from the variable is in those two attributes and in its
         ``GRIB_*`` keys — the keys of the message a variable was decoded from, which
         describe its projection when the file holds no mapping to describe it (see
@@ -511,7 +611,7 @@ class CoordinateGuesser(ABC):
         attrs = variable.attrs
         grib_keys = tuple(sorted((k, repr(v)) for k, v in attrs.items() if k.startswith("GRIB_")))
 
-        return (repr(attrs.get("grid_mapping")), repr(attrs.get("crs")), grib_keys)
+        return (repr(cf_reference(variable, "grid_mapping")), repr(attrs.get("crs")), grib_keys)
 
     def _lat_lon_provided(self, lat: Any, lon: Any, variable: Any) -> Any:
         """Determines the grid type when latitude and longitude are provided.
@@ -581,7 +681,7 @@ class CoordinateGuesser(ABC):
         if key in self._grid_cache:
             return self._grid_cache[key]
 
-        grid_mapping = variable.attrs.get("grid_mapping", None)
+        grid_mapping = cf_reference(variable, "grid_mapping")
         mapping: Any = None
 
         if grid_mapping is not None:

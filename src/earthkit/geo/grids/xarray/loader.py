@@ -14,16 +14,21 @@ The main entry point is :func:`variables`, which inspects an
 classify each variable's coordinates, and returns a :class:`Variable` for
 every 2D+ geographical variable, carrying its :class:`~.grid.XarrayGrid`,
 grid dimension names, and the corresponding ``eckit.geo.Grid`` used for
-regridding.
+regridding. The other public function, :func:`promote_grid_mappings`,
+prepares a dataset for it: it makes every CF grid mapping a coordinate, so
+that a variable selected from the dataset keeps the grid which locates it.
 """
 
 import itertools
 import logging
 from typing import Hashable, List
 
+import xarray as xr
+
 from earthkit.geo.grids._regrid.data.utils import create_grid_object, create_unstructured_grid_object
 from earthkit.geo.utils import ensure_list
 
+from .guesser import CF_REFERENCES, cf_reference, parse_grid_mapping
 from .patch import patch_dataset
 
 LOG = logging.getLogger(__name__)
@@ -93,7 +98,10 @@ def auxiliary_names(ds) -> set:
     lives in, the mapping which locates its points. Those describe data, they
     are not data of their own: the loader never regrids a variable it finds
     under one of these names (see :func:`variables`), whichever dimensions
-    happen to index it.
+    happen to index it. Each of the four is read from the attributes of the
+    variable and, failing that, from its encoding, where xarray leaves an
+    attribute once the variable it names has been decoded into a coordinate of
+    its own (see :func:`~.guesser.cf_reference`).
 
     Parameters
     ----------
@@ -108,9 +116,9 @@ def auxiliary_names(ds) -> set:
     names = set()
 
     for variable in itertools.chain(ds.coords.values(), ds.data_vars.values()):
-        for attr_name in ("coordinates", "bounds", "climatology", "grid_mapping"):
-            attr_val = getattr(variable, attr_name, "")
-            if isinstance(attr_val, str):
+        for attr_name in CF_REFERENCES:
+            attr_val = cf_reference(variable, attr_name)
+            if attr_val is not None:
                 names.update(attr_val.split())
 
     return names
@@ -462,3 +470,79 @@ def variables(ds, user_ek_grid=None, user_in_dims=None):
         result.append(v)
 
     return result
+
+
+def promote_grid_mappings(ds: xr.Dataset) -> xr.Dataset:
+    """Make every CF grid mapping of a dataset a coordinate of it.
+
+    A dataset which locates its points on a projection names that projection
+    in the CF ``grid_mapping`` attribute of its variables, and holds it as a
+    variable of its own, typically a scalar one. Read the default way, that
+    mapping is a data variable of the dataset, and selecting one variable of
+    it leaves the mapping behind: only the name stays, in the attributes of
+    the selection, and the grid it describes is lost to it. A mapping which
+    is a coordinate travels with every variable selected from the dataset,
+    which still refers to it by the same attribute, so the selected variable
+    can be placed on the globe by :func:`variables` as the dataset itself is.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        The dataset to promote the grid mappings of. Its references are read
+        from the attributes and, failing that, the encoding of every variable
+        of the dataset, in the plain and the expanded form of the CF
+        ``grid_mapping`` attribute (see :func:`~.guesser.parse_grid_mapping`).
+
+    Returns
+    -------
+    xr.Dataset
+        A new dataset, in which every data variable named by a reference is
+        a coordinate (see :meth:`xarray.Dataset.set_coords`); ``ds`` itself
+        is left as it was. A name which is no variable of the dataset is
+        ignored, a mapping which is already a coordinate stays one, and a
+        dataset with no grid mapping is returned as it was.
+
+    Raises
+    ------
+    TypeError
+        If ``ds`` is not an ``xarray.Dataset``: a DataArray holds no grid
+        mapping variable to promote, having left it in the dataset it came
+        from.
+
+    See Also
+    --------
+    variables
+
+    Examples
+    --------
+    >>> import xarray as xr
+    >>> from earthkit.geo.grids.xarray import promote_grid_mappings
+    >>> ds = promote_grid_mappings(xr.open_dataset(path))
+    >>> da = ds["PS"]  # the variable, with the grid mapping of the file
+    """
+    if not isinstance(ds, xr.Dataset):
+        name = getattr(ds, "name", None)
+        what = f"{type(ds).__name__} named {name!r}" if name is not None else type(ds).__name__
+        raise TypeError(
+            f"promote_grid_mappings needs an xarray Dataset, got a {what}: a grid mapping is a "
+            "variable of the dataset, not of a selection from it. Promote the mappings before "
+            "selecting the variable, e.g. promote_grid_mappings(ds)['PS'], or open the file "
+            "with xr.open_dataset(path, decode_coords='all')."
+        )
+
+    # every mapping some variable refers to, which the dataset still holds as
+    # data: the names of the ones already coordinates would be promoted to
+    # nothing, and set_coords is asked only for names it will find
+    names: List[Hashable] = []
+    for variable in itertools.chain(ds.coords.values(), ds.data_vars.values()):
+        reference = cf_reference(variable, "grid_mapping")
+        if reference is None:
+            continue
+        for name, _coords in parse_grid_mapping(reference):
+            if name in ds.data_vars and name not in names:
+                names.append(name)
+
+    if not names:
+        return ds
+
+    return ds.set_coords(names)

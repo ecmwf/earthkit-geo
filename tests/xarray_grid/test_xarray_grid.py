@@ -7,6 +7,8 @@
 # nor does it submit to any jurisdiction.
 
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -773,6 +775,82 @@ def test_xarray_grid_swiss_lv95():
         assert np.max(np.abs(ek_lat - lat)) <= 1e-3
         dlon = np.max(np.abs((ek_lon - lon + 180.0) % 360.0 - 180.0))
         assert dlon <= 1e-3
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
+def test_xarray_grid_swiss_lv95_grid_mapping_decoded_into_a_coordinate():
+    # the same LV95 sample read the way xarray reads a grid mapping for you: the
+    # mapping becomes a coordinate of the dataset and the reference naming it moves
+    # from the attributes of the variable into its encoding. Read from either, the
+    # grid is the one the file describes — and it is the same grid whichever
+    # variable of the dataset it is derived for, since a coordinate of the dataset
+    # stays with the variable which selects it
+    path = get_test_data("swiss_grid_lv95.nc", subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        (v,) = get_variables(ds)
+        expected = v.xr_grid.grid_spec
+        assert expected["projection"] == "swisslv95"
+
+    with xr.open_dataset(path, decode_coords="all") as ds:
+        assert "grid_mapping_1" in ds.coords
+        assert "grid_mapping" not in ds["PS"].attrs
+        assert ds["PS"].encoding["grid_mapping"] == "grid_mapping_1"
+
+        for name, obj in (("dataset", ds), ("variable", ds["PS"].to_dataset())):
+            with warnings.catch_warnings():
+                # the mapping is a coordinate of both objects: nothing is missing
+                warnings.simplefilter("error", UserWarning)
+                (decoded,) = get_variables(obj)
+
+            assert decoded.name == "PS", name
+            assert decoded.xr_grid.grid_type == "regular_xy", name
+            assert decoded.xr_grid.grid_spec == expected, name
+            assert decoded.xr_grid.variable_dims == ("y_1", "x_1"), name
+            assert decoded.geo_dims == ("y_1", "x_1"), name
+            assert decoded.ek_grid.type == "regular_xy", name
+            assert decoded.ek_grid.shape == (231, 361), name
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
+def test_xarray_grid_swiss_lv95_variable_without_its_grid_mapping_warns():
+    # the default decoding of the LV95 file leaves its grid mapping a data variable,
+    # and selecting one variable of the dataset leaves it behind: only the reference
+    # names it now, in the attributes of the variable. The projection cannot be read
+    # from that, and the variable falls back to its coordinates, unstructured as it
+    # has always been — but the loss of the grid is worth a word, and one word only
+    path = get_test_data("swiss_grid_lv95.nc", subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        assert "grid_mapping_1" in ds.data_vars
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            (v,) = get_variables(ds["PS"].to_dataset())
+
+    reported = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert len(reported) == 1
+
+    message = str(reported[0].message)
+    assert "grid_mapping_1" in message
+    assert "promote_grid_mappings" in message
+    assert "decode_coords" in message
+    assert "reduced Gaussian" in message
+
+    # the fallback is the unstructured grid of the file's own lat/lon field: the
+    # detection loses the projection, and nothing else
+    assert v.xr_grid.grid_type is None
+    assert v.xr_grid.grid_spec is None
+    assert v.ek_grid.type == "unstructured_ll"
+
+    # the complete dataset, with its mapping in it, says nothing
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        get_variables(ds)
 
 
 @pytest.mark.long_test
@@ -2090,7 +2168,16 @@ def test_xarray_grid_reduced_gaussian_not_detected(changes):
     # octahedral or classical, is skipped: a variable with fewer than two grid
     # coordinates is no more a variable than it was before, and nothing is raised
     # for the metadata which cannot be used
-    assert get_variables(_reduced_gaussian_dataset(16, **changes)) == []
+    ds = _reduced_gaussian_dataset(16, **changes)
+
+    if changes.get("no_mapping"):
+        # the one change here which takes away a variable the data still refers to:
+        # the mapping is gone rather than unusable, and the projection lost with it
+        # is reported — once, whatever number of mapping paths led to it
+        with pytest.warns(UserWarning, match="Grid mapping 'reduced_gaussian' of variable 'air_temperature'"):
+            assert get_variables(ds) == []
+    else:
+        assert get_variables(ds) == []
 
 
 def test_xarray_grid_reduced_gaussian_index_from_the_variable():

@@ -18,7 +18,8 @@ from earthkit.geo.grids.xarray.grid_spec import (
     projection_plane_scale,
     swiss_projection,
 )
-from earthkit.geo.grids.xarray.guesser import DefaultCoordinateGuesser, parse_grid_mapping
+from earthkit.geo.grids.xarray.guesser import DefaultCoordinateGuesser, cf_reference, parse_grid_mapping
+from earthkit.geo.grids.xarray.loader import auxiliary_names
 from earthkit.geo.grids.xarray.loader import variables as get_variables
 from earthkit.geo.utils.testing import get_test_data
 
@@ -122,8 +123,9 @@ def _axes_dataset(x, y, x_attrs, y_attrs, mappings, grid_mapping):
         The CF attributes of the y coordinate.
     mappings : dict
         The grid mapping attributes to hold on a scalar variable, per name.
-    grid_mapping : str
-        The value of the data variable's ``grid_mapping`` attribute.
+    grid_mapping : str or None
+        The value of the data variable's ``grid_mapping`` attribute. None writes no
+        attribute at all, for a dataset which holds no mapping to name.
 
     Returns
     -------
@@ -133,12 +135,14 @@ def _axes_dataset(x, y, x_attrs, y_attrs, mappings, grid_mapping):
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
 
+    attrs = {} if grid_mapping is None else {"grid_mapping": grid_mapping}
+
     ds = xr.Dataset(
         {
             "a": xr.Variable(
                 ["y", "x"],
                 np.arange(len(x) * len(y), dtype=np.float64).reshape(len(y), len(x)),
-                attrs={"grid_mapping": grid_mapping},
+                attrs=attrs,
             )
         },
         coords={
@@ -146,8 +150,8 @@ def _axes_dataset(x, y, x_attrs, y_attrs, mappings, grid_mapping):
             "y": (["y"], y, dict(y_attrs)),
         },
     )
-    for name, attrs in mappings.items():
-        ds[name] = xr.DataArray(0.0, attrs=dict(attrs))
+    for name, mapping_attrs in mappings.items():
+        ds[name] = xr.DataArray(0.0, attrs=dict(mapping_attrs))
 
     return ds
 
@@ -988,6 +992,268 @@ def test_xarray_grid_expanded_form_of_grid_mapping(grid_mapping):
     _assert_close_latlons(lat, lon, ref_lat, ref_lon)
 
 
+def _decoded_like(ds, variable="a"):
+    """A dataset as ``xr.open_dataset(..., decode_coords="all")`` leaves it.
+
+    xarray turns the grid mapping a variable refers to into a coordinate of the
+    dataset, and moves the reference naming it out of the attributes of the
+    referring variable, which describe the data, into its encoding, which
+    describes how the data was read: nothing else about the dataset changes.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        The dataset, written the way a file holds it: the reference among the
+        attributes of the variable, the mapping among its data variables.
+    variable : str
+        The name of the variable carrying the reference.
+
+    Returns
+    -------
+    xr.Dataset
+        The dataset, with the reference in the encoding of the variable and the
+        mappings it names among the coordinates.
+    """
+    ds = ds.copy()
+
+    ref = ds[variable].attrs.pop("grid_mapping", None)
+    if ref is None:
+        return ds
+
+    ds[variable].encoding["grid_mapping"] = ref
+    for name, _ in parse_grid_mapping(ref):
+        if name in ds.data_vars:
+            ds = ds.set_coords(name)
+
+    return ds
+
+
+# a projected grid, its mapping referred to the plain way and the expanded way:
+# (the grid_mapping attribute, the mappings it names, the one which locates the
+# axes of the plane and is therefore the one the grid is built from)
+PLAIN = "crs"
+EXPANDED_FIRST = "laea: x y geo: lon lat"
+EXPANDED_LAST = "geo: lon lat laea: x y"
+
+PROJECTIONS = [
+    (PLAIN, {"crs": dict(LAEA_CF, proj4_params=LAEA_PROJ4)}, "crs"),
+    (EXPANDED_FIRST, {"laea": dict(LAEA_CF, proj4_params=LAEA_PROJ4), "geo": GEOGRAPHIC_CF}, "laea"),
+    (EXPANDED_LAST, {"laea": dict(LAEA_CF, proj4_params=LAEA_PROJ4), "geo": GEOGRAPHIC_CF}, "laea"),
+]
+
+
+@pytest.mark.parametrize("grid_mapping,mappings,picked", PROJECTIONS, ids=["plain", "expanded first", "expanded last"])
+def test_xarray_grid_grid_mapping_reference_in_the_encoding(grid_mapping, mappings, picked):
+    # the reference to a grid mapping decoded into a coordinate sits in the encoding
+    # of the variable which refers to it and in nowhere else: read there as well, a
+    # dataset opened with decode_coords="all" describes the same grid as the file it
+    # came from — and so does one variable of it, which keeps its mapping coordinate
+    x = 4321000.0 + 5000.0 * np.arange(6)
+    y = 3210000.0 - 5000.0 * np.arange(4)
+
+    ds = _axes_dataset(x, y, _metres_attrs("x"), _metres_attrs("y"), mappings, grid_mapping)
+    decoded = _decoded_like(ds)
+
+    assert "grid_mapping" not in decoded["a"].attrs
+    assert decoded["a"].encoding["grid_mapping"] == grid_mapping
+
+    # the resolver reads the reference where xarray left it, and picks from it the
+    # mapping which locates the coordinates it is given
+    guesser = DefaultCoordinateGuesser(decoded)
+    assert guesser._grid_mapping(decoded["a"], coord_names=("x", "y")) == dict(decoded[picked].attrs)
+
+    (in_attrs,) = get_variables(ds)
+    assert in_attrs.xr_grid.grid_spec is not None
+
+    with warnings.catch_warnings():
+        # every mapping any variable refers to is one of the dataset's own
+        warnings.simplefilter("error", UserWarning)
+        (in_encoding,) = get_variables(decoded)
+        (of_variable,) = get_variables(decoded["a"].to_dataset())
+
+    for v in (in_encoding, of_variable):
+        assert v.name == "a"
+        assert v.xr_grid.grid_type == "regular_xy"
+        assert v.xr_grid.grid_spec == in_attrs.xr_grid.grid_spec
+        assert v.xr_grid.grid_spec["projection"] == {"type": "proj", "source": LAEA_PROJ4}
+        assert v.xr_grid.variable_dims == ("y", "x")
+        assert v.geo_dims == ("y", "x")
+        assert v.ek_grid.type == "regular_xy"
+        assert v.ek_grid.shape == (4, 6)
+
+    from pyproj import CRS
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_proj4(LAEA_PROJ4), x, y)
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in in_encoding.xr_grid.latlons)
+    _assert_close_latlons(lat, lon, ref_lat, ref_lon)
+
+
+def test_cf_reference_from_the_attributes_or_the_encoding():
+    # a CF reference is the attribute of a variable naming other variables of the
+    # object it sits in: the attributes hold it, unless xarray has moved it to the
+    # encoding, and an attribute which is no reference at all is not read for one
+    def referred():
+        return xr.DataArray(0.0, name="a")
+
+    variable = referred()
+    variable.attrs["grid_mapping"] = "crs"
+    assert cf_reference(variable, "grid_mapping") == "crs"
+
+    variable = referred()
+    variable.encoding["grid_mapping"] = " crs "
+    assert cf_reference(variable, "coordinates") is None
+    assert cf_reference(variable, "grid_mapping") == " crs "
+
+    # the attributes win, whatever the encoding holds
+    variable = referred()
+    variable.attrs["grid_mapping"] = "first"
+    variable.encoding["grid_mapping"] = "second"
+    assert cf_reference(variable, "grid_mapping") == "first"
+
+    # and an attribute which names nothing refers to nothing
+    for value in ("", "   ", None, 42, b"crs", ["crs"]):
+        variable = referred()
+        variable.attrs["grid_mapping"] = value
+        variable.encoding["grid_mapping"] = value
+        assert cf_reference(variable, "grid_mapping") is None, value
+
+
+def test_auxiliary_names_from_the_attributes_or_the_encoding():
+    # the variables a dataset declares auxiliary are named by the referring
+    # attributes of its variables, wherever xarray left them: a mapping decoded into
+    # a coordinate is still no data of its own, and neither are the bounds or the
+    # climatology an encoded reference names
+    x = 4321000.0 + 5000.0 * np.arange(6)
+    y = 3210000.0 - 5000.0 * np.arange(4)
+
+    ds = _axes_dataset(
+        x, y, _metres_attrs("x"), _metres_attrs("y"), {"crs": dict(LAEA_CF, proj4_params=LAEA_PROJ4)}, PLAIN
+    )
+
+    # the mapping the data variable refers to, and nothing else: the axes indexing
+    # it are its own dimensions, not variables it declares auxiliary
+    assert auxiliary_names(ds) == {"crs"}
+    assert auxiliary_names(_decoded_like(ds)) == {"crs"}
+
+    encoded = ds.copy()
+    encoded["a"].encoding["coordinates"] = "extra"
+    encoded["a"].encoding["bounds"] = "a_bounds"
+    encoded["a"].encoding["climatology"] = "a_climatology"
+    assert auxiliary_names(encoded) == {"crs", "extra", "a_bounds", "a_climatology"}
+
+
+def test_xarray_grid_missing_grid_mapping_is_reported_once():
+    # the mapping a variable refers to can be no variable of the object it is read
+    # from: the default decoding of a file keeps it a data variable, and selecting
+    # one variable of the dataset leaves it behind. The grid then comes from the
+    # coordinates alone, as it always did — but losing the projection silently is
+    # no answer the user meant, so the variable says once what is missing, and what
+    # would have kept it
+    x = 4321000.0 + 5000.0 * np.arange(6)
+    y = 3210000.0 - 5000.0 * np.arange(4)
+
+    from pyproj import CRS
+
+    lat_field, lon_field = _plane_latlons(CRS.from_proj4(LAEA_PROJ4), x, y)
+    ds = _latlon_over_axes_dataset(
+        x,
+        y,
+        lat_field.reshape(4, 6),
+        lon_field.reshape(4, 6),
+        mapping=dict(LAEA_CF, proj4_params=LAEA_PROJ4),
+    )
+
+    # the dataset as one of its own variables holds it: the reference is there, the
+    # mapping it names is not
+    alone = ds.drop_vars(["crs"])["a"].to_dataset()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        (v,) = get_variables(alone)
+
+    reported = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert len(reported) == 1
+
+    message = str(reported[0].message)
+    assert "'crs'" in message
+    assert "promote_grid_mappings" in message
+    assert "decode_coords" in message
+    assert "reduced Gaussian" in message
+
+    # the fallback is the one the coordinates always gave: no projection, the
+    # points of the file's own lat/lon field
+    assert v.xr_grid.grid_spec is None
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.geo_dims == ("y", "x")
+
+    # and nothing else is consulted for a reference which names nothing: the same
+    # variable beside two scalar candidates the guesser would take for a mapping if
+    # it went looking for one, and would refuse to choose between at all
+    candidates = alone.copy()
+    candidates["first_candidate"] = xr.DataArray(0.0, attrs=dict(GEOGRAPHIC_CF))
+    candidates["second_candidate"] = xr.DataArray(0.0, attrs={"spatial_ref": "no crs at all"})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        (unprobed,) = get_variables(candidates)
+
+    assert len([w for w in caught if issubclass(w.category, UserWarning)]) == 1
+    assert unprobed.xr_grid.grid_spec is None
+    assert unprobed.ek_grid.type == "unstructured_ll"
+
+    # the two are no answer to a variable which refers to no mapping either: the
+    # guess is only refused where there was no reference to settle it
+    unreferring = candidates.copy()
+    del unreferring["a"].attrs["grid_mapping"]
+
+    with pytest.raises(ValueError, match="Multiple candidates for 'grid_mapping'"):
+        get_variables(unreferring)
+
+    # and a dataset which does hold its mappings has nothing to report: the same
+    # variable of the complete dataset is the projection its mapping describes
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        (whole,) = get_variables(ds)
+
+    assert whole.xr_grid.grid_spec["type"] == "regular_xy"
+    assert whole.xr_grid.grid_spec["projection"] == {"type": "proj", "source": LAEA_PROJ4}
+    assert whole.ek_grid.type == "regular_xy"
+
+    # once per variable which refers to the missing mapping, and once again per
+    # call: two variables of one object are two variables to report, and another
+    # look at them is another answer the user was not given yet
+    pair = ds.drop_vars(["crs"])
+    pair["b"] = pair["a"].copy()  # the same reference, and the same mapping to miss
+    assert pair["b"].attrs == pair["a"].attrs
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        get_variables(pair)
+        first = [str(w.message) for w in caught]
+        caught.clear()
+        get_variables(pair)
+        again = [str(w.message) for w in caught]
+
+    assert len(first) == 2, first
+    assert sorted(message.split(" of variable ")[1][:3] for message in first) == ["'a'", "'b'"], first
+    assert again == first
+
+    # and a variable which refers to no mapping at all has nothing to miss
+    plain = xr.Dataset(
+        {
+            "a": (["lat", "lon"], np.zeros((3, 4))),
+        },
+        coords={
+            "lat": (["lat"], np.arange(3.0), {"standard_name": "latitude", "units": "degrees_north"}),
+            "lon": (["lon"], np.arange(4.0), {"standard_name": "longitude", "units": "degrees_east"}),
+        },
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        (unreferred,) = get_variables(plain)
+    assert unreferred.xr_grid.grid_type == "regular_ll"
+
+
 def test_xarray_grid_geostationary_past_the_limb_falls_back():
     # angles wider than the disk a perspective point height can see: pyproj
     # computes no points for the outer ones, no gridspec can reproduce them and
@@ -1052,7 +1318,8 @@ def _latlon_over_axes_dataset(x, y, lat_field, lon_field, mapping=None):
     mapping : dict, optional
         The grid mapping attributes to hold on a scalar "crs" variable the data
         refers to, the plane's axes with it. None, the default, leaves the
-        dataset with the lat/lon field alone: no x/y grid to fall back on.
+        dataset with the lat/lon field alone: no x/y grid to fall back on, and no
+        mapping for the data to refer to.
 
     Returns
     -------
@@ -1065,7 +1332,7 @@ def _latlon_over_axes_dataset(x, y, lat_field, lon_field, mapping=None):
         _metres_attrs("x"),
         _metres_attrs("y"),
         {"crs": mapping} if mapping is not None else {},
-        "crs",
+        None if mapping is None else "crs",
     )
 
     return ds.assign_coords(
