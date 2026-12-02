@@ -729,6 +729,55 @@ def test_xarray_grid_polar_stereo_north():
 @pytest.mark.long_test
 @pytest.mark.download
 @pytest.mark.timeout(90)
+def test_xarray_grid_swiss_lv95():
+    # the fieldextra LV95 sample: its grid mapping names a Swiss projection which
+    # is no CF name and carries no crs_wkt, pyproj makes nothing of its
+    # attributes; the name alone identifies the grid, and the eckit named
+    # projection swisslv95 holds the file's own x/y axes on the globe
+    path = get_test_data("swiss_grid_lv95.nc", subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        variables = get_variables(ds)
+
+        assert len(variables) == 1
+        v = variables[0]
+        assert v.name == "PS"
+
+        assert v.ek_grid.type == "regular_xy"
+        assert v.ek_grid.shape == (231, 361)
+
+        xr_grid = v.xr_grid
+        assert xr_grid.variable_dims == ("y_1", "x_1")
+        assert xr_grid.grid_type == "regular_xy"
+        assert xr_grid.grid_spec == {
+            "type": "regular_xy",
+            # the ranges are the file's own axes, [start, stop, step]
+            "x": [2480000.0, 2840000.0, 1000.0],
+            "y": [1070000.0, 1300000.0, 1000.0],
+            "projection": "swisslv95",
+        }
+
+        lat = np.asarray(ds["lat_1"].values, dtype=np.float64).reshape(-1)
+        lon = np.asarray(ds["lon_1"].values, dtype=np.float64).reshape(-1)
+
+        # the points of the grid are the file's own 2D lat/lon field, as the data
+        # holds it (row major, x fastest)
+        grid_lat, grid_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in xr_grid.latlons)
+        assert np.max(np.abs(grid_lat - lat)) == 0.0
+        assert np.max(np.abs(grid_lon - lon)) == 0.0
+
+        # the eckit grid built from the spec reproduces those coordinates, in the
+        # same point order: fieldextra computes them with the approximate swisstopo
+        # formulas, which agree with EPSG:2056 to a few tens of metres
+        ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+        assert np.max(np.abs(ek_lat - lat)) <= 1e-3
+        dlon = np.max(np.abs((ek_lon - lon + 180.0) % 360.0 - 180.0))
+        assert dlon <= 1e-3
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(90)
 def test_xarray_grid_reduced_gaussian_O1280():
     # a real IFS sample on an O1280 octahedral reduced Gaussian grid: the data
     # variable carries no latitudes or longitudes of its own, only the

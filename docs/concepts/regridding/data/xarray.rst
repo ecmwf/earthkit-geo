@@ -33,6 +33,15 @@ coordinates, is detected when its grid mapping variable carries ``crs_wkt``, or 
 together with the individual CF parameters: pyproj does not read ``proj4_params``, so a mapping
 carrying only that one takes the fallback.
 
+The fieldextra Swiss grid mappings are recognised by their name alone: ``"Oblique Mercator (LV95)"``
+gives a regular ``x``/``y`` grid in the plane of the named projection ``swisslv95``, and ``"Oblique
+Mercator (LV03)"`` and ``"Oblique Mercator (CH1903)"`` the same in the plane of ``swisslv03``
+(:ref:`grid-ref-projections`), each over the ranges of the file's own axes. These names are not CF
+ones, and such a mapping carries no ``crs_wkt``, no ``proj4_params`` and no EPSG code, so pyproj makes
+nothing of it: surrounding whitespace and case aside, ``grid_mapping_name`` is all that is read. The name sits in the
+grid mapping variable of the file, so as for any projected grid, the ``Dataset``, or a ``DataArray``
+holding the mapping as a coordinate, has to reach :func:`regrid` for the grid to be detected.
+
 A reduced Gaussian grid held by nothing but a ``reduced_gaussian_index`` coordinate, with no
 latitude/longitude coordinates of its own, is detected from its CF ``reduced_gaussian`` grid mapping
 variable (``grid_mapping_name = "reduced_gaussian"``) and the table of points per latitude it names
