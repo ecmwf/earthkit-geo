@@ -16,7 +16,7 @@ See :ref:`gridspec <grid-spec>` for the gridspec format.
 import warnings
 from fractions import Fraction
 from functools import lru_cache
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import numpy as np
 
@@ -764,7 +764,56 @@ def _proj_string_from_cf(mapping: dict) -> Optional[str]:
         return None
 
 
-def proj_projection(mapping: Any) -> Optional[dict]:
+# the grid_mapping_name values with which fieldextra names the Swiss grids in its
+# NetCDF output (not CF names), to the eckit named projection of the grid and the
+# EPSG code of its CRS. fieldextra identifies its own files by this name alone
+# (lowercased, as :func:`swiss_projection` reads it); the files carry no crs_wkt,
+# no proj4_params and no EPSG code, and the CF oblique_mercator spelling is not
+# here: converting the Swiss parameters to CF loses the angle of the rectified
+# grid and gives a grid rotated by 90 degrees
+_SWISS_GRID_MAPPINGS = {
+    "oblique mercator (lv95)": ("swisslv95", 2056),
+    "oblique mercator (lv03)": ("swisslv03", 21781),
+    "oblique mercator (ch1903)": ("swisslv03", 21781),
+}
+
+
+def swiss_projection(mapping: Any) -> Optional[tuple]:
+    """The named projection and EPSG code of a fieldextra Swiss grid mapping.
+
+    Parameters
+    ----------
+    mapping : Any
+        The CF grid mapping attributes of a variable, or anything else.
+
+    Returns
+    -------
+    tuple or None
+        ``(projection, epsg)``: the eckit named projection of the grid
+        (``"swisslv95"`` or ``"swisslv03"``) and the EPSG code of its CRS
+        (2056 for LV95, 21781 for LV03, which CH1903 names too), or ``None``
+        when ``mapping`` does not name a fieldextra Swiss grid.
+
+    Notes
+    -----
+    The grid is recognised from its ``grid_mapping_name`` alone, stripped and
+    lowercased as fieldextra normalises it on import. The mapping carries no
+    crs_wkt and no PROJ string, and :func:`pyproj.CRS.from_cf` fails on the
+    name, so the gridspec of such a grid carries the named projection string
+    rather than a ``{"type": "proj"}`` dict, and the EPSG code is what turns
+    its x/y axes into lat/lon points.
+    """
+    if not isinstance(mapping, dict):
+        return None
+
+    name = mapping.get("grid_mapping_name")
+    if not isinstance(name, str):
+        return None
+
+    return _SWISS_GRID_MAPPINGS.get(name.strip().lower())
+
+
+def proj_projection(mapping: Any) -> Optional[Union[dict, str]]:
     """Build the eckit-geo PROJ projection of a CF grid mapping.
 
     Parameters
@@ -776,19 +825,23 @@ def proj_projection(mapping: Any) -> Optional[dict]:
 
     Returns
     -------
-    dict or None
+    dict or str or None
         The ``projection`` entry for a gridspec, or ``None`` if ``mapping``
         carries no usable PROJ description of the projection.
 
     Notes
     -----
-    The definition is read from the CF ``proj4_params`` attribute, then from
-    ``crs_wkt`` and ``proj4_string`` translated with pyproj, and, when the
-    mapping holds none of those, assembled from its individual CF attributes
-    with :func:`pyproj.CRS.from_cf` (through :func:`cf_mapping_attributes`,
-    which gives pyproj the attribute names it still reads). A mapping pyproj
-    cannot make a CRS of yields ``None``, as detection has nothing to check
-    the grid's points against then; the point check of
+    A fieldextra Swiss grid mapping is recognised by its name alone and gives
+    the eckit named projection string ("swisslv95" or "swisslv03", see
+    :func:`swiss_projection`); nothing else is read from it. Any other mapping
+    gives a ``{"type": "proj"}`` dict, its definition read from the CF
+    ``proj4_params`` attribute, then from ``crs_wkt`` and ``proj4_string``
+    translated with pyproj, and, when the mapping holds none of those,
+    assembled from its individual CF attributes with :func:`pyproj.CRS.from_cf`
+    (through :func:`cf_mapping_attributes`, which gives pyproj the attribute
+    names it still reads). A mapping pyproj cannot make a CRS of yields
+    ``None``, as detection has nothing to check the grid's points against then;
+    the point check of
     :meth:`~.grid.UnstructuredGrid._projected_xy_grid_spec` is what vetoes a
     definition which disagrees with the data, whatever it was read from. A
     ``rotated_latitude_longitude`` mapping is left to :func:`rotation_projection`.
@@ -804,6 +857,10 @@ def proj_projection(mapping: Any) -> Optional[dict]:
 
     if mapping.get("grid_mapping_name") == "rotated_latitude_longitude":
         return None
+
+    swiss = swiss_projection(mapping)
+    if swiss is not None:
+        return swiss[0]
 
     source = _proj_string(mapping.get("proj4_params"))
     if source is None:

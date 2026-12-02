@@ -12,7 +12,12 @@ import warnings
 import numpy as np
 import pytest
 
-from earthkit.geo.grids.xarray.grid_spec import cf_mapping_attributes, proj_projection, projection_plane_scale
+from earthkit.geo.grids.xarray.grid_spec import (
+    cf_mapping_attributes,
+    proj_projection,
+    projection_plane_scale,
+    swiss_projection,
+)
 from earthkit.geo.grids.xarray.guesser import DefaultCoordinateGuesser, parse_grid_mapping
 from earthkit.geo.grids.xarray.loader import variables as get_variables
 from earthkit.geo.utils.testing import get_test_data
@@ -1294,3 +1299,222 @@ def test_xarray_grid_cf_healpix_subset_file():
         full = EckitGrid({"grid": "H8", "order": "nested"})
         full_lat, full_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in full.to_latlons())
         _assert_close_latlons(lat, lon, full_lat[index], full_lon[index], atol=1e-6)
+
+
+# the fieldextra grid mappings of the Swiss grids: the grid_mapping_name is no CF
+# name and the mapping carries neither crs_wkt nor proj4_params, so pyproj makes
+# nothing of it; the name alone says which grid the file is on, and the grid is
+# the eckit named projection over the file's own x/y axes
+SWISS_LV95_CF = {
+    "grid_mapping_name": "Oblique Mercator (LV95)",
+    "longitude_of_projection_center": 7.439583333333333,
+    "latitude_of_projection_center": 46.95240555555556,
+    "false_easting": 2600000.0,
+    "false_northing": 1200000.0,
+    "inverse_flattening": 299.15281285,
+    "semi_major_axis": 6377397.155,
+    "semi_minor_axis": 6356078.963,
+}
+
+SWISS_LV03_CF = dict(
+    SWISS_LV95_CF, grid_mapping_name="Oblique Mercator (CH1903)", false_easting=600000.0, false_northing=200000.0
+)
+
+# the axes of a small Swiss grid, in the metres of each plane around its false origin
+LV95_X = 2480000.0 + 1000.0 * np.arange(6)
+LV95_Y = 1070000.0 + 1000.0 * np.arange(4)
+LV03_X = 480000.0 + 1000.0 * np.arange(6)
+LV03_Y = 70000.0 + 1000.0 * np.arange(4)
+
+
+def _swiss_fields(epsg, x, y):
+    """The 2D ``(y, x)`` lat/lon field of the mesh of two plane axes, per pyproj."""
+    from pyproj import CRS
+
+    lat, lon = _plane_latlons(CRS.from_epsg(epsg), x, y)
+    return lat.reshape(len(y), len(x)), lon.reshape(len(y), len(x))
+
+
+def test_proj_projection_names_the_swiss_grids():
+    # the Swiss mapping gives the eckit named projection string, not a PROJ dict:
+    # there is no PROJ description in the file to read, only the name
+    assert proj_projection(SWISS_LV95_CF) == "swisslv95"
+    assert proj_projection(SWISS_LV03_CF) == "swisslv03"
+
+    # LV03 under its other name, and the name read stripped and lowered the way
+    # fieldextra normalises it on import
+    assert proj_projection(dict(SWISS_LV03_CF, grid_mapping_name="Oblique Mercator (LV03)")) == "swisslv03"
+    assert proj_projection(dict(SWISS_LV95_CF, grid_mapping_name="  oblique mercator (lv95) ")) == "swisslv95"
+    assert proj_projection(dict(SWISS_LV95_CF, grid_mapping_name="OBLIQUE MERCATOR (LV95)")) == "swisslv95"
+
+    assert swiss_projection(SWISS_LV95_CF) == ("swisslv95", 2056)
+    assert swiss_projection(SWISS_LV03_CF) == ("swisslv03", 21781)
+
+    # a name which is not one of the three is no Swiss grid; with nothing else to
+    # read the projection from it gives no projection at all, as it always did
+    assert swiss_projection(dict(SWISS_LV95_CF, grid_mapping_name="Oblique Mercator (XYZ)")) is None
+    assert proj_projection(dict(SWISS_LV95_CF, grid_mapping_name="Oblique Mercator (XYZ)")) is None
+
+    # the CF oblique_mercator name stays with the CF paths
+    assert swiss_projection({"grid_mapping_name": "oblique_mercator"}) is None
+
+    # and nothing else about a mapping is consulted, whatever it holds
+    assert proj_projection(dict(SWISS_LV95_CF, proj4_params=LAEA_PROJ4)) == "swisslv95"
+
+
+@pytest.mark.parametrize(
+    "mapping,epsg,projection,x,y",
+    [
+        pytest.param(SWISS_LV95_CF, 2056, "swisslv95", LV95_X, LV95_Y, id="lv95"),
+        pytest.param(SWISS_LV03_CF, 21781, "swisslv03", LV03_X, LV03_Y, id="lv03-ch1903"),
+        pytest.param(
+            dict(SWISS_LV03_CF, grid_mapping_name="Oblique Mercator (LV03)"),
+            21781,
+            "swisslv03",
+            LV03_X,
+            LV03_Y,
+            id="lv03-alias",
+        ),
+        pytest.param(
+            dict(SWISS_LV95_CF, grid_mapping_name="  oblique mercator (lv95) "),
+            2056,
+            "swisslv95",
+            LV95_X,
+            LV95_Y,
+            id="name-spaces-lower",
+        ),
+    ],
+)
+def test_xarray_grid_swiss_grids_are_detected(mapping, epsg, projection, x, y):
+    # the fieldextra shape of a Swiss file: 2D lat/lon over two regular 1D plane
+    # axes and a grid mapping naming no projection pyproj can read; the name alone
+    # is enough and the gridspec carries the eckit named projection
+    from pyproj import CRS
+
+    lat_field, lon_field = _swiss_fields(epsg, x, y)
+    ds = _latlon_over_axes_dataset(x, y, lat_field, lon_field, mapping=mapping)
+
+    (v,) = get_variables(ds)
+
+    # the points are the file's own lat/lon field, and its projected grid is
+    # detected from the frame axes under the mapping
+    assert v.xr_grid._source_grid is v.xr_grid.latlon_grid
+    assert v.xr_grid.variable_dims == ("y", "x")
+    assert v.xr_grid.grid_type == "regular_xy"
+    assert v.xr_grid.grid_spec == {
+        "type": "regular_xy",
+        "x": [float(x[0]), float(x[-1]), 1000.0],
+        "y": [float(y[0]), float(y[-1]), 1000.0],
+        "projection": projection,
+    }
+    assert v.ek_grid.type == "regular_xy"
+    assert v.ek_grid.shape == (len(y), len(x))
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_epsg(epsg), x, y)
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+    _assert_close_latlons(lat, lon, ref_lat, ref_lon)
+    ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+    _assert_close_latlons(ek_lat, ek_lon, ref_lat, ref_lon)
+
+
+def test_xarray_grid_swiss_descending_y():
+    # a Swiss grid whose y axis runs south: the spec states the range in the
+    # direction the axis runs, and the named projection holds its points
+    from pyproj import CRS
+
+    y = LV95_Y[::-1]
+    lat_field, lon_field = _swiss_fields(2056, LV95_X, y)
+    ds = _latlon_over_axes_dataset(LV95_X, y, lat_field, lon_field, mapping=SWISS_LV95_CF)
+
+    (v,) = get_variables(ds)
+
+    assert v.xr_grid.grid_spec == {
+        "type": "regular_xy",
+        "x": [float(LV95_X[0]), float(LV95_X[-1]), 1000.0],
+        "y": [float(y[0]), float(y[-1]), -1000.0],
+        "projection": "swisslv95",
+    }
+    assert v.ek_grid.type == "regular_xy"
+    assert v.ek_grid.shape == (len(y), len(LV95_X))
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_epsg(2056), LV95_X, y)
+    ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+    _assert_close_latlons(ek_lat, ek_lon, ref_lat, ref_lon)
+
+
+def test_xarray_grid_swiss_xy_only():
+    # a Swiss file which keeps nothing but its plane axes: the lat/lon of the
+    # points are computed through the CRS of the named projection's EPSG code,
+    # and the grid is still detected as a regular_xy one
+    from pyproj import CRS
+
+    ds = _axes_dataset(LV95_X, LV95_Y, _metres_attrs("x"), _metres_attrs("y"), {"crs": SWISS_LV95_CF}, "crs")
+
+    (v,) = get_variables(ds)
+
+    assert v.xr_grid._source_grid is v.xr_grid.xy_grid
+    assert v.xr_grid.variable_dims == ("y", "x")
+    assert v.xr_grid.grid_type == "regular_xy"
+    assert v.xr_grid.grid_spec == {
+        "type": "regular_xy",
+        "x": [float(LV95_X[0]), float(LV95_X[-1]), 1000.0],
+        "y": [float(LV95_Y[0]), float(LV95_Y[-1]), 1000.0],
+        "projection": "swisslv95",
+    }
+    assert v.ek_grid.type == "regular_xy"
+    assert v.ek_grid.shape == (len(LV95_Y), len(LV95_X))
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_epsg(2056), LV95_X, LV95_Y)
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+    _assert_close_latlons(lat, lon, ref_lat, ref_lon)
+    ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+    _assert_close_latlons(ek_lat, ek_lon, ref_lat, ref_lon)
+
+
+def test_xarray_grid_swiss_renamed_dims():
+    # the plane axes sit on dimensions named differently from the coordinates
+    # carrying them (xarray.Dataset.rename_dims): the order is read off the
+    # dimensions, and the Swiss grid keeps its detection
+    from pyproj import CRS
+
+    ds = _axes_dataset(LV95_X, LV95_Y, _metres_attrs("x"), _metres_attrs("y"), {"crs": SWISS_LV95_CF}, "crs")
+    ds = ds.rename_dims({"y": "j", "x": "i"})
+
+    (v,) = get_variables(ds)
+
+    assert v.xr_grid.variable_dims == ("j", "i") == v.geo_dims
+    assert v.xr_grid.grid_type == "regular_xy"
+    assert v.xr_grid.grid_spec == {
+        "type": "regular_xy",
+        "x": [float(LV95_X[0]), float(LV95_X[-1]), 1000.0],
+        "y": [float(LV95_Y[0]), float(LV95_Y[-1]), 1000.0],
+        "projection": "swisslv95",
+    }
+    assert v.ek_grid.shape == (len(LV95_Y), len(LV95_X))
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_epsg(2056), LV95_X, LV95_Y)
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+    _assert_close_latlons(lat, lon, ref_lat, ref_lon)
+
+
+def test_xarray_grid_swiss_unknown_name_keeps_the_fallback():
+    # a grid_mapping_name which is none of the three fieldextra uses, with no
+    # crs_wkt and no proj4_params: no Swiss grid, no projection pyproj can read,
+    # and the grid keeps the unstructured treatment it always had — detecting it
+    # must not raise
+    from pyproj import CRS
+
+    lat_field, lon_field = _swiss_fields(2056, LV95_X, LV95_Y)
+    mapping = dict(SWISS_LV95_CF, grid_mapping_name="Oblique Mercator (XYZ)")
+    ds = _latlon_over_axes_dataset(LV95_X, LV95_Y, lat_field, lon_field, mapping=mapping)
+
+    (v,) = get_variables(ds)
+
+    assert v.xr_grid.grid_spec is None
+    assert v.xr_grid.grid_type is None
+    assert v.ek_grid.type == "unstructured_ll"
+    assert v.ek_grid.shape == (len(LV95_Y) * len(LV95_X),)
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_epsg(2056), LV95_X, LV95_Y)
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+    _assert_close_latlons(lat, lon, ref_lat, ref_lon)
