@@ -47,6 +47,7 @@ from .grid_spec import (
     regular_ll_grid_spec_from_points,
     regular_xy_grid_spec,
     rotation_projection,
+    swiss_projection,
 )
 from .orca import orca_grid_spec
 
@@ -1582,6 +1583,11 @@ class ProjectionGrid(XYGrid):
     def transformer(self) -> Any:
         """Get the transformer for the projection.
 
+        A fieldextra Swiss grid mapping is read through the EPSG code of its
+        CRS (see :func:`~.grid_spec.swiss_projection`): pyproj makes nothing of
+        its CF attributes, and the named projection its gridspec carries is no
+        CRS description either, so the code is the only way onto the globe.
+
         Returns
         -------
         Any
@@ -1589,7 +1595,10 @@ class ProjectionGrid(XYGrid):
         """
         from pyproj import CRS, Transformer
 
-        if isinstance(self.projection, dict):
+        swiss = swiss_projection(self.projection)
+        if swiss is not None:
+            data_crs = CRS.from_epsg(swiss[1])
+        elif isinstance(self.projection, dict):
             data_crs = CRS.from_cf(cf_mapping_attributes(self.projection))
         else:
             data_crs = self.projection

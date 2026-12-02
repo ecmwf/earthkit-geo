@@ -619,6 +619,110 @@ def test_regrid_xarray_polar_stereo_north_to_ll():
     assert np.max(np.abs(values[unambiguous] - nearest[unambiguous])) == 0.0
 
 
+# The output grid of test_regrid_xarray_swiss_lv95_dataset_to_ll: a 0.1 degree lat/lon
+# grid over the area of the fieldextra LV95 sample, and the two interpolations it is
+# regridded with -- the second without an interpolation argument, on the MIR default.
+SWISS_OUT_GRID = {"grid": [0.1, 0.1], "area": [47.5, 6.5, 46.0, 10.0]}
+SWISS_CASES = [
+    pytest.param("nearest-neighbour", {"interpolation": "nearest-neighbour"}, id="nn"),
+    pytest.param("linear", {}, id="linear-default"),
+]
+
+
+@skip_in_github
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("interpolation,regrid_kwargs", SWISS_CASES)
+def test_regrid_xarray_swiss_lv95_dataset_to_ll(interpolation, regrid_kwargs):
+    """Regrid the fieldextra LV95 Dataset onto a regional lat/lon grid over Switzerland.
+
+    The mapping of the sample names its projection with fieldextra's non-CF
+    ``Oblique Mercator (LV95)`` and carries no crs_wkt and no proj4_params, so its
+    detection reads that name alone and gives a ``regular_xy`` grid on the eckit
+    named projection ``swisslv95``, holding the file's own x/y axes (see
+    test_xarray_grid_swiss_lv95 in tests/xarray_grid/test_xarray_grid.py). Unlike
+    the LAEA and polar stereographic Datasets above, this spec is not scattered
+    into unstructured points for the backend:
+    :func:`~earthkit.geo.grids._regrid.data.utils.scatter_projected_grid` only
+    scatters dict PROJ sources, and MIR knows the named projection, so the
+    structured ``regular_xy`` reaches it as detected. The mapping is a data
+    variable of the file, so only the whole Dataset keeps it: a bare ``ds["PS"]``
+    falls back to the 2D lat/lon points. The output grid covers part of the data
+    area instead of the whole globe, for the reason given in the CORDEX test
+    below.
+    """
+    ds = _open_xr("swiss_grid_lv95.nc")
+
+    from earthkit.geo.grids.xarray.loader import variables
+
+    # the regrid path is only exercised on the detected Swiss projection grid
+    (v,) = variables(ds)
+    assert v.ek_grid.type == "regular_xy"
+    assert v.xr_grid.grid_spec["projection"] == "swisslv95"
+
+    r = regrid(ds, out_grid=SWISS_OUT_GRID, **regrid_kwargs)
+
+    assert isinstance(r, xr.Dataset)
+
+    out_dims = {"time": 1, "epsd_1": 1, "latitude": 16, "longitude": 36}
+    compare_dims(r, out_dims, sizes=True)
+    _assert_latlons(r, np.linspace(47.5, 46.0, 16), np.linspace(6.5, 10.0, 36))
+
+    # the two non-grid dimensions are kept, with their coordinate values
+    np.testing.assert_array_equal(r["time"].to_numpy(), ds["time"].to_numpy())
+    np.testing.assert_array_equal(r["epsd_1"].to_numpy(), ds["epsd_1"].to_numpy())
+
+    # the result sits on the 1D lat/lon coordinates of the target grid: the projected
+    # axes, the 2D lat/lon fields and the grid mapping variable of the file are gone,
+    # and the variable no longer refers to a mapping
+    assert list(r.data_vars) == ["PS"]
+    assert list(r["PS"].dims) == ["time", "epsd_1", "latitude", "longitude"]
+    for name in ("x_1", "y_1", "lat_1", "lon_1", "grid_mapping_1"):
+        assert name not in r.variables
+    assert "grid_mapping" not in r["PS"].attrs
+
+    values = r["PS"].to_numpy()
+    assert np.isfinite(values).all()
+
+    # every output value lies within the range of the source field (the float32
+    # margin covers the rounding of the regridded values)
+    src_min = float(ds["PS"].to_numpy().min())
+    src_max = float(ds["PS"].to_numpy().max())
+    assert src_min - 1.0 <= float(values.min())
+    assert float(values.max()) <= src_max + 1.0
+
+    if interpolation == "nearest-neighbour":
+        from pyproj import CRS, Transformer
+
+        # the target points in the plane of EPSG:2056: the named projection is what
+        # MIR was given, so this checks that the backend read the grid of the file,
+        # up to the few tens of metres in which its own lat/lon field (and the
+        # swisstopo formulas behind it) differ from the PROJ CRS
+        transformer = Transformer.from_crs("EPSG:4326", CRS.from_epsg(2056), always_xy=True)
+        x = np.asarray(ds["x_1"].values, dtype=np.float64)
+        y = np.asarray(ds["y_1"].values, dtype=np.float64)
+        grid_lon, grid_lat = np.meshgrid(r["longitude"].values, r["latitude"].values)
+        px, py = transformer.transform(grid_lon, grid_lat)
+
+        # the nearest cell of the file's regular axes, and the offset of the point
+        # from it: only points far from a cell boundary have an unambiguous nearest
+        # input point, the rest may legitimately go to either neighbour's value
+        fx = (px - x[0]) / (x[1] - x[0])
+        fy = (py - y[0]) / (y[1] - y[0])
+        ix = np.rint(fx).astype(int)
+        iy = np.rint(fy).astype(int)
+        assert bool(((ix >= 0) & (ix < x.size) & (iy >= 0) & (iy < y.size)).all())
+
+        # PS is stored over (time, epsd_1, y_1, x_1), its two axes both ascending
+        nearest = ds["PS"].to_numpy()[0, 0][iy, ix]
+        field = values[0, 0]
+
+        unambiguous = (np.abs(fx - ix) < 0.49) & (np.abs(fy - iy) < 0.49)
+        assert int(unambiguous.sum()) >= 500
+        assert np.max(np.abs(field[unambiguous] - nearest[unambiguous])) == 0.0
+
+
 # A Lambert azimuthal equal-area projection on GRS80, with the false easting
 # and northing of the efas sample, described the way CF files describe a
 # projection (same as the dataset of test_regrid_xarray_laea_dataset_to_ll).
