@@ -921,8 +921,8 @@ def test_regrid_xarray_laea_to_ll():
     """Regrid the LAEA projected EFAS field onto a global lat/lon grid.
 
     The input is a DataArray, which loses the scalar grid mapping variable on the way to
-    the loader, so its grid is still detected from its 2D latitudes/longitudes as
-    unstructured. The same file regridded as a whole Dataset is detected as a
+    the loader — and says so, since the grid of the field is then read from its
+    coordinates alone. The same file regridded as a whole Dataset is detected as a
     ``regular_xy`` grid in the plane of the file's PROJ projection, which no backend can
     read as an input grid: the xarray regrid handler converts it into its unstructured
     points before calling the backend (see
@@ -933,7 +933,8 @@ def test_regrid_xarray_laea_to_ll():
     da = ds["dis06"]
 
     out_grid = {"grid": [10, 10]}
-    r = regrid(da, out_grid=out_grid, interpolation="nn")
+    with pytest.warns(UserWarning, match="names no variable"):
+        r = regrid(da, out_grid=out_grid, interpolation="nn")
 
     assert isinstance(r, xr.DataArray)
 
@@ -1119,7 +1120,7 @@ LAZY_REFS = [
             "projection": {"type": "rotation", "south_pole": [10.0, -40.0]},
         },
         {},
-        {"step": 2, "y": 10, "x": 19},
+        {"step": 2, "rlat": 10, "rlon": 19},
     ),
 ]
 LAZY_REFS_IDS = ["ll-5x5", "ll-10x10-area", "rotated-ll"]
@@ -1390,22 +1391,22 @@ def test_regrid_xarray_eager_no_probe():
 
 # ---------------------------------------------------------------------------------------
 # Rotated (non-regular-mesh) output grids regridded without an out_dims argument: the
-# output geography is made of 2D latitude/longitude coordinates on the (y, x) dimensions
-# of the grid, so the dimensions the handler derives have to agree with it -- for the
-# requested grid, by classifying its mesh strictly, and for the grid the backend really
-# returns, by renaming the result's dimensions to its geography (see
-# XarrayDataHandler.regrid).
+# output geography is made of 2D latitude/longitude coordinates on the two frame axes of
+# the grid, which the CF mapping of the target names rlat and rlon (decision D6), so the
+# dimensions the handler derives have to agree with it -- for the requested grid, by
+# classifying its mesh strictly, and for the grid the backend really returns, by renaming
+# the result's dimensions to its geography (see XarrayDataHandler.regrid).
 # ---------------------------------------------------------------------------------------
 
 # The rotated output grid of these tests: a 5 x 5 degree grid over the area
 # [65, -25, 20, 65] of the frame whose rotation has its south pole at (10, -40),
-# which regrids onto 10 rows and 19 columns.
+# which regrids onto 10 rotated latitudes and 19 rotated longitudes.
 ROT_OUT_GRID = {
     "grid": [5, 5],
     "area": [65, -25, 20, 65],
     "projection": {"type": "rotation", "south_pole": [10.0, -40.0]},
 }
-ROT_OUT_SIZES = {"y": 10, "x": 19}
+ROT_OUT_SIZES = {"rlat": 10, "rlon": 19}
 
 # The request of the review reproduction: a rotated 10 x 10 degree grid over an area
 # with two latitudes and two longitudes, whose 2-point rows and columns an equal-
@@ -1484,24 +1485,24 @@ def test_regrid_xarray_geo_dims_computes_latlons_once():
 
 @requires_mir
 def test_regrid_xarray_rotated_out_grid_default_out_dims():
-    """A rotated output grid gets its (y, x) geography without an out_dims argument."""
+    """A rotated output grid gets its rlat/rlon geography without an out_dims argument."""
     da = _global_ll_dataarray()
 
     r = regrid(da, out_grid=ROT_OUT_GRID, interpolation="linear")
     ref = regrid(da, out_grid=ROT_OUT_GRID, interpolation="linear", out_dims=["y", "x"])
 
-    # the result is on the dimensions of its 2D geography, as it was with the out_dims
-    # that had to be passed before geo_dims() knew about them; passing them explicitly
-    # still wins over the derived ones
-    assert list(r.dims) == ["y", "x"]
+    # the result is on the dimensions of its 2D geography, named as the CF mapping of the
+    # grid names its frame axes (decision D6); that is the same geography the out_dims of
+    # the reference hold under the names their caller gave them
+    assert list(r.dims) == ["rlat", "rlon"]
     compare_dims(r, ROT_OUT_SIZES, sizes=True)
 
     for name in ("latitude", "longitude"):
-        assert r[name].dims == ("y", "x")
-        assert r[name].shape == (ROT_OUT_SIZES["y"], ROT_OUT_SIZES["x"])
+        assert r[name].dims == ("rlat", "rlon")
+        assert r[name].shape == (ROT_OUT_SIZES["rlat"], ROT_OUT_SIZES["rlon"])
         np.testing.assert_allclose(r[name].values, ref[name].values)
 
-    xr.testing.assert_allclose(r, ref)
+    xr.testing.assert_allclose(r.rename({"rlat": "y", "rlon": "x"}), ref)
 
 
 @requires_mir
@@ -1513,7 +1514,7 @@ def test_regrid_xarray_rotated_out_grid_default_out_dims_lazy(in_process_schedul
     eager = regrid(da, out_grid=ROT_OUT_GRID, interpolation="linear")
     lazy = regrid(da.chunk({"latitude": 5}), out_grid=ROT_OUT_GRID, interpolation="linear")
 
-    assert list(lazy.dims) == ["y", "x"]
+    assert list(lazy.dims) == ["rlat", "rlon"]
     _assert_lazy_like_eager(lazy, eager, ROT_OUT_SIZES)
 
 
@@ -1539,7 +1540,8 @@ def test_regrid_xarray_out_dims_follow_backend_grid():
 
     # the requested grid is a regular mesh, so the regridding runs onto the
     # latitude/longitude dimensions; the stub backend answers with the rotated grid,
-    # whose 2D coordinates make the handler rename those dimensions to (y, x)
+    # whose 2D coordinates make the handler rename those dimensions to the frame of
+    # the grid, which its CF mapping names rlat and rlon
     r = regrid(ds["a"], out_grid=STUB_OUT_GRID, backend=_recording_backend(ROT_OUT_GRID))
     ref = regrid(
         ds["a"],
@@ -1548,14 +1550,14 @@ def test_regrid_xarray_out_dims_follow_backend_grid():
         out_dims=["y", "x"],
     )
 
-    assert list(r.dims) == ["level", "y", "x"]
-    compare_dims(r, {"level": 2, "y": 10, "x": 19}, sizes=True)
+    assert list(r.dims) == ["level", "rlat", "rlon"]
+    compare_dims(r, {"level": 2, "rlat": 10, "rlon": 19}, sizes=True)
 
     for name in ("latitude", "longitude"):
-        assert r[name].dims == ("y", "x")
-        assert r[name].shape == (ROT_OUT_SIZES["y"], ROT_OUT_SIZES["x"])
+        assert r[name].dims == ("rlat", "rlon")
+        assert r[name].shape == (ROT_OUT_SIZES["rlat"], ROT_OUT_SIZES["rlon"])
 
-    xr.testing.assert_identical(r, ref)
+    xr.testing.assert_identical(r.rename({"rlat": "y", "rlon": "x"}), ref)
 
 
 @requires_dask
@@ -1566,8 +1568,8 @@ def test_regrid_xarray_dask_out_dims_follow_backend_grid(in_process_scheduler):
     eager = regrid(ds["a"], out_grid=STUB_OUT_GRID, backend=_recording_backend(ROT_OUT_GRID))
     lazy = regrid(ds["a"].chunk({"level": 1}), out_grid=STUB_OUT_GRID, backend=_recording_backend(ROT_OUT_GRID))
 
-    assert list(lazy.dims) == ["level", "y", "x"]
-    _assert_lazy_like_eager(lazy, eager, {"level": 2, "y": 10, "x": 19})
+    assert list(lazy.dims) == ["level", "rlat", "rlon"]
+    _assert_lazy_like_eager(lazy, eager, {"level": 2, "rlat": 10, "rlon": 19})
 
 
 def test_regrid_xarray_out_dims_follow_backend_grid_clash():
@@ -1588,30 +1590,30 @@ def test_regrid_xarray_rotated_small_grid_default_out_dims():
     ref = regrid(da, out_grid=ROT_OUT_GRID_2X2, interpolation="linear", out_dims=["y", "x"])
 
     # neither the requested 2 x 2 mesh nor the 3 x 2 grid MIR returns from it is a
-    # regular lat/lon mesh: the geography is 2D on (y, x) whatever the classification
-    # of the request got wrong before
-    assert list(r.dims) == ["y", "x"]
-    compare_dims(r, {"y": 3, "x": 2}, sizes=True)
+    # regular lat/lon mesh: the geography is 2D on the frame of the grid whatever the
+    # classification of the request got wrong before
+    assert list(r.dims) == ["rlat", "rlon"]
+    compare_dims(r, {"rlat": 3, "rlon": 2}, sizes=True)
 
     for name in ("latitude", "longitude"):
-        assert r[name].dims == ("y", "x")
+        assert r[name].dims == ("rlat", "rlon")
         assert r[name].shape == (3, 2)
         np.testing.assert_allclose(r[name].values, ref[name].values)
 
-    xr.testing.assert_allclose(r, ref)
+    xr.testing.assert_allclose(r.rename({"rlat": "y", "rlon": "x"}), ref)
 
 
 @requires_mir
 @requires_dask
 def test_regrid_xarray_rotated_small_grid_default_out_dims_lazy(in_process_scheduler):
-    """The chunked twin of the review reproduction stays lazy on the (y, x) grid."""
+    """The chunked twin of the review reproduction stays lazy on the frame of its grid."""
     da = _global_ll_dataarray()
 
     eager = regrid(da, out_grid=ROT_OUT_GRID_2X2, interpolation="linear")
     lazy = regrid(da.chunk({"latitude": 5}), out_grid=ROT_OUT_GRID_2X2, interpolation="linear")
 
-    assert list(lazy.dims) == ["y", "x"]
-    _assert_lazy_like_eager(lazy, eager, {"y": 3, "x": 2})
+    assert list(lazy.dims) == ["rlat", "rlon"]
+    _assert_lazy_like_eager(lazy, eager, {"rlat": 3, "rlon": 2})
 
 
 @requires_mir
@@ -1987,7 +1989,11 @@ def test_regrid_xarray_lai_wrapped_lon_to_ll(monkeypatch):
     monkeypatch.setattr(MirBackend, "regrid", spy)
 
     out_grid = {"grid": [1, 1], "area": [40, 0, -40, 60]}
-    r = regrid(da, out_grid=out_grid, backend="mir")
+
+    # the field is a DataArray of a file whose grid mapping it does not carry, which
+    # the loader reports on its way to detecting the grid from its coordinates
+    with pytest.warns(UserWarning, match="names no variable"):
+        r = regrid(da, out_grid=out_grid, backend="mir")
 
     # one call, on one value per point of the 2400 x 10800 input grid
     assert sizes == [2400 * 10800]

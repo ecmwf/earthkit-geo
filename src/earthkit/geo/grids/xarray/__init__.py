@@ -52,7 +52,7 @@ from .grid import (
     XYGrid,
 )
 from .guesser import CoordinateAttributes, CoordinateGuesser, DefaultCoordinateGuesser, RulesCoordinateGuesser
-from .loader import variables
+from .loader import promote_grid_mappings, variables
 
 __all__ = [
     "Coordinate",
@@ -83,6 +83,7 @@ __all__ = [
     "datetime64_to_datetime",
     "extract_single_value",
     "is_scalar",
+    "promote_grid_mappings",
     "timedelta64_to_timedelta",
     "variables",
 ]

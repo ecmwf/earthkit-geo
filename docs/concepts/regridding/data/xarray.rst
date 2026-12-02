@@ -20,13 +20,46 @@ Unless ``in_grid`` is given explicitly, the input grid of each variable is deter
   reduced Gaussian grid ; otherwise
 - as a fallback, the latitude/longitude values of every point are extracted and used to build a generic :ref:`unstructured <gridspec-unstructured>` grid regardless of the original coordinate layout. See :ref:`regridding-unstructured` for more details.
 
-The inference needs the metadata that states the grid to be part of the object handed to :func:`regrid`:
-a single ``DataArray`` cut out of a CF dataset no longer carries the grid mapping variable of the file,
-so its projected or rotated grid cannot be inferred from it. The fallback needs its points to be
-available too: either latitude/longitude coordinates, or a usable projection to derive them from. A
-``DataArray`` of a file which holds nothing but the projected ``x``/``y`` axes has neither once its grid
-mapping is lost, and cannot be regridded: keep the grid mapping variable as a scalar coordinate of the
-``DataArray``, or pass the ``Dataset``.
+The inference needs the metadata that states the grid to be part of the object handed to :func:`regrid`.
+A CF file describes the rotation or the projection of its grid in a variable of its own, the grid
+mapping, which every variable of the file refers to by name in its ``grid_mapping`` attribute. Read the
+default way, that mapping is a data variable of the dataset, and selecting one variable of the file
+with ``ds["var"]`` keeps only the name: the projected or rotated grid the mapping describes is lost to
+the selection. A ``UserWarning`` is raised for every variable whose ``grid_mapping`` names no
+variable of the object, and its grid is then detected from its coordinates alone. The fallback needs
+its points to be available too: either latitude/longitude coordinates, or a usable projection to
+derive them from. A ``DataArray`` of a file which holds nothing but the projected ``x``/``y`` axes has
+neither once its grid mapping is lost, and cannot be regridded at all.
+
+Three ways keep the mapping with a selected variable, each of which makes a ``DataArray`` as
+detectable as the ``Dataset`` it came from: pass the whole ``Dataset`` to :func:`regrid`; call
+:func:`~earthkit.geo.grids.xarray.promote_grid_mappings` on the dataset before selecting from it,
+which turns every grid mapping it holds into a coordinate, and a coordinate travels with all the
+variables which refer to it; or open the file with ``decode_coords="all"``, which holds the mapping as
+a coordinate of its variables in the same way, moving the ``grid_mapping`` reference into their
+encoding, where the reader follows it as it follows the attributes.
+
+.. code-block:: python
+
+    import earthkit.geo.grids.xarray
+    from earthkit.geo import regrid
+    import xarray as xr
+
+    ds = xr.open_dataset("swiss_grid_lv95.nc")
+
+    regrid(ds["PS"], out_grid=...)  # the mapping is left behind: a warning, a fallback
+
+    regrid(ds, out_grid=...)  # the whole Dataset
+    ds = earthkit.geo.grids.xarray.promote_grid_mappings(ds)
+    regrid(ds["PS"], out_grid=...)  # the selection of a promoted Dataset
+    ds = xr.open_dataset("swiss_grid_lv95.nc", decode_coords="all")
+    regrid(ds["PS"], out_grid=...)  # the selection of a decoded Dataset
+
+A reduced Gaussian grid is the exception the two selecting ways of the three cannot serve: its mapping
+names the table of points per latitude of the global grid, and that table runs along a ``lat``
+dimension of its own which a variable never shares, so promoting it or decoding it into a coordinate
+still leaves it behind. Only the whole ``Dataset`` carries it, or the grid has to be brought yourself
+in ``in_grid``; cut out of a reduced Gaussian file, a ``DataArray`` warns and detects nothing.
 
 A projected grid held by nothing but the 1D ``x``/``y`` axes of its plane, with no latitude/longitude
 coordinates, is detected when its grid mapping variable carries ``crs_wkt``, or ``proj4_params``
@@ -38,9 +71,13 @@ gives a regular ``x``/``y`` grid in the plane of the named projection ``swisslv9
 Mercator (LV03)"`` and ``"Oblique Mercator (CH1903)"`` the same in the plane of ``swisslv03``
 (:ref:`grid-ref-projections`), each over the ranges of the file's own axes. These names are not CF
 ones, and such a mapping carries no ``crs_wkt``, no ``proj4_params`` and no EPSG code, so pyproj makes
-nothing of it: surrounding whitespace and case aside, ``grid_mapping_name`` is all that is read. The name sits in the
-grid mapping variable of the file, so as for any projected grid, the ``Dataset``, or a ``DataArray``
-holding the mapping as a coordinate, has to reach :func:`regrid` for the grid to be detected.
+nothing of it: surrounding whitespace and case aside, ``grid_mapping_name`` is all that is read. The
+two projections are known in their standard CF form too: a mapping whose ``crs_wkt`` resolves to EPSG
+2056 is read as ``swisslv95``, and one which resolves to EPSG 21781 as ``swisslv03``, whichever name
+the mapping itself carries. That is the form in which regridded output holds the Swiss grids (see
+:ref:`regrid-xarray-output-mapping`). The name sits in the grid mapping variable of the file, so as
+for any projected grid, the ``Dataset``, or a ``DataArray`` holding the mapping as a coordinate, has
+to reach :func:`regrid` for the grid to be detected.
 
 A reduced Gaussian grid held by nothing but a ``reduced_gaussian_index`` coordinate, with no
 latitude/longitude coordinates of its own, is detected from its CF ``reduced_gaussian`` grid mapping
@@ -100,14 +137,19 @@ The output grid is always given by the user via ``out_grid`` (unlike the input g
 inferred from the dataset). By default, the dimension names attached to the regridded result depend
 on the shape of that output grid, as described below. This default can be overridden by giving
 ``out_dims`` explicitly, in which case those dimension names are used instead, regardless of the
-output grid's shape.
+output grid's shape: the coordinates of the grid, and the axes of its CF grid mapping, are then
+written onto the dimensions the caller named, in the order of the shape of the grid. Such names are
+never renamed by the handler.
 
 **Meshed grid.** When the output grid is two-dimensional (a regular mesh), the result gets
 separate ``latitude`` and ``longitude`` dimensions, each with its own 1D coordinate array.
 
 If distinct 1D latitude/longitude coordinate arrays cannot be recovered for the output grid, this
 falls back to generic ``y``/``x`` dimensions instead, carrying the full 2D latitude/longitude
-coordinate arrays.
+coordinate arrays. Where the caller did not name the dimensions, the grid mapping of the result may
+rename that frame to the CF names of its axes, ``rlat``/``rlon`` for a rotated grid (see
+:ref:`regrid-xarray-output-mapping`); where it did, the coordinates of the grid are written onto the
+names it chose.
 
 **1D grid.** When the output grid is one-dimensional (e.g. an unstructured grid), the result is
 instead given a single ``values`` dimension, carrying 1D latitude/longitude coordinates indexed by
@@ -147,6 +189,49 @@ rotation, a projection or a table of its own. In every case the ``grid_mapping``
 carried is not passed on to the result. Since the encoding writes ``lat``, ``pl`` and
 ``reduced_gaussian`` into the result, regridding onto such a target raises a ``ValueError`` when the data
 already takes one of those names.
+
+.. _regrid-xarray-output-mapping:
+
+Grid mapping of the output
+---------------------------
+
+Whatever the target, nothing of the grid mapping the input carried is left in the result: the
+``grid_mapping`` reference, held in the attributes or in the encoding of a variable, and the
+coordinate it named, are all removed. Only a variable refers to a grid mapping in CF, so a reference
+of the dataset as a whole names no mapping of its grid, and no data variable of the result is ever
+dropped on the strength of a name: the values it holds are the ones the caller asked for. Which
+mapping takes the place of the reference depends on the target grid:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Target grid
+     - Written into the regridded output
+   * - Regular latitude/longitude, regular Gaussian
+     - No mapping: CF describes these grids without one, and the result keeps the coordinates it has always had.
+   * - Rotated latitude/longitude
+     - A scalar ``rotated_latitude_longitude`` coordinate holding the north pole of the rotation, and 1D ``rlat`` and ``rlon`` coordinates on the two dimensions of the frame: the geography of the result sits on ``rlat``/``rlon``, not ``y``/``x``.
+   * - Regular ``x``/``y`` in the plane of a projection
+     - A scalar coordinate named after the CF ``grid_mapping_name`` of the projection (``oblique_mercator``, ``lambert_azimuthal_equal_area``, ...), holding its CF parameters and its ``crs_wkt``, and 1D ``x`` and ``y`` coordinates in metres on the two dimensions of the plane. A Swiss target is written from EPSG 2056 or 21781 and read back as the named projection ``swisslv95`` or ``swisslv03``.
+   * - HEALPix, ring or nested, of a power-of-two nside
+     - A scalar ``healpix`` coordinate holding the ``indexing_scheme`` and ``refinement_level`` of the grid, and a ``healpix_index`` coordinate numbering the points along the dimension which holds them.
+   * - Reduced Gaussian
+     - Dataset results keep the ``reduced_gaussian`` encoding described above, which says more of the grid than a mapping of its points can; a ``DataArray`` carries no mapping, holding the latitude and longitude of every point instead.
+   * - Unstructured grids, ORCA grids, and grids the encoding above does not cover
+     - No mapping: CF has nothing to say of these grids, nor of a HEALPix grid of a nside which is not a power of two.
+
+A target which has a mapping gets it as a scalar coordinate of the result, and every regridded
+variable refers to it by its ``grid_mapping`` attribute, a ``DataArray`` as much as each variable of a
+``Dataset``: the grid the values sit on is then detected again, by
+:func:`~earthkit.geo.grids.xarray.variables`, from the result alone, with no trace of the grid it came
+from. The axes are read off the target grid in the order it scans its points, so a grid running north
+to south is written with descending latitudes. They are written onto the dimensions of the result
+which they number, under the names those dimensions carry: an ``out_dims`` chosen by the caller is
+never renamed, and names a rotated frame ``a``/``b`` as readily as ``rlat``/``rlon``, with the same
+result read back from either. What does leave a target without a mapping is a name the mapping, or one
+of its axes, needs which the regridded data already takes: that raises a ``ValueError``, as with the
+reduced Gaussian encoding above.
 
 
 Examples

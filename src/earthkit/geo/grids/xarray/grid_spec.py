@@ -777,9 +777,44 @@ _SWISS_GRID_MAPPINGS = {
     "oblique mercator (ch1903)": ("swisslv03", 21781),
 }
 
+# the EPSG codes of the Swiss CRSs, to the eckit named projection of their grid.
+# A mapping which holds no fieldextra name is recognised by its crs_wkt resolving
+# to one of these codes (see :func:`swiss_projection`): that WKT is the complete
+# definition of the CRS, which its CF oblique_mercator parameters, the ones
+# pyproj's CRS.to_cf() writes beside it, are not (the note above)
+_SWISS_EPSG = {2056: "swisslv95", 21781: "swisslv03"}
+
+
+@lru_cache(maxsize=64)
+def _swiss_from_crs_wkt(wkt: Optional[str]) -> Optional[tuple]:
+    """The named projection and EPSG code behind a CF ``crs_wkt``, if it is a Swiss CRS.
+
+    Anything which is not readable as a WKT, or whose CRS resolves to no EPSG
+    code, or to a code which is not one of :data:`_SWISS_EPSG`, gives ``None``.
+    The authority lookup is cached per WKT: a dataset asks its variables, and a
+    gridspec its points, repeatedly.
+    """
+    if wkt is None:
+        return None
+
+    try:
+        from pyproj import CRS
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            epsg = CRS.from_wkt(wkt).to_epsg()
+    except Exception:
+        return None
+
+    projection = _SWISS_EPSG.get(epsg)
+    if projection is None:
+        return None
+
+    return (projection, int(epsg))
+
 
 def swiss_projection(mapping: Any) -> Optional[tuple]:
-    """The named projection and EPSG code of a fieldextra Swiss grid mapping.
+    """The named projection and EPSG code of a Swiss grid mapping.
 
     Parameters
     ----------
@@ -792,14 +827,19 @@ def swiss_projection(mapping: Any) -> Optional[tuple]:
         ``(projection, epsg)``: the eckit named projection of the grid
         (``"swisslv95"`` or ``"swisslv03"``) and the EPSG code of its CRS
         (2056 for LV95, 21781 for LV03, which CH1903 names too), or ``None``
-        when ``mapping`` does not name a fieldextra Swiss grid.
+        when ``mapping`` does not describe a Swiss grid.
 
     Notes
     -----
-    The grid is recognised from its ``grid_mapping_name`` alone, stripped and
-    lowercased as fieldextra normalises it on import. The mapping carries no
-    crs_wkt and no PROJ string, and :func:`pyproj.CRS.from_cf` fails on the
-    name, so the gridspec of such a grid carries the named projection string
+    A fieldextra mapping is recognised from its ``grid_mapping_name`` alone,
+    stripped and lowercased as fieldextra normalises it on import: the files
+    carry no crs_wkt and no PROJ string, and :func:`pyproj.CRS.from_cf` fails
+    on the name. Any other mapping is recognised by its ``crs_wkt``, read with
+    pyproj: the one which resolves to EPSG 2056 or 21781 is that Swiss CRS
+    whatever CF parameters it spells beside the WKT — the oblique_mercator
+    parameters pyproj's :meth:`~pyproj.CRS.to_cf` writes lose the angle of the
+    rectified grid, so only the CRS named by the WKT's authority can vouch for
+    the grid. In either case the gridspec carries the named projection string
     rather than a ``{"type": "proj"}`` dict, and the EPSG code is what turns
     its x/y axes into lat/lon points.
     """
@@ -807,10 +847,12 @@ def swiss_projection(mapping: Any) -> Optional[tuple]:
         return None
 
     name = mapping.get("grid_mapping_name")
-    if not isinstance(name, str):
-        return None
+    if isinstance(name, str):
+        found = _SWISS_GRID_MAPPINGS.get(name.strip().lower())
+        if found is not None:
+            return found
 
-    return _SWISS_GRID_MAPPINGS.get(name.strip().lower())
+    return _swiss_from_crs_wkt(_proj_string(mapping.get("crs_wkt")))
 
 
 def proj_projection(mapping: Any) -> Optional[Union[dict, str]]:
@@ -831,8 +873,9 @@ def proj_projection(mapping: Any) -> Optional[Union[dict, str]]:
 
     Notes
     -----
-    A fieldextra Swiss grid mapping is recognised by its name alone and gives
-    the eckit named projection string ("swisslv95" or "swisslv03", see
+    A Swiss grid mapping is recognised by its fieldextra name, or by a
+    ``crs_wkt`` which resolves to one of the Swiss EPSG codes, and gives the
+    eckit named projection string ("swisslv95" or "swisslv03", see
     :func:`swiss_projection`); nothing else is read from it. Any other mapping
     gives a ``{"type": "proj"}`` dict, its definition read from the CF
     ``proj4_params`` attribute, then from ``crs_wkt`` and ``proj4_string``

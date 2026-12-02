@@ -1583,10 +1583,11 @@ class ProjectionGrid(XYGrid):
     def transformer(self) -> Any:
         """Get the transformer for the projection.
 
-        A fieldextra Swiss grid mapping is read through the EPSG code of its
-        CRS (see :func:`~.grid_spec.swiss_projection`): pyproj makes nothing of
-        its CF attributes, and the named projection its gridspec carries is no
-        CRS description either, so the code is the only way onto the globe.
+        A Swiss grid mapping — fieldextra's name, or a ``crs_wkt`` resolving to
+        one of the Swiss EPSG codes (see :func:`~.grid_spec.swiss_projection`) —
+        is read through the EPSG code of its CRS: pyproj makes nothing of the
+        fieldextra CF attributes, and the named projection its gridspec carries
+        is no CRS description either, so the code is the only way onto the globe.
 
         Returns
         -------

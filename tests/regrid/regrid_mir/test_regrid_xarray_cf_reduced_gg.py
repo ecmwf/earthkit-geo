@@ -570,6 +570,9 @@ def test_regrid_xarray_cf_reduced_gaussian_in_grid_in_dims():
     """A 1D index-only DataArray regrids on an explicit in_grid + in_dims, as the dataset does."""
     ds = _cf_reduced_gaussian_dataset("O32")
     da = ds["air_temperature"].isel(time=0)
+    # the mapping of the dataset is not a coordinate of the field, and this test is
+    # about an explicitly given grid: the reference would only warn about itself
+    del da.attrs["grid_mapping"]
 
     out_grid = {"grid": [5, 5]}
     result = regrid(
@@ -619,6 +622,9 @@ def test_regrid_xarray_cf_reduced_gaussian_in_grid_errors():
     """An in_grid + in_dims which cannot describe the data is refused, clearly."""
     ds = _cf_reduced_gaussian_dataset("O32")
     da = ds["air_temperature"].isel(time=0)
+    # the grid is given here, and the mapping of the dataset does not travel with the
+    # field: the reference would only warn about itself (see the test above)
+    del da.attrs["grid_mapping"]
 
     # a grid with another number of points than the named dimensions hold
     with pytest.raises(ValueError, match="do not describe the same grid"):
@@ -651,8 +657,11 @@ def test_regrid_xarray_cf_reduced_gaussian_index_without_tables(mapping_name, pl
     da = ds["air_temperature"].isel(time=0)
     assert da.attrs["grid_mapping"] == mapping_name
 
-    with pytest.raises(ValueError, match="reduced Gaussian") as error:
-        regrid(da, out_grid={"grid": [5, 5]}, interpolation="linear")
+    # what the field cannot be placed on is the mapping it names, and the loader says
+    # so on its way to the clear error the missing tables make (decision A7)
+    with pytest.warns(UserWarning, match="names no variable"):
+        with pytest.raises(ValueError, match="reduced Gaussian") as error:
+            regrid(da, out_grid={"grid": [5, 5]}, interpolation="linear")
 
     message = str(error.value)
     assert "dataset" in message  # the way out that says: pass the dataset
@@ -661,8 +670,9 @@ def test_regrid_xarray_cf_reduced_gaussian_index_without_tables(mapping_name, pl
     # the same for a Dataset slice which dropped the mapping and the table
     without_tables = ds[[da.name]]
     assert mapping_name not in without_tables
-    with pytest.raises(ValueError, match="reduced Gaussian"):
-        regrid(without_tables, out_grid={"grid": [5, 5]}, interpolation="linear")
+    with pytest.warns(UserWarning, match="names no variable"):
+        with pytest.raises(ValueError, match="reduced Gaussian"):
+            regrid(without_tables, out_grid={"grid": [5, 5]}, interpolation="linear")
 
 
 @requires_mir
@@ -677,9 +687,11 @@ def test_regrid_xarray_cf_reduced_gaussian_one_unresolved_variable_in_a_dataset(
         attrs={"grid_mapping": "another_mapping"},
     )
 
-    # the resolvable air_temperature does not excuse the unresolvable q: it is named
-    with pytest.raises(ValueError, match="'q'") as error:
-        regrid(ds, out_grid={"grid": [5, 5]}, interpolation="linear")
+    # the resolvable air_temperature does not excuse the unresolvable q: it is named,
+    # and the loader has already said why (decision A7)
+    with pytest.warns(UserWarning, match="names no variable"):
+        with pytest.raises(ValueError, match="'q'") as error:
+            regrid(ds, out_grid={"grid": [5, 5]}, interpolation="linear")
     message = str(error.value)
     assert "air_temperature" not in message  # only the variable in the way is named
     assert "reduced Gaussian" in message
@@ -692,15 +704,17 @@ def test_regrid_xarray_cf_reduced_gaussian_one_unresolved_variable_in_a_dataset(
     assert sorted(r.data_vars) == ["air_temperature", "q"]
 
     # given in_grid + in_dims, an indexed field the mapping cannot place is the
-    # user's, taken as it stands (decision A8): no error names it
+    # user's, taken as it stands (decision A8): no error names it, though the
+    # reference the dataset cannot resolve is still reported
     ds["q"].attrs["grid_mapping"] = "another_mapping"
-    with_grid = regrid(
-        ds,
-        in_grid={"grid": "O32"},
-        in_dims=["reduced_gaussian_index"],
-        out_grid={"grid": [5, 5]},
-        interpolation="linear",
-    )
+    with pytest.warns(UserWarning, match="names no variable"):
+        with_grid = regrid(
+            ds,
+            in_grid={"grid": "O32"},
+            in_dims=["reduced_gaussian_index"],
+            out_grid={"grid": [5, 5]},
+            interpolation="linear",
+        )
     assert sorted(with_grid.data_vars) == ["air_temperature", "q"]
 
     # q numbers the very points air_temperature does, shifted by one, so the
@@ -774,8 +788,9 @@ def test_regrid_xarray_cf_reduced_gaussian_unresolved_named_beside_auxiliaries()
         attrs={"grid_mapping": "another_mapping"},
     )
 
-    with pytest.raises(ValueError, match="'other'") as error:
-        regrid(ds, out_grid={"grid": [5, 5]}, interpolation="linear")
+    with pytest.warns(UserWarning, match="names no variable"):
+        with pytest.raises(ValueError, match="'other'") as error:
+            regrid(ds, out_grid={"grid": [5, 5]}, interpolation="linear")
     message = str(error.value)
     assert "air_temperature" not in message  # the field whose mapping is there is fine
     # none of the auxiliaries is in the way: they are named by an attribute, and skipped
@@ -874,8 +889,13 @@ def _out_grid(name: str, area) -> dict:
 def _ll_input() -> xr.Dataset:
     """The two-variable global 10 by 10 degree dataset the output tests regrid.
 
-    The data variable "f" carries a ``grid_mapping`` attribute of a mapping the
-    input holds, which no regridded result may keep (decision A6).
+    The data variable "f" carries a ``grid_mapping`` attribute naming the mapping
+    variable of the input, as a CF file does: no regridded result may keep either of
+    them (decision A6). The mapping is a coordinate of the field, the way
+    :func:`~earthkit.geo.grids.xarray.promote_grid_mappings` and
+    ``xr.open_dataset(..., decode_coords="all")`` leave it, so that it travels with a
+    variable selected out of the dataset and has to be dropped from the result there
+    too.
     """
     lats = np.linspace(90.0, -90.0, 19)
     lons = np.linspace(0.0, 350.0, 36)
@@ -887,6 +907,8 @@ def _ll_input() -> xr.Dataset:
         attrs={"grid_mapping": "regular_ll"},
     )
     ds = da.to_dataset()
+    ds["regular_ll"] = xr.Variable((), np.int64(0), {"grid_mapping_name": "latitude_longitude"})
+    ds = ds.set_coords("regular_ll")
     ds["g"] = ds["f"] * 2
     return ds
 
