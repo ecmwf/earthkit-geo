@@ -7,30 +7,39 @@
 # nor does it submit to any jurisdiction.
 #
 
-"""Grid specs and grids of earthkit-data fields and xarray data.
+"""Grid specs and grids of earthkit-data fields, GRIB messages and xarray data.
 
 :func:`grid_spec` returns the gridspec of an ``earthkit.data``
-:class:`~earthkit.data.Field` or :class:`~earthkit.data.FieldList`, or of an
-``xarray.Dataset`` or ``xarray.DataArray``; :func:`grid_object` builds the
-``eckit.geo.Grid`` of that spec. Spec extraction and Grid construction are
-separate steps: the spec of every item (field or data variable) is taken
-first, without eckit, and only a spec all items agree on is ever handed to
-``eckit.geo.Grid``. That keeps a native spec eckit cannot build -- a spectral
-truncation or an unsupported projection -- readable as a dict, and reports it
-as the clear error of :func:`grid_object` alone.
+:class:`~earthkit.data.Field` or :class:`~earthkit.data.FieldList`, of a raw
+GRIB message given as ``bytes`` or ``io.BytesIO``, or of an ``xarray.Dataset``
+or ``xarray.DataArray``; :func:`grid_object` builds the ``eckit.geo.Grid`` of
+that spec. Spec extraction and Grid construction are separate steps: the spec
+of every item (field or data variable) is taken first, without eckit, and only
+a spec all items agree on is ever handed to ``eckit.geo.Grid``. That keeps a
+native spec eckit cannot build -- a spectral truncation or an unsupported
+projection -- readable as a dict, and reports it as the clear error of
+:func:`grid_object` alone.
 
 The machinery here reuses the detection of
 :mod:`earthkit.geo.grids.xarray.loader` per data variable, and the metadata
 paths of :mod:`earthkit.geo.grids._regrid.data.fieldlist`; neither module is
-changed by it. ``earthkit.data`` is never imported at module level: it is an
-optional dependency, and an object of its classes can only have been built
-when the package is already loaded.
+changed by it. A GRIB message is wrapped into an earthkit-data field and read
+as one, exactly as the field fallback of
+:meth:`earthkit.geo.grids._regrid.data.grib.GribMessageDataHandler.regrid`
+does, which is also what gives it the increment check of a field.
+``earthkit.data`` is never imported at module level: it is an optional
+dependency, and an object of its classes can only have been built when the
+package is already loaded. A message is no such object, so it is the one input
+which can need the package imported here, and that happens on demand, where
+the message is read (:func:`_grib_message_field`), whose error says what is
+missing when it cannot be.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from eckit.geo import Grid
@@ -47,49 +56,132 @@ _MAPPING_TABLE_ATTRIBUTES = ("points_per_latitude", "accumulated_points_per_lati
 # of unstructured points holds every one of them, which no message should dump
 _SPEC_REPR_CHARS = 120
 
+# the GRIB metadata keys of the increments of a lat/lon grid, the longitude and
+# the latitude one, each with the flag which says whether the message stores it
+# at all: the "grid" of a regular or rotated lat/lon spec is that pair, in
+# degrees (see _check_grib_increments)
+_GRIB_INCREMENT_KEYS = (
+    ("iDirectionIncrementInDegrees", "iDirectionIncrementGiven"),
+    ("jDirectionIncrementInDegrees", "jDirectionIncrementGiven"),
+)
+
+# what the two of that pair are called in a message about a grid
+_GRIB_INCREMENT_AXES = ("longitude", "latitude")
+
+# how far a gridspec increment and the one the same message stores may be apart
+# for the two still to be one increment: the spec holds what the span of the grid
+# and the number of points give, and the message its own value at the precision
+# its angles are encoded at (see _angle_step), so neither of the two is exact and
+# a relative tolerance alone takes the rounding of a coarse encoding for a
+# contradiction -- a 1/12 degree grid of a GRIB1 message is stored as 0.083
+_GRIB_INCREMENT_RTOL = 1e-3
+
+# how many steps of that encoding a spec increment and the stored one may be apart
+# and still be one increment: the stored value is the increment the grid means put
+# on the lattice of the message, at most one step from it, and the spec's is the
+# span over the intervals of the grid, whose two ends are on that same lattice and
+# so contribute at most one step between them
+_GRIB_INCREMENT_STEPS = 2
+
+# the coarsest lattice the check takes for one: no message encodes a lat/lon
+# increment in steps of a hundredth of a degree or coarser, and an absurd
+# angleSubdivisions must not be able to silence the check altogether
+_GRIB_INCREMENT_MAX_STEP = 1e-2
+
+# the lattice of a message which answers no angleSubdivisions: the million parts a
+# GRIB2 angle is divided into
+_GRIB_ANGLE_SUBDIVISIONS = 1e6
+
 
 def grid_spec(data: Any, use_first: bool = False) -> Dict[str, Any]:
     """Return the gridspec of the grid the data sits on.
 
     Parameters
     ----------
-    data : earthkit.data.Field or earthkit.data.FieldList or xarray.Dataset or xarray.DataArray
+    data : earthkit.data.Field or earthkit.data.FieldList or bytes or io.BytesIO or xarray.Dataset or xarray.DataArray
         The data to inspect. Every field of a ``FieldList``, and every
         geographic data variable of a ``Dataset``, must be on the same grid.
-        A field answers its native ecCodes gridspec (its projection or spectral
-        truncation included), never one rebuilt from its latitudes/longitudes;
-        an xarray variable is located by the earthkit-data accessor when it
-        carries one and otherwise detected from its CF coordinates and grid
-        mappings, which for truly scattered data gives an unstructured lat/lon
-        spec.
+        Only these are read: a data object of a reader, which is no field list
+        until it is turned into one, is refused with the error below and never
+        converted. A field answers its native ecCodes gridspec (its projection
+        or spectral truncation included), never one rebuilt from its
+        latitudes/longitudes; ``bytes`` and a ``BytesIO`` are taken for a raw
+        GRIB message, wrapped into a field and answered that field's spec -- a
+        buffer of more than one message is read as the first of them, while any
+        other buffer of the same bytes, a ``bytearray`` or a ``memoryview``, is
+        no message to read and refused with the error below; an xarray variable
+        is located by the earthkit-data accessor when it carries one and
+        otherwise detected from its CF coordinates and grid mappings, which for
+        truly scattered data gives an unstructured lat/lon spec.
     use_first : bool
         Whether to return the grid of the first field, respectively of the
         first geographic data variable, without reading or checking any of
         the others. By default, all of them are inspected and a
         :class:`ValueError` is raised when they are not all on the same grid.
+        A GRIB message is one item: the option says nothing of it.
 
     Returns
     -------
     dict
-        The gridspec of the data, as a plain ``dict``. This is the native
-        spec of a field, or the detected spec of an xarray variable: it is
-        only guaranteed to be one ``eckit.geo.Grid`` can be built from for
-        those grids eckit knows; :func:`grid_object` reports the others.
+        The gridspec of the data, as a plain ``dict``. This is the native spec
+        of a field, or the one of the field a GRIB message is wrapped into, or
+        the detected spec of an xarray variable: it is only guaranteed to be
+        one ``eckit.geo.Grid`` can be built from for those grids eckit knows;
+        :func:`grid_object` reports the others.
 
     Raises
     ------
     TypeError
-        If ``data`` is neither an earthkit-data field or field list nor an
-        xarray ``Dataset`` or ``DataArray``.
+        If ``data`` is neither an earthkit-data field or field list, nor a
+        GRIB message as ``bytes`` or a ``BytesIO``, nor an xarray ``Dataset``
+        or ``DataArray``. A data object which is none of them, such as the file
+        source a field list could still be made of, is refused here: it is
+        never converted.
+    ImportError
+        If ``data`` is a GRIB message and ``earthkit.data`` cannot be imported
+        to read it. It is the only input which needs the package to be asked
+        for: a field or a field list is in hand with it already loaded.
     ValueError
-        If the fields or variables are not all on the same grid (and
-        ``use_first`` is False), if a field answers no gridspec at all, or if
-        the input holds no grid to return: an empty ``FieldList``, an empty
-        ``Dataset`` or one without any geographic variable.
+        In any of these cases:
+
+        - the fields or variables are not all on the same grid, and
+          ``use_first`` is False;
+        - a field, or a message wrapped into one, answers no gridspec at all;
+        - the ``grid`` of a regular or rotated lat/lon spec of a field
+          contradicts the increments its GRIB message stores, by more than
+          either of them can hold: ecCodes computes the spec from the span and
+          ignores the stored ``i/jDirectionIncrementInDegrees``;
+        - the points of an xarray variable which fall back to the
+          unstructured lat/lon spec hold a NaN or an infinite latitude or
+          longitude;
+        - the input holds no grid to return: an empty ``FieldList``, an
+          empty ``Dataset`` or one without any geographic variable.
 
     See Also
     --------
     grid_object
+
+    Notes
+    -----
+    Three known special cases of the detection:
+
+    - A CF HEALPix variable holding a subset of the cell indices, not the
+      whole sphere, is located by the unstructured fallback: its spec is the
+      latitudes and longitudes of its cell centres, an ``unstructured_ll``
+      grid, because eckit has no HEALPix subset grid -- a HEALPix spec
+      always describes the complete sphere. A full-sphere HEALPix variable
+      answers the HEALPix spec, and the points of a subset are reported
+      exactly.
+    - The ``projection`` entry of a spec is not always a dict: it can be a
+      named eckit projection, a string such as ``"swisslv95"``, the
+      documented eckit form for a projection registered under a name (the
+      dict form ``{"type": "swisslv95"}`` is rejected by eckit).
+    - Unlike :func:`earthkit.geo.grids.xarray.loader.variables`, which reads
+      the whole dataset at once, this function judges every variable by its
+      own references only: a variable which a *later* variable declares
+      auxiliary, for example in its ``coordinates`` attribute, is still
+      treated as a data variable. Nothing past the variable answered for is
+      read then, which is what lets ``use_first`` stop at the first one.
 
     Examples
     --------
@@ -142,8 +234,11 @@ def grid_object(data: Any, use_first: bool = False) -> Grid:
 
     Parameters
     ----------
-    data : earthkit.data.Field or earthkit.data.FieldList or xarray.Dataset or xarray.DataArray
-        The data to inspect, as for :func:`grid_spec`.
+    data : earthkit.data.Field or earthkit.data.FieldList or bytes or io.BytesIO or xarray.Dataset or xarray.DataArray
+        The data to inspect, as for :func:`grid_spec`: a field, a field list, a
+        GRIB message as ``bytes`` or a ``BytesIO``, or an xarray object; never a
+        data object a field list would still be made of, and never a buffer
+        which is no message.
     use_first : bool
         Whether to return the grid of the first field, respectively of the
         first geographic data variable, without reading or checking any of
@@ -158,14 +253,40 @@ def grid_object(data: Any, use_first: bool = False) -> Grid:
     ------
     TypeError
         If ``data`` is of an unsupported type, as for :func:`grid_spec`.
+    ImportError
+        If ``data`` is a GRIB message and ``earthkit.data`` cannot be imported
+        to read it, as for :func:`grid_spec`.
     ValueError
-        If the data holds no single grid, as for :func:`grid_spec`, or if
-        ``eckit.geo.Grid`` cannot be built from its gridspec: the error names
-        the spec and quotes what eckit answered.
+        For every reason :func:`grid_spec` can raise it, and one more:
+
+        - the fields or variables are not all on the same grid, and
+          ``use_first`` is False;
+        - a field, or a message wrapped into one, answers no gridspec at all;
+        - the ``grid`` of a lat/lon spec of a field contradicts the
+          increments its GRIB message stores;
+        - the points of an xarray variable which fall back to the
+          unstructured lat/lon spec hold a NaN or an infinite latitude or
+          longitude;
+        - the input holds no grid to return: an empty ``FieldList``, an
+          empty ``Dataset`` or one without any geographic variable;
+        - ``eckit.geo.Grid`` cannot be built from the gridspec, which a
+          native spec eckit does not know -- a spectral truncation, an
+          unsupported projection -- allows: the error names the spec and
+          quotes what eckit answered.
 
     See Also
     --------
     grid_spec
+
+    Notes
+    -----
+    The gridspec is taken as described in the notes of :func:`grid_spec`,
+    the special cases included: a HEALPix subset is built here from the
+    unstructured points of its cell centres, and a named ``projection``
+    string such as ``"swisslv95"`` is a valid spec entry, which eckit
+    resolves to its registered projection. A spec eckit cannot build at all
+    stays readable as a dict by :func:`grid_spec` and is reported here as
+    the error above.
 
     Examples
     --------
@@ -249,21 +370,30 @@ def _grid_specs(data: Any, use_first: bool) -> List[Tuple[str, Dict[str, Any]]]:
     Parameters
     ----------
     data : Any
-        The data to inspect: an earthkit-data ``Field`` or ``FieldList``, or
-        an xarray ``Dataset`` or ``DataArray``.
+        The data to inspect: an earthkit-data ``Field`` or ``FieldList``, a raw
+        GRIB message as ``bytes`` or ``io.BytesIO``, or an xarray ``Dataset``
+        or ``DataArray``. Nothing else is read: a data object which is none of
+        these, such as the file source a field list could still be made of, is
+        refused here, not converted.
     use_first : bool
         Whether to stop at the first item, leaving the others unread.
 
     Returns
     -------
     List[Tuple[str, dict]]
-        One ``(label, spec)`` pair per field, respectively per geographic
-        data variable, in the order of the data.
+        One ``(label, spec)`` pair per field, respectively per geographic data
+        variable: the single pair of a GRIB message is labelled ``message``,
+        the one of a field which stands alone ``field``, and the ones of a
+        field list ``field[i]``. The labels of more than one item are what an
+        error about the grids disagreeing names them by.
 
     Raises
     ------
     TypeError
         If the type of ``data`` is not supported.
+    ImportError
+        If ``data`` is a GRIB message and ``earthkit.data`` cannot be imported
+        to read it (see :func:`_grib_message_field`).
     ValueError
         If the data holds no item with a grid to report.
     """
@@ -274,9 +404,10 @@ def _grid_specs(data: Any, use_first: bool) -> List[Tuple[str, Dict[str, Any]]]:
         return [("field", _field_grid_spec(data, 0))]
 
     if _is_fieldlist(data):
-        fields = data.to_fieldlist() if hasattr(data, "to_fieldlist") else data
+        # the field list is iterated as it is: its fields are read one by one,
+        # and nothing of them is copied or converted on the way
         items = []
-        for i, field in enumerate(fields):
+        for i, field in enumerate(data):
             items.append((f"field[{i}]", _field_grid_spec(field, i)))
             if use_first:
                 break
@@ -284,9 +415,16 @@ def _grid_specs(data: Any, use_first: bool) -> List[Tuple[str, Dict[str, Any]]]:
             raise ValueError("Cannot determine a grid: the field list is empty.")
         return items
 
+    if _is_grib_message(data):
+        # the message is one item, of no list to number it in: the field it is
+        # wrapped into answers its spec through the very path of a field, the
+        # check of the increments its own message stores included
+        return [("message", _field_grid_spec(_grib_message_field(data), 0))]
+
     raise TypeError(
         f"Cannot determine a grid from an object of type {type(data).__name__}: "
-        "pass an earthkit-data Field or FieldList, or an xarray Dataset or DataArray."
+        "pass an earthkit-data Field or FieldList, a GRIB message as bytes or "
+        "io.BytesIO, or an xarray Dataset or DataArray."
     )
 
 
@@ -312,9 +450,11 @@ def _is_xarray(data: Any) -> bool:
 def _earthkit_data():
     """The loaded ``earthkit.data`` module, or None when it is not loaded.
 
-    ``earthkit.data`` is an optional dependency, never imported by this
-    module: an earthkit-data object can only be in hand when its package is
-    already loaded.
+    ``earthkit.data`` is an optional dependency, never imported at module
+    level by this module: an earthkit-data object can only be in hand when its
+    package is already loaded. A raw GRIB message is no such object, and the
+    one input which can need the package imported, done where the message is
+    read (see :func:`_grib_message_field`) and not here.
     """
     import sys
 
@@ -328,21 +468,76 @@ def _is_field(data: Any) -> bool:
 
 
 def _is_fieldlist(data: Any) -> bool:
-    """Whether ``data`` is an ``earthkit.data.FieldList``, or a field-list-like data object.
+    """Whether ``data`` is an ``earthkit.data.FieldList``.
 
-    The data objects of the current ``earthkit.data`` API (what a GRIB file
-    source returns before it is turned into a field list) answer
-    ``to_fieldlist()``; accepting them keeps the natural input of the readers
-    working too.
+    Only a field list of the ``earthkit.data`` API is one: a data object, such
+    as what a file source returns before it is turned into a field list, is
+    not accepted here and never converted into one -- :func:`_grid_specs`
+    refuses it as an unsupported type.
     """
     ekd = _earthkit_data()
-    if ekd is None:
-        return False
+    return ekd is not None and isinstance(data, ekd.FieldList)
 
-    if isinstance(data, ekd.FieldList):
-        return True
 
-    return hasattr(data, "to_fieldlist") and not isinstance(data, (str, bytes))
+def _is_grib_message(data: Any) -> bool:
+    """Whether ``data`` is a raw GRIB message: ``bytes`` or an ``io.BytesIO``.
+
+    The same two buffers
+    :class:`earthkit.geo.grids._regrid.data.grib.GribMessageDataHandler`
+    matches on, so that what regrid reads as a message is a message here too:
+    any other holder of the same bytes -- a ``bytearray``, a ``memoryview``, a
+    plain ``str`` of them -- is not one, and neither is anything else which is
+    no field, no field list and no xarray object.
+    """
+    from io import BytesIO
+
+    return isinstance(data, (bytes, BytesIO))
+
+
+def _grib_message_field(message: Any) -> Any:
+    """The earthkit-data field a raw GRIB message is read as.
+
+    The wrapping which
+    :meth:`earthkit.geo.grids._regrid.data.grib.GribMessageDataHandler.regrid`
+    does for such an input when its backend has no ``regrid_grib``: nothing is
+    made of the buffer here but the handle ecCodes reads a field out of, and a
+    buffer of more than one message is the first of them.
+
+    Parameters
+    ----------
+    message : bytes or io.BytesIO
+        The message to wrap. A ``BytesIO`` is taken whole, wherever its read
+        position is.
+
+    Returns
+    -------
+    earthkit.data.Field
+        A field of the message, which :func:`_field_grid_spec` reads as the
+        field of a field list: its spec and its metadata come from ecCodes,
+        over no values of the message.
+
+    Raises
+    ------
+    ImportError
+        If ``earthkit.data`` cannot be imported: it is not an import this
+        module makes at module level, and a message, unlike a field, cannot
+        say that the package which reads it is already there.
+    """
+    from io import BytesIO
+
+    if isinstance(message, BytesIO):
+        message = message.getvalue()
+
+    try:
+        from earthkit.data.field.grib.create import create_grib_field_from_message
+    except ImportError as e:
+        raise ImportError(
+            "Cannot determine a grid from a GRIB message: grid_spec() and grid_object() need "
+            "earthkit-data to read one. Install earthkit-data, or pass the field the message "
+            "is made of."
+        ) from e
+
+    return create_grib_field_from_message(message)
 
 
 def _field_grid_spec(field: Any, index: int) -> Dict[str, Any]:
@@ -368,7 +563,8 @@ def _field_grid_spec(field: Any, index: int) -> Dict[str, Any]:
     Raises
     ------
     ValueError
-        If the field answers no gridspec at all.
+        If the field answers no gridspec at all, or one which contradicts the
+        increments its message stores (see :func:`_check_grib_increments`).
     """
     spec = None
     try:
@@ -392,7 +588,172 @@ def _field_grid_spec(field: Any, index: int) -> Dict[str, Any]:
             "no grid spec. For a GRIB field that is the ecCodes 'gridSpec' key of its message."
         )
 
+    _check_grib_increments(field, spec, index)
+
     return spec
+
+
+def _check_grib_increments(field: Any, spec: Dict[str, Any], index: int) -> None:
+    """Refuse a lat/lon gridspec whose increments contradict the ones the message stores.
+
+    ecCodes computes the ``grid`` pair of a regular or rotated lat/lon gridspec
+    from the area of the message and its number of points, and never looks at the
+    increments it stores: a message which contradicts itself answers a spec of
+    the increments its span implies and silently loses the ones it carries. Its
+    own check, ``Ni*Nj`` against the point count, is why a wrongly encoded
+    Gaussian grid answers no spec at all; without this one the two kinds of wrong
+    encoding are treated differently, one refused and the other taken for a grid
+    no field of the same message sits on.
+
+    Nothing is checked where the message gives its increments no chance to
+    contradict a spec: a spec whose ``grid`` is no pair of numbers, an increment
+    it does not store, declares not given or answers as a missing value -- a
+    Gaussian grid has no longitude increment of its own, and a GRIB1 subarea need
+    not give its latitude one -- and an axis of a single point, for which ecCodes
+    writes the increment of the spec as 0 whatever the message holds. What the two
+    may be apart and still be one increment is the greater of a relative
+    tolerance and a couple of steps of the lattice the message encodes its angles
+    on (see :func:`_angle_step`): a grid of 1/12 of a degree is a
+    ``0.0833333333333333`` spec over a ``0.083`` GRIB1 increment, and no
+    contradiction is ever that small.
+
+    Parameters
+    ----------
+    field : earthkit.data.Field
+        The field whose spec is checked. Only its metadata is read.
+    spec : dict
+        The gridspec the field answered.
+    index : int
+        Position of ``field`` in its field list, used in the message.
+
+    Raises
+    ------
+    ValueError
+        If the increment of the spec and the one the message stores are not one
+        and the same increment, apart from what either of them can hold.
+    """
+    grid = _grid_increments(spec)
+    if grid is None:
+        return
+
+    counts = (_metadata_number(field, "Ni"), _metadata_number(field, "Nj"))
+    step = _angle_step(field)
+
+    axes = zip(_GRIB_INCREMENT_AXES, _GRIB_INCREMENT_KEYS, grid, counts)
+    for axis, (increment_key, given_key), spec_value, points in axes:
+        if points is None or points < 2:
+            # one point spans no increment: the spec of such an axis says 0, and
+            # no value the message holds for it can be checked against that
+            continue
+
+        stored = _stored_increment(field, increment_key, given_key)
+        if stored is None:
+            continue
+
+        if _increments_agree(spec_value, stored, step):
+            continue
+
+        raise ValueError(
+            f"Cannot determine a grid from field[{index}] (gridType {_metadata(field, 'gridType')!r}): its "
+            f"grid spec and its message contradict one another in the {axis} direction, the spec of "
+            f"{spec_value} degrees against the {stored} degrees {increment_key} stores."
+        )
+
+
+def _angle_step(field: Any) -> float:
+    """The step of the lattice a message encodes its angles on, in degrees.
+
+    A GRIB angle is a whole number of the parts ``angleSubdivisions`` cuts a
+    degree into, which is why the same grid means something different in each
+    edition: the 1/12 of a degree the span of a GRIB1 grid implies is stored as
+    ``0.083`` -- a thousandth of a degree is as fine as its angles get -- while a
+    GRIB2 message holds ``0.083333``. Comparing a spec increment with such a
+    stored one without asking the message how finely it can speak is what takes a
+    valid grid for a wrongly encoded one, so the step comes from its own key.
+    """
+    subdivisions = _metadata_number(field, "angleSubdivisions")
+    if subdivisions is None or subdivisions <= 0:
+        return 1.0 / _GRIB_ANGLE_SUBDIVISIONS
+    return min(1.0 / subdivisions, _GRIB_INCREMENT_MAX_STEP)
+
+
+def _increments_agree(spec_value: float, stored: float, step: float) -> bool:
+    """Whether the increment of a spec and the one its message stores are one increment.
+
+    The two are allowed the greater of a relative tolerance -- the spec holds a
+    float computed from the span of the grid, the message a value put on the
+    lattice it encodes angles on -- and a couple of steps of that lattice, which
+    is what the rounding of a coarse message costs (see
+    :func:`_angle_step` and :data:`_GRIB_INCREMENT_STEPS`).
+    """
+    return math.isclose(spec_value, stored, rel_tol=_GRIB_INCREMENT_RTOL, abs_tol=_GRIB_INCREMENT_STEPS * step)
+
+
+def _grid_increments(spec: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    """The ``grid`` of a gridspec as a pair of increments, or None when it is no such pair.
+
+    A regular or a rotated lat/lon grid spells its increments as the longitude
+    and the latitude one, in degrees, in that order; a Gaussian or spectral grid
+    names its truncation, a projection gives its steps in metres and an
+    unstructured grid spells no grid at all, so none of those has a GRIB
+    increment to agree with.
+    """
+    grid = spec.get("grid")
+    if not isinstance(grid, (list, tuple)) or len(grid) != 2:
+        return None
+    try:
+        return (float(grid[0]), float(grid[1]))
+    except (TypeError, ValueError):
+        return None
+
+
+def _stored_increment(field: Any, increment_key: str, given_key: str) -> Optional[float]:
+    """The increment a message stores along one axis, or None when it gives none to compare.
+
+    None when the flag of the axis says its increment is not given -- which is
+    what its ``Given`` key answers, and, for a template which holds no such key,
+    what resolution and component flags of 0 say of both axes at once, as the
+    ``i`` and the ``j`` bit of that mask are set with the increments -- and when
+    the increment itself is answered as nothing. What is not written down
+    contradicts no spec.
+    """
+    given = _metadata_number(field, given_key)
+    if given == 0:
+        return None
+    if given is None and _metadata_number(field, "resolutionAndComponentFlags") == 0:
+        return None
+    return _metadata_number(field, increment_key)
+
+
+def _metadata(field: Any, key: str) -> Any:
+    """The value of a metadata key of a field, or None when it answers none.
+
+    A key the message does not hold, a value ecCodes cannot compute and an object
+    which is no field at all all answer the same None: what a field cannot say is
+    never checked against, as for a key :func:`earthkit.geo.grids.xarray.grib_keys.grib_value`
+    reads from the attributes of a variable.
+    """
+    try:
+        return field.metadata(key)
+    except Exception:
+        return None
+
+
+def _metadata_number(field: Any, key: str) -> Optional[float]:
+    """The value of a metadata key of a field as a finite number, or None when it is no number.
+
+    A missing value -- what ecCodes answers for a GRIB entry which is not set --,
+    an infinity, a NaN and a string say nothing, and are as unread as a key the
+    message never held.
+    """
+    value = _metadata(field, key)
+    if value is None or isinstance(value, (str, bytes, bool)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _as_spec_dict(spec: Any) -> Optional[Dict[str, Any]]:
@@ -518,6 +879,13 @@ def _variable_grid_spec(ds: Any, name: Any) -> Optional[Dict[str, Any]]:
         coordinates and no grid mapping which numbers its points, or another
         variable of its selection naming it the bounds or the mapping which
         describes that one.
+
+    Raises
+    ------
+    ValueError
+        If the variable is on no grid and its points are not all coordinates,
+        a non-finite latitude or longitude of the unstructured fallback (see
+        :func:`_check_finite_points`).
     """
     from .xarray.guesser import DefaultCoordinateGuesser
     from .xarray.patch import patch_dataset
@@ -569,7 +937,7 @@ def _variable_grid_spec(ds: Any, name: Any) -> Optional[Dict[str, Any]]:
     if accessor_spec is not None:
         return accessor_spec
 
-    return _xr_grid_spec(xr_grid)
+    return _xr_grid_spec(xr_grid, name)
 
 
 def _accessor_grid_spec(variable: Any) -> Optional[Dict[str, Any]]:
@@ -589,23 +957,34 @@ def _accessor_grid_spec(variable: Any) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _xr_grid_spec(xr_grid: Any) -> Optional[Dict[str, Any]]:
+def _xr_grid_spec(xr_grid: Any, name: Any) -> Optional[Dict[str, Any]]:
     """The gridspec of an ``XarrayGrid``, without building an eckit grid from it.
 
     What :func:`earthkit.geo.grids.xarray.loader.grid_from_xr_grid` turns into
     a grid, as a plain dict: the spec the grid detected from the data
     describes, or, when no grid fits the points, the latitudes and longitudes
-    themselves as an unstructured spec.
+    themselves as an unstructured spec. Only such a fallback is checked: a grid
+    which answers a spec of its own describes points this module neither reads
+    nor judges.
 
     Parameters
     ----------
     xr_grid : XarrayGrid
         The grid detected for a variable.
+    name : Hashable
+        The name of the variable those points are the data of, used in the
+        message which refuses them.
 
     Returns
     -------
     dict or None
         The spec, or None when the grid answers neither a spec nor points.
+
+    Raises
+    ------
+    ValueError
+        If no grid fits the points and some of them are no coordinate (see
+        :func:`_check_finite_points`).
     """
     spec = _as_spec_dict(xr_grid.grid_spec)
     if spec is not None:
@@ -622,7 +1001,72 @@ def _xr_grid_spec(xr_grid: Any) -> Optional[Dict[str, Any]]:
 
     import numpy as np
 
+    _check_finite_points(name, lat, lon)
+
     return {"latitudes": np.asarray(lat).tolist(), "longitudes": np.asarray(lon).tolist()}
+
+
+def _check_finite_points(name: Any, lat: Any, lon: Any) -> None:
+    """Refuse a list of points of which some are no coordinates.
+
+    The unstructured spec of a variable is the list of its own points: one entry
+    beside each value of the data, so nothing can be dropped from it and nothing
+    is left to say where a point is not. A latitude or a longitude which is a NaN
+    or an infinity is therefore no point of a grid at all -- and yet eckit builds
+    one out of such a list without a word, handing the missing value back as the
+    coordinate of the data point beside it. A spec kept through that says nothing
+    about where those values sit, and no consumer of the grid can tell. The
+    off-disk pixels of a projected grid are one such case -- they are how a
+    projection no regular spec fits comes to answer nothing but these points --
+    and scattered points whose coordinates are missing reach it the same way.
+
+    Parameters
+    ----------
+    name : Hashable
+        The name of the variable the points are the data of, used in the message.
+    lat : Any
+        The latitudes of the points, in degrees, as the grid answers them.
+    lon : Any
+        The longitudes of the points, in degrees.
+
+    Raises
+    ------
+    ValueError
+        If a point has a non-finite latitude or longitude, each such point
+        counted once. Nothing is checked when the two lists are no arrays of
+        numbers to count in, or do not hold one point each: a spec of them is
+        refused by the grid built from it, as it always was.
+    """
+    import numpy as np
+
+    try:
+        latitudes = np.asarray(lat, dtype=np.float64).ravel()
+        longitudes = np.asarray(lon, dtype=np.float64).ravel()
+    except (TypeError, ValueError) as e:
+        LOG.debug("the points of variable %r are no numbers to count in: %s", name, e)
+        return
+
+    if latitudes.size != longitudes.size:
+        # two lists which do not number one point each are no points to judge:
+        # nothing here can say which value of the data either of them stands beside
+        LOG.debug(
+            "the points of variable %r do not pair: %s latitudes against %s longitudes",
+            name,
+            latitudes.size,
+            longitudes.size,
+        )
+        return
+
+    bad = int(np.count_nonzero(~np.isfinite(latitudes) | ~np.isfinite(longitudes)))
+    if not bad:
+        return
+
+    raise ValueError(
+        f"Cannot determine a grid from variable {name!r}: a non-finite latitude or longitude at "
+        f"{bad} of its {latitudes.size} points. No structured grid was detected, and an unstructured "
+        "gridspec needs a finite latitude and longitude for every point. Possible causes are, for "
+        "example, projected points outside the Earth's disk or missing coordinate values."
+    )
 
 
 def _variable_dataset(ds: Any, name: Any) -> Any:
