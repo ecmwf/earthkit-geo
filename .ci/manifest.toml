@@ -1,12 +1,4 @@
-# An island for now: eckit, mir, and earthkit-data come from PyPI.
-[[deps]]
-build-type-input = "python-build-type"
-compiler-inputs = []
-package = "multiurl"
-python-version-input = "python-version"
-ref = "develop"
-repo = "ecmwf/multiurl"
-
+# An island for now: multiurl, eckit, mir, and earthkit-data come from PyPI.
 [[deps]]
 build-type-input = "python-build-type"
 compiler-inputs = []
