@@ -56,6 +56,22 @@ GEOS_CF = {
 }
 GEOS_HEIGHT = GEOS_CF["perspective_point_height"]
 
+# the geostationary mapping of the MSG SEVIRI sample: the full disk over 0
+# degrees, on its own reference ellipsoid, with a "units" attribute which is
+# no unit at all and the sweep of its angles along the y axis
+SEVIRI_CF = {
+    "grid_mapping_name": "geostationary",
+    "latitude_of_projection_origin": 0.0,
+    "longitude_of_projection_origin": 0.0,
+    "perspective_point_height": 35785831.0,
+    "sweep_angle_axis": "y",
+    "semi_major_axis": 6378169.0,
+    "semi_minor_axis": 6356583.8,
+    "false_easting": 0.0,
+    "false_northing": 0.0,
+    "units": "None",
+}
+
 # a polar stereographic mapping spelled the modern way only: CF 1.9 moved the
 # meridian through the pole to longitude_of_projection_origin, while pyproj
 # still reads just the deprecated straight_vertical_longitude_from_pole -- the
@@ -167,10 +183,17 @@ def _metres_attrs(axis):
 #       from its axes and mapping, the file holding no usable lat/lon field of
 #       its own to compare with (either no field at all, or one filled with the
 #       netCDF default fill, whose points are then computed from x/y instead)
+#   "geos" — a regular_xy gridspec on the disc of a geostationary instrument:
+#       the points are computed from the two 1D axes of the file, and the square
+#       a full scan is written as reaches past the limb, so its corners are NaN
+#       in the grid's latlons while the eckit grid, which cannot hold a gap,
+#       answers them with points of its own making; the spec is checked against,
+#       and agrees with, the points on the disc (see _GEOS_MATCH_ATOL)
 #   "ll" — a regular lat/lon grid, geographic or rotated, as it always was
 #   "fallback" — no gridspec: the grid keeps its unstructured points
 XY = "xy"
 SPEC = "spec"
+GEOS = "geos"
 LL = "ll"
 FALLBACK = "fallback"
 
@@ -206,13 +229,17 @@ PROJECTED_FILES = [
     # its lat/lon field is the netCDF default fill: the points are the ones the
     # grid mapping computes from the file's x and y axes, a 3 x 4 mesh of them
     ("gdal_expanded_form_of_grid_mapping.nc", SPEC, (3, 4), None),
-    ("gdal_geos_microradian.nc", FALLBACK, (121,), None),
-    ("gdal_geos_rad.nc", FALLBACK, (121,), None),
+    ("gdal_geos_microradian.nc", GEOS, (11, 11), None),
+    ("gdal_geos_rad.nc", GEOS, (11, 11), None),
     ("gdal_MODIS_ARRAY.nc", SPEC, (4, 4), None),
     ("gdal_polar_stero_variant_a.nc", SPEC, (2, 2), None),
     ("gdal_polar_stero_variant_b.nc", SPEC, (2, 2), None),
     ("ice_lambert_azimuthal_nh.nc", XY, (432, 432), ("lat", "lon")),
     ("ice_lambert_azimuthal_sh.nc", XY, (432, 432), ("lat", "lon")),
+    # the MSG SEVIRI full disk: a quarter of its 3712 x 3712 points sit off
+    # the disc its mapping sees, NaN in the grid's own latlons, and the rest
+    # detect the regular_xy grid
+    ("MSG3-SEVI-MSG15-0100.nc", GEOS, (3712, 3712), None),
 ]
 
 # the HEALPix samples name a HEALPix grid, not a projection plane: they are
@@ -261,7 +288,7 @@ def test_xarray_grid_cf_projected_files(name, expected, shape, latlon_names):
         for v in variables:
             spec = v.xr_grid.grid_spec
 
-            if expected in (XY, SPEC):
+            if expected in (XY, SPEC, GEOS):
                 assert isinstance(spec, dict)
                 assert spec["type"] == "regular_xy"
                 assert spec["projection"]["type"] == "proj"
@@ -307,6 +334,15 @@ def test_xarray_grid_cf_projected_files(name, expected, shape, latlon_names):
                 assert present.all()
                 _assert_close_latlons(lat, lon, ek_lat, ek_lon)
 
+            elif expected == GEOS:
+                # the spec reproduces, within the tolerance the limb leaves
+                # (_GEOS_MATCH_ATOL), every point the disc holds; the off-disc
+                # NaN are outside the comparison, where the eckit grid answers
+                # a finite point of its own making
+                assert not present.all()
+                assert np.isfinite(ek_lat[~present]).all() and np.isfinite(ek_lon[~present]).all()
+                _assert_close_latlons(lat[present], lon[present], ek_lat[present], ek_lon[present], atol=5e-3)
+
 
 # the geostationary GDAL samples, per file: how many of their points fall off the
 # disk the perspective point height sees, and the box the points it does see make
@@ -329,14 +365,21 @@ def test_xarray_grid_geos_off_disk_points_are_nan(name, n_points, missing, north
     # a geostationary instrument sees a disk, and these samples scan a square
     # wider than it: past the limb the projection computes no point, and the grid
     # answers with NaN. The infinity pyproj returns, and the box of infinities it
-    # turns the bounding box into, are nothing any grid means anything by
+    # turns the bounding box into, are nothing any grid means anything by. The
+    # gridspec these files are detected with holds that disc — but the eckit grid
+    # built from it can keep no gap: where the disc has no point it answers a
+    # finite one of its own making (e.g. (-90, 0)), while the grid's own latlons
+    # keep NaN there
     path = get_test_data(name, subfolder="xr")
 
     with xr.open_dataset(path) as ds:
         (v,) = get_variables(ds)
 
-        assert v.xr_grid.grid_spec is None
-        assert v.ek_grid.type == "unstructured_ll"
+        assert v.xr_grid.grid_spec is not None
+        assert v.xr_grid.grid_spec["type"] == "regular_xy"
+        assert v.xr_grid.grid_type == "regular_xy"
+        assert v.ek_grid.type == "regular_xy"
+        assert v.ek_grid.shape == (11, 11)
 
         lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
 
@@ -351,6 +394,13 @@ def test_xarray_grid_geos_off_disk_points_are_nan(name, n_points, missing, north
         present = ~np.isnan(lat)
         assert np.all(np.abs(lat[present]) <= 90.0)
         assert np.all(np.abs(lon[present]) <= 180.0)
+
+        # the eckit grid of the spec agrees with the disc point for point, and
+        # answers a finite coordinate of its own making wherever the disc has
+        # none: a regular_xy grid cannot say "no point here"
+        ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+        assert np.isfinite(ek_lat[~present]).all() and np.isfinite(ek_lon[~present]).all()
+        _assert_close_latlons(lat[present], lon[present], ek_lat[present], ek_lon[present], atol=5e-3)
 
         # the box of the disk, and of the disk alone: a NaN bounds nothing
         assert v.xr_grid.bbox == pytest.approx((north, south, east, west), abs=1e-5)
@@ -1256,8 +1306,10 @@ def test_xarray_grid_missing_grid_mapping_is_reported_once():
 
 def test_xarray_grid_geostationary_past_the_limb_falls_back():
     # angles wider than the disk a perspective point height can see: pyproj
-    # computes no points for the outer ones, no gridspec can reproduce them and
-    # the grid keeps its unstructured points -- detecting it must not raise
+    # computes no points for the outer ones, and here they are the majority —
+    # a minority of on-disk points cannot vouch for the whole grid, so no
+    # gridspec is claimed and the grid keeps its unstructured points (see
+    # _grid_spec_matches); detecting it must not raise
     angles = (np.arange(11) - 5) * 0.04
 
     ds = _axes_dataset(
@@ -1297,6 +1349,123 @@ def test_xarray_grid_geostationary_past_the_limb_falls_back():
     assert east == pytest.approx(lon[present].max())
     assert west == pytest.approx(lon[present].min())
     assert np.isfinite([north, south, east, west]).all()
+
+
+def test_xarray_grid_geostationary_full_disk_with_off_disk_corners_is_detected():
+    # the shape of the MSG SEVIRI sample, small and synthetic: regular 1D x/y
+    # axes in the metres of the plane over the full disk, no lat/lon field, and
+    # a scan square whose corners reach past the limb. The points the disk holds
+    # are the majority and detect the regular_xy grid; the corners stay NaN in
+    # the grid's own latlons — the eckit grid can keep no gap and answers made-up
+    # finite points there, so the spec is only vouched for by the points on disk
+    step = (5568748.230366492 + 5565747.827225131) / 10
+    x = -5568748.230366492 + step * np.arange(11)
+    y = 5568748.230366492 - step * np.arange(11)
+
+    ds = _axes_dataset(x, y, _metres_attrs("x"), _metres_attrs("y"), {"crs": SEVIRI_CF}, "crs")
+    (v,) = get_variables(ds)
+
+    spec = v.xr_grid.grid_spec
+    assert spec["type"] == "regular_xy"
+    assert spec["x"] == pytest.approx([x[0], x[-1], step])
+    assert spec["y"] == pytest.approx([y[0], y[-1], -step])
+    assert spec["projection"]["type"] == "proj"
+    assert "+proj=geos" in spec["projection"]["source"]
+    assert v.xr_grid.grid_type == "regular_xy"
+    assert v.ek_grid.type == "regular_xy"
+    assert v.ek_grid.shape == (11, 11)
+
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+
+    # the corners of the square are off the disk and no coordinates, the centre
+    # is on it, and a point is never half missing
+    corners = [0, 10, 110, 120]
+    centre = 5 * 11 + 5
+    assert np.isnan(lat[corners]).all() and np.isnan(lon[corners]).all()
+    assert np.isfinite(lat[centre]) and np.isfinite(lon[centre])
+    present = ~np.isnan(lat)
+    assert np.array_equal(present, ~np.isnan(lon))
+    assert int(present.sum()) * 2 > lat.size
+
+    # the eckit grid of the spec agrees with the disk within the limb tolerance
+    # and invents its finite points only where the disk has none
+    ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+    assert np.isfinite(ek_lat[~present]).all() and np.isfinite(ek_lon[~present]).all()
+    _assert_close_latlons(lat[present], lon[present], ek_lat[present], ek_lon[present], atol=5e-3)
+
+
+def test_grid_spec_matches_geos_mask_accepts_the_disk_and_rejects_a_wrong_mapping():
+    # the masked point check itself: with allow_missing the NaN the limb leaves
+    # take no part, and a spec whose on-disk points agree passes — but it must
+    # still be the projection of the data: a perspective point height off by 1%
+    # moves them by a tenth of a degree, which no tolerance of the fitted axes
+    # lets through. Without allow_missing, the answer every non-geostationary
+    # caller gets, the same NaN still veto the very same spec
+    from pyproj import CRS
+
+    from earthkit.geo.grids.xarray.grid import _GEOS_MATCH_ATOL, _grid_spec_matches
+    from earthkit.geo.grids.xarray.grid_spec import regular_xy_grid_spec
+
+    x = -4500000.0 + 900000.0 * np.arange(11)
+    y = x[::-1]
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_cf(GEOS_CF), x, y)
+    off = ~np.isfinite(ref_lat) | ~np.isfinite(ref_lon)
+    assert off.any() and int(off.sum()) * 2 < ref_lat.size
+    lat = np.where(off, np.nan, ref_lat)
+    lon = np.where(off, np.nan, ref_lon)
+
+    spec = regular_xy_grid_spec(x, y, proj_projection(GEOS_CF))
+    assert spec is not None
+    shape = (len(y), len(x))
+
+    assert _grid_spec_matches(spec, shape, lat, lon, allow_missing=True, atol=_GEOS_MATCH_ATOL)
+
+    # the strict check, as every non-geostationary caller runs it, never passes
+    # on a NaN — the missing points veto a spec which would otherwise agree
+    assert not _grid_spec_matches(spec, shape, lat, lon)
+
+    # and a wrong geostationary mapping is rejected by the masked check itself
+    wrong = proj_projection(dict(GEOS_CF, perspective_point_height=1.01 * GEOS_HEIGHT))
+    bad_spec = regular_xy_grid_spec(x, y, wrong)
+    assert not _grid_spec_matches(bad_spec, shape, lat, lon, allow_missing=True, atol=_GEOS_MATCH_ATOL)
+
+
+def test_grid_spec_matches_geos_mask_rejects_a_minority_of_on_disk_points():
+    # the mask must vouch for the grid at at least half of all the points: the
+    # limb test's angles hold a spec true to the mapping at their on-disk points
+    # and still cannot be taken for the grid, because the majority of them sits
+    # past the limb (which is why the same dataset falls back in
+    # test_xarray_grid_geostationary_past_the_limb_falls_back)
+    from pyproj import CRS
+
+    from earthkit.geo.grids.xarray.grid import _GEOS_MATCH_ATOL, _grid_spec_matches
+    from earthkit.geo.grids.xarray.grid_spec import regular_xy_grid_spec
+
+    a = (np.arange(11) - 5) * 0.04 * GEOS_HEIGHT
+
+    ref_lat, ref_lon = _plane_latlons(CRS.from_cf(GEOS_CF), a, a[::-1])
+    off = ~np.isfinite(ref_lat) | ~np.isfinite(ref_lon)
+    assert int(off.sum()) * 2 > ref_lat.size  # a minority on the disk
+    lat = np.where(off, np.nan, ref_lat)
+    lon = np.where(off, np.nan, ref_lon)
+
+    spec = regular_xy_grid_spec(a, a[::-1], proj_projection(GEOS_CF))
+    shape = (len(a), len(a))
+
+    # the points on the disk do agree with the spec, point for point — it is
+    # the minority mask alone which refuses them
+    from eckit.geo import Grid
+
+    ek_lat, ek_lon = (np.asarray(v, dtype=np.float64).reshape(-1) for v in Grid(spec).to_latlons())
+    on = ~off
+    assert np.max(np.abs(ek_lat[on] - lat[on])) <= _GEOS_MATCH_ATOL
+    dlon = np.max(np.abs((ek_lon[on] - lon[on] + 180.0) % 360.0 - 180.0))
+    assert dlon <= _GEOS_MATCH_ATOL
+
+    # and the check still fails: fewer than half of all the points vouch for
+    # the grid
+    assert not _grid_spec_matches(spec, shape, lat, lon, allow_missing=True, atol=_GEOS_MATCH_ATOL)
 
 
 NETCDF_DEFAULT_FILL = 9.969209968386869e36

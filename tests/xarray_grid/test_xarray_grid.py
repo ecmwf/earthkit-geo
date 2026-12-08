@@ -2525,3 +2525,72 @@ def test_xarray_grid_covjson_points():
     assert lon.shape == (points_num,)
     assert np.allclose(lat, ds["latitude"].values.flatten())
     assert np.allclose(lon, ds["longitude"].values.flatten())
+
+
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(600)
+def test_xarray_grid_msg_seviri_full_disk_is_detected():
+    # the full-disc sample of MSG SEVIRI: its two 1D axes in the metres of a
+    # geostationary plane, its grid mapping and no lat/lon field — and a scan
+    # square whose corners reach past the limb, a quarter of its points. Those
+    # corners stay NaN in the grid's own latlons; the regular_xy grid detected
+    # from the points on the disc answers them with coordinates of its own
+    # making, which is all a regular_xy grid can do where the instrument sees
+    # nothing
+    path = get_test_data("MSG3-SEVI-MSG15-0100.nc", subfolder="xr")
+    ds = xr.open_dataset(path)
+
+    variables = get_variables(ds)
+    assert len(variables) == 1
+    v = variables[0]
+    assert v.name == "VIS006"
+
+    assert v.xr_grid.grid_type == "regular_xy"
+    assert v.ek_grid.type == "regular_xy"
+    assert v.ek_grid.shape == (3712, 3712)
+    assert list(v.geo_dims) == ["y", "x"]
+
+    # the ranges fitted to the file's own axes, [start, stop, step], the y
+    # descending as the axis does, under the geostationary projection of the
+    # mapping: off the exact endpoints by the centimetres of a float fit
+    spec = v.xr_grid.grid_spec
+    assert spec["type"] == "regular_xy"
+    assert spec["x"] == pytest.approx([-5568748.230366492, 5565747.827225131, 3000.403141361257], abs=0.5)
+    assert spec["y"] == pytest.approx([5568748.230366492, -5565747.827225131, -3000.403141361257], abs=0.5)
+    assert spec["projection"]["type"] == "proj"
+    assert "+proj=geos" in spec["projection"]["source"]
+
+    lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
+    assert lat.size == 3712 * 3712
+    assert int(np.isnan(lat).sum()) == 3498123
+    assert int(np.isnan(lon).sum()) == 3498123
+
+    # the points the projection computes for the file's own axes, held by nothing
+    # in the file and computed here independently of the grid
+    from pyproj import CRS, Transformer
+
+    x = np.asarray(ds["x"].values, dtype=np.float64)
+    y = np.asarray(ds["y"].values, dtype=np.float64)
+    xv, yv = np.meshgrid(x, y)
+    transformer = Transformer.from_crs(CRS.from_cf(dict(ds["geostationary"].attrs)), "EPSG:4326", always_xy=True)
+    ref_lon, ref_lat = (np.asarray(a, dtype=np.float64).reshape(-1) for a in transformer.transform(xv, yv))
+
+    ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.ek_grid.to_latlons())
+
+    on = np.isfinite(ref_lat) & np.isfinite(ref_lon)
+    assert int(on.sum()) == 3712 * 3712 - 3498123
+
+    # the eckit grid reproduces the disc, in the same (row major, x fastest)
+    # point order, within the tolerance the limb leaves a fitted axis
+    # (_GEOS_MATCH_ATOL: the degrees per metre diverge at the edge of the disc)
+    assert np.max(np.abs(ek_lat[on] - ref_lat[on])) <= 5e-3
+    dlon = np.max(np.abs((ek_lon[on] - ref_lon[on] + 180.0) % 360.0 - 180.0))
+    assert dlon <= 5e-3
+
+    # and off the disc the eckit grid makes up finite coordinates (the first
+    # corner of the scan answers (-90, 0)), while the latlons of the grid keep
+    # the NaN: no point of the data is invented, none is silently placed either
+    assert np.isfinite(ek_lat[~on]).all() and np.isfinite(ek_lon[~on]).all()
+    assert np.isnan(lat[~on]).all() and np.isnan(lon[~on]).all()
+    assert np.max(np.abs(ek_lat[on] - lat[on])) <= 5e-3

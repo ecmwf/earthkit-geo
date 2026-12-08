@@ -36,11 +36,14 @@ xr = pytest.importorskip("xarray")
 # whichever way the data is read, and are here because "the same as the dataset" is
 # only worth proving once the selection has something to lose.
 #
-# The type None is no gridspec at all: the two geostationary samples scan angles
-# wider than the disk their perspective point height sees, so no grid describes them
-# and the detection keeps the unstructured points of the file. That answer is here to
-# be matched by the selections, not to be improved: a selection raising on what the
-# dataset answers without a word is the bug this test is about.
+# The two geostationary samples scan angles wider than the disk their
+# perspective point height sees: they are detected as regular_xy grids on the
+# points the disk holds, the off-disk ones staying NaN in the grid's latlons —
+# the eckit grid cannot keep a gap and answers made-up finite points there.
+# None is no gridspec at all, the answer no sample of the list gives today;
+# these answers are here to be matched by the selections, not to be improved:
+# a selection raising on what the dataset answers without a word is the bug
+# this test is about.
 SAMPLES = [
     ("cf_lambert_conformal_conic_2sp.nc", "regular_xy", ("y", "x")),
     ("cf_lambert_cylindrical_equal_area.nc", "regular_xy", ("y", "x")),
@@ -68,8 +71,8 @@ SAMPLES = [
     ("gdal_polar_stero_variant_a.nc", "regular_xy", ("y", "x")),
     ("gdal_polar_stero_variant_b.nc", "regular_xy", ("y", "x")),
     ("polar_stereo_north_amsr2.nc", "regular_xy", ("y", "x")),
-    ("gdal_geos_microradian.nc", None, ("y", "x")),
-    ("gdal_geos_rad.nc", None, ("y", "x")),
+    ("gdal_geos_microradian.nc", "regular_xy", ("y", "x")),
+    ("gdal_geos_rad.nc", "regular_xy", ("y", "x")),
     ("cf_latitude_longitude.nc", "regular_ll", ("latitude", "longitude")),
     ("lai_subarea_latlon_1_per_30_jminus.nc", "regular_ll", ("lat", "lon")),
 ]
