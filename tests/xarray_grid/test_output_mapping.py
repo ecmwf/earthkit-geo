@@ -13,6 +13,12 @@ target reports, is detected as the same grid again.
 
 The target grids are the specs an eckit backend hands to the builder: the
 normalised, typed form of what a user asks for.
+
+A reduced Gaussian target is described differently: its CF encoding writes the
+mapping and the ``pl`` table as data variables of the output dataset, and the
+mapping carries the grid's ``gaussian_number`` beside its subtype — the entry
+which lets a variable selected from the output, which has left the table
+behind, still say which grid it sits on (see the class at the end).
 """
 
 import warnings
@@ -23,10 +29,13 @@ import pytest
 xarray = pytest.importorskip("xarray")
 
 from earthkit.geo.grids._regrid.data.utils import create_grid_object  # noqa: E402
-from earthkit.geo.grids.xarray import variables  # noqa: E402
+from earthkit.geo.grids.xarray import promote_grid_mappings, variables  # noqa: E402
 from earthkit.geo.grids.xarray.output import (  # noqa: E402
     CF_HEALPIX_INDEX_NAME,
     CF_HEALPIX_MAPPING_NAME,
+    CF_LATITUDE_DIM,
+    CF_MAPPING_NAME,
+    CF_PL_NAME,
     CF_PROJECTION_X_NAME,
     CF_PROJECTION_Y_NAME,
     CF_ROTATED_LATITUDE_NAME,
@@ -36,6 +45,7 @@ from earthkit.geo.grids.xarray.output import (  # noqa: E402
     XarrayOutputGeographyBuilder,
     cf_target_clash,
 )
+from earthkit.geo.utils.testing import NO_MIR  # noqa: E402
 
 # a rotated grid scanned north to south: 31 rotated latitudes from 60 to 30,
 # 21 rotated longitudes from -10 to 10, about a north pole at (40, 130)
@@ -420,6 +430,72 @@ class TestRoundTrip:
         obj = _written(builder)
         grid = _detected_spec(obj)
         assert _same_points(grid.grid_spec, builder.grid.spec)
+
+
+# ---------------------------------------------------------------------------
+# the CF mapping of a reduced Gaussian target names its resolution too
+# ---------------------------------------------------------------------------
+
+# the plain reduced Gaussian targets the CF encoding writes: the spec to build
+# the grid, its CF subtype and the gaussian_number the mapping carries — N of
+# the O<N>/N<N> grid, the lines of one hemisphere of its table
+CF_REDUCED_GG = [
+    pytest.param({"grid": "O32"}, "octahedral", 32, id="O32"),
+    pytest.param({"grid": "N16"}, "normal", 16, id="N16"),
+    pytest.param({"grid": "O48", "area": [60, -10, 30, 40]}, "octahedral", 48, id="O48-area"),
+]
+
+
+class TestCFReducedGaussian:
+    """The ``gaussian_number`` written into the CF mapping of a reduced Gaussian target."""
+
+    @pytest.mark.parametrize("spec,subtype,number", CF_REDUCED_GG)
+    def test_mapping_carries_the_gaussian_number(self, spec, subtype, number):
+        builder = XarrayOutputGeographyBuilder(spec)
+        attrs = builder.cf_data_vars()[CF_MAPPING_NAME].attrs
+
+        assert attrs == {
+            "grid_mapping_name": "reduced_gaussian",
+            "grid_subtype": subtype,
+            "latitude_dimension": CF_LATITUDE_DIM,
+            "points_per_latitude": CF_PL_NAME,
+            "gaussian_number": number,
+        }
+        # the number is the resolution of the *global* grid whatever area the
+        # data holds: the rows of one hemisphere of the table written beside it
+        assert attrs["gaussian_number"] == len(np.asarray(builder.cf_reduced_gaussian.pl)) // 2
+        # a plain Python int, not a numpy value: the resolution of a grid
+        assert type(attrs["gaussian_number"]) is int
+
+    @pytest.mark.skipif(NO_MIR, reason="No mir available")
+    def test_round_trip_promoted_mapping_detects_the_target(self):
+        # the public round trip: regrid a small field onto an octahedral target,
+        # promote the written mapping to a coordinate, select a variable out of
+        # the dataset and ask the loader where it sits — nothing reattached
+        from earthkit.geo import regrid  # the heavy import, lazy on purpose
+        from earthkit.geo.grids import grid_spec
+
+        lats = np.linspace(90.0, -90.0, 19)
+        lons = np.linspace(0.0, 350.0, 36)
+        ds = xarray.DataArray(
+            np.zeros((lats.size, lons.size), dtype="float32"),
+            dims=("latitude", "longitude"),
+            coords={"latitude": lats, "longitude": lons},
+            name="f",
+        ).to_dataset()
+
+        result = regrid(ds, out_grid={"grid": "O32"}, interpolation="linear")
+        selected = promote_grid_mappings(result)["f"]
+
+        # the selection keeps the mapping and loses the table it names: the
+        # gaussian_number alone has to name the grid it sits on
+        assert "pl" not in selected.coords
+        assert selected[CF_MAPPING_NAME].attrs["gaussian_number"] == 32
+
+        with warnings.catch_warnings():
+            # the grid travels with the variable: nothing is reported missing
+            warnings.simplefilter("error", UserWarning)
+            assert grid_spec(selected) == {"grid": "O32"}
 
 
 if __name__ == "__main__":

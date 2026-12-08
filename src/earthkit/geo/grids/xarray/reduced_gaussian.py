@@ -55,7 +55,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from .grid_spec import _cf_reduced_gaussian_table, _classical_pl, _integer_row
+from .grid_spec import _cf_reduced_gaussian_subtype, _cf_reduced_gaussian_table, _classical_pl, _integer_row
 
 # the three forms a CF index subset of a reduced Gaussian grid can take
 GLOBAL = "global"
@@ -78,6 +78,11 @@ _LON_TOL = 1e-6
 # the spec of a grid (a projection, a rotation, a custom pl, ...) is a grid
 # these functions do not encode (decision A10)
 _PLAIN_SPEC_KEYS = frozenset({"grid", "area"})
+
+# the largest resolution a gaussian_number may hold: every count derived from
+# it — the rows of the grid, its points, its indices — is held as an int64, and
+# a number past its bound converts to nothing (see _gaussian_number_value)
+_GAUSSIAN_NUMBER_MAX = int(np.iinfo(np.int64).max)
 
 
 @dataclass
@@ -504,6 +509,160 @@ def cf_reduced_gaussian_grid_name(attrs: Any, pl: Any, accumulated: bool = False
         return None
 
     return f"N{rows}", "normal"
+
+
+def _gaussian_number_value(value: Any) -> Optional[int]:
+    """``value`` as the positive whole number a ``gaussian_number`` may hold, or ``None``.
+
+    The type of the scalar itself is weighed before any conversion, because a
+    conversion reads the wrong types as numbers this grid must not take for its
+    resolution: ``np.array(True)`` converts to 1, ``np.array("8")`` to 8 and a
+    complex to its real part with the imaginary one silently lost. A bool, a
+    string, a bytes value, a complex or a type which is no plain real number is
+    therefore refused as what it is, and an array which is not a single value
+    names no single count. An integer is taken exactly, with no float round-trip
+    to lose the bits of a large one; a float is a count only when it is finite
+    and whole. What cannot be converted at all — a Python integer too large for
+    any int64, the OverflowError of a long double turned to a float — is weighed
+    as no number rather than allowed to raise.
+    """
+    if isinstance(value, np.ndarray):
+        # a 0D array holds one scalar, which is weighed on its own; a one-element
+        # vector is an array of values, not the single number an attribute is
+        if value.ndim != 0:
+            return None
+        try:
+            value = value.item()
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    # a bool is an int to Python and an integer dtype to numpy, but the count of
+    # nothing, and a string which spells a number is a value in the wrong type
+    if isinstance(value, (bool, np.bool_, str, bytes)):
+        return None
+
+    try:
+        if isinstance(value, (int, np.integer)):
+            number = int(value)
+        elif isinstance(value, (float, np.floating)):
+            count = float(value)
+            if not bool(np.isfinite(count)) or not count.is_integer():
+                return None
+            number = int(count)
+        else:
+            # complex, and anything else which is no real number: the type
+            # itself says it out, before a conversion could hide that it did
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if number < 1 or number > _GAUSSIAN_NUMBER_MAX:
+        return None
+
+    return number
+
+
+def cf_reduced_gaussian_number(attrs: Any) -> tuple:
+    """The ``gaussian_number`` a CF reduced Gaussian grid mapping carries, and its value.
+
+    The draft CF description of a reduced Gaussian grid lets the mapping name the
+    resolution of the global grid directly: ``gaussian_number`` is N of the
+    ``O<N>`` or ``N<N>`` eckit builds, the number of latitude lines of each
+    hemisphere. The number travels with the mapping, which a variable cut from a
+    dataset keeps even once the table of points per latitude it names is gone;
+    this is what lets such a selection still say which grid it sits on.
+
+    Parameters
+    ----------
+    attrs : Any
+        The CF grid mapping attributes of the variable, e.g. the attributes of
+        its ``grid_mapping`` variable.
+
+    Returns
+    -------
+    tuple
+        ``(present, number)``: whether the mapping carries the attribute at all,
+        and its value as a Python int when it is a positive whole number — an
+        integer, a numpy integer, a float with a whole value, or a 0D array of
+        one of those, held exactly as it comes. A number which is there and is
+        not one — a string or a bool, in any wrapping, a complex, a vector,
+        zero, a negative, a fraction, NaN, infinity, a value too large to be a
+        count of anything — gives ``(True, None)``: metadata which contradicts
+        itself is not the same as metadata which is absent, and names no grid
+        either. Never an exception.
+
+    Notes
+    -----
+    The number is weighed here on its own, whatever else the mapping holds: the
+    caller decides what it means next to the table of points per latitude the
+    same mapping may name, which wins over it where both describe the grid (see
+    :func:`cf_reduced_gaussian_number_grid_name` for the grid named by the
+    number alone).
+    """
+    if not isinstance(attrs, dict):
+        return False, None
+
+    value = attrs.get("gaussian_number")
+    if value is None:
+        return False, None
+
+    number = _gaussian_number_value(value)
+    if number is None:
+        return True, None
+
+    return True, number
+
+
+def cf_reduced_gaussian_number_grid_name(attrs: Any) -> Optional[tuple]:
+    """The global grid a CF reduced Gaussian grid mapping names with its ``gaussian_number``.
+
+    N of a mapping carrying ``gaussian_number`` is the resolution of the eckit
+    grid the subtype says: the ``O<N>`` of an "octahedral", the ``N<N>`` of a
+    "normal", classical one; together they name the global grid exactly as the
+    table of points per latitude would (see :func:`cf_reduced_gaussian_grid_name`),
+    from the mapping attributes alone.
+
+    Parameters
+    ----------
+    attrs : Any
+        The CF grid mapping attributes of the variable, e.g. the attributes of
+        the ``grid_mapping`` variable. Only a ``reduced_gaussian`` mapping with
+        an "octahedral" or a "normal" ``grid_subtype``, the Greenwich (absent or
+        0) first meridian and a valid ``gaussian_number`` names a grid.
+
+    Returns
+    -------
+    tuple or None
+        ``(grid, subtype)``, e.g. ``("O1280", "octahedral")``, or ``None`` when
+        the attributes name no global grid: not a usable mapping, no or invalid
+        ``gaussian_number``, or a classical ``N<n>`` resolution eckit has no
+        table for — which is asked of :func:`~.grid_spec._classical_pl`, so the
+        number of an "octahedral" mapping costs nothing while a classical one
+        means building that grid once per resolution.
+
+    Notes
+    -----
+    Nothing of the file's points comes in here, as in the table case: the number
+    names the *global* grid, whichever part of it the data holds, and it is the
+    ``reduced_gaussian_index`` which says what that part is (see
+    :func:`cf_reduced_gaussian_subset`).
+    """
+    present, number = cf_reduced_gaussian_number(attrs)
+    if not present or number is None:
+        return None
+
+    subtype = _cf_reduced_gaussian_subtype(attrs)
+    if subtype is None:
+        return None
+
+    if subtype == "octahedral":
+        return f"O{number}", "octahedral"
+
+    # a classical grid is only a grid at a resolution eckit knows its table of
+    if _classical_pl(number) is None:
+        return None
+
+    return f"N{number}", "normal"
 
 
 def cf_reduced_gaussian_subset(name: Any, index_values: Any) -> Optional[ReducedGaussianSubset]:

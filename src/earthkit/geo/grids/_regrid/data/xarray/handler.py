@@ -49,8 +49,9 @@ def _cf_indexed_message(names) -> str:
     listed = ", ".join(f"'{name}'" for name in names)
     return (
         f"Variable {listed} is indexed by a CF reduced Gaussian point index, but the data does not hold "
-        "the grid mapping and the table of points per latitude which place the points it numbers. Pass "
-        "the dataset which holds them, or give an 'in_grid' and the point dimension in 'in_dims'."
+        "the grid mapping and the table of points per latitude or the gaussian_number which place the "
+        "points it numbers. Pass the dataset which holds them, or give an 'in_grid' and the point "
+        "dimension in 'in_dims'."
     )
 
 

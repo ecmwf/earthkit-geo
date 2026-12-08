@@ -461,9 +461,10 @@ class XarrayOutputGeographyBuilder:
         Dict[Hashable, xr.Variable]
             The number of points on every latitude line of the *global* grid,
             along the latitude dimension the mapping names, and the scalar grid
-            mapping naming the grid, its subtype and those two variables — the
-            tables a Dataset holds to place its points (decision D3). Empty for a
-            grid with no CF encoding.
+            mapping naming the grid, its subtype, the resolution its
+            ``gaussian_number`` states and those two variables — the tables a
+            Dataset holds to place its points (decision D3). Empty for a grid
+            with no CF encoding.
         """
         import numpy as np
         import xarray as xr
@@ -471,6 +472,11 @@ class XarrayOutputGeographyBuilder:
         encoding = self.cf_reduced_gaussian
         if encoding is None:
             return {}
+
+        # gaussian_number is N of the grid name, the rows of one hemisphere:
+        # the mapping names the global grid even once a variable cut from the
+        # dataset has left its table of points per latitude behind
+        gaussian_number = int(len(np.asarray(encoding.pl).reshape(-1)) // 2)
 
         return {
             CF_PL_NAME: xr.Variable(
@@ -486,6 +492,7 @@ class XarrayOutputGeographyBuilder:
                     grid_subtype=encoding.subtype,
                     latitude_dimension=CF_LATITUDE_DIM,
                     points_per_latitude=CF_PL_NAME,
+                    gaussian_number=gaussian_number,
                 ),
             ),
         }
