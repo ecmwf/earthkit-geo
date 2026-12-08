@@ -18,7 +18,9 @@ regridded through ``earthkit.geo.regrid`` and compared against the array API
 out of a CF dataset without its mapping and points-per-latitude tables must say
 so rather than fail cryptically (decision A7), unless the caller gives
 ``in_grid`` and ``in_dims``, which regrids index-only data as it stands
-(decision A8).
+(decision A8). A mapping which carries a ``gaussian_number`` names its grid from
+the mapping alone, so a variable selected out of such a dataset keeps its grid
+and regrids exactly as the whole dataset does.
 
 The builders near the top make a synthetic CF dataset from an eckit grid name
 with an optional area or index subset, holding a smooth analytic field and a
@@ -33,7 +35,9 @@ result of each sub-area input through NetCDF and regrids the reference file
 itself. The section after it takes the twelve CF reduced Gaussian sub-area files
 of the download server, cuts of the real ``t2m_O1280`` sample and of the fixed
 global ``t2m_O32`` and ``t2m_N80`` files, and regrids each of them onto a regular
-lat/lon grid and onto a reduced Gaussian area. The datasets mirror the reference
+lat/lon grid and onto a reduced Gaussian area. It ends on the one sub-area file
+whose mapping carries a ``gaussian_number``, regridded as the whole dataset and as
+the variable selected out of it. The datasets mirror the reference
 file ``t2m_O32.nc``; the three index
 helpers are copied from ``tests/xarray_grid/test_xarray_grid.py``, where the
 same structure is used to test the detection (folders do not import each
@@ -152,6 +156,8 @@ def _cf_reduced_gaussian_dataset(
     mapping_name: str = "reduced_gaussian",
     pl_name: str = "pl",
     with_points: bool = False,
+    gaussian_number: int = None,
+    mapping_coord: bool = False,
 ) -> xr.Dataset:
     """A synthetic CF dataset on a reduced Gaussian grid, with an analytic field.
 
@@ -181,6 +187,15 @@ def _cf_reduced_gaussian_dataset(
         Whether to hold the latitude and longitude of every point as 1D
         auxiliary coordinates of the data variable, as CF allows next to the
         index and the mapping.
+    gaussian_number : Optional[int]
+        The ``gaussian_number`` written on the mapping. None, the default,
+        leaves it off, as the reference files this mirrors do.
+    mapping_coord : bool
+        Whether to make the mapping a coordinate of the dataset, the way
+        :func:`~earthkit.geo.grids.xarray.promote_grid_mappings` and
+        ``xr.open_dataset(..., decode_coords="all")`` leave it: a variable
+        selected from the dataset then keeps the mapping, and loses only the
+        table running along the latitudes.
 
     Returns
     -------
@@ -244,15 +259,17 @@ def _cf_reduced_gaussian_dataset(
         },
         coords=coords,
     )
-    ds[mapping_name] = xr.DataArray(
-        0,
-        attrs={
-            "grid_mapping_name": "reduced_gaussian",
-            "grid_subtype": global_encoding.subtype,
-            "latitude_dimension": "lat",
-            "points_per_latitude": pl_name,
-        },
-    )
+    mapping_attrs = {
+        "grid_mapping_name": "reduced_gaussian",
+        "grid_subtype": global_encoding.subtype,
+        "latitude_dimension": "lat",
+        "points_per_latitude": pl_name,
+    }
+    if gaussian_number is not None:
+        mapping_attrs["gaussian_number"] = gaussian_number
+    ds[mapping_name] = xr.DataArray(0, attrs=mapping_attrs)
+    if mapping_coord:
+        ds = ds.set_coords(mapping_name)
     return ds
 
 
@@ -666,6 +683,7 @@ def test_regrid_xarray_cf_reduced_gaussian_index_without_tables(mapping_name, pl
     message = str(error.value)
     assert "dataset" in message  # the way out that says: pass the dataset
     assert "in_grid" in message and "in_dims" in message  # ... or give the grid yourself
+    assert "gaussian_number" in message  # ... or the number which could name the grid
 
     # the same for a Dataset slice which dropped the mapping and the table
     without_tables = ds[[da.name]]
@@ -673,6 +691,69 @@ def test_regrid_xarray_cf_reduced_gaussian_index_without_tables(mapping_name, pl
     with pytest.warns(UserWarning, match="names no variable"):
         with pytest.raises(ValueError, match="reduced Gaussian"):
             regrid(without_tables, out_grid={"grid": [5, 5]}, interpolation="linear")
+
+
+# ---------------------------------------------------------------------------------------
+# The gaussian_number: a selected variable regrids without its table
+# ---------------------------------------------------------------------------------------
+
+# the same input forms as CF_MATRIX_INPUTS, on a dataset whose mapping carries the
+# gaussian_number of its grid next to the points_per_latitude table it names, and is
+# a coordinate of the field so that selecting the field keeps it
+GG_NUMBER_INPUTS = [
+    pytest.param("O32", {}, id="global-O32"),
+    pytest.param("N32", {}, id="global-N32"),
+    pytest.param("O32", {"area": [60, 10, 30, 40]}, id="area-east"),
+    pytest.param("O32", {"area": [60, -10, 30, 40]}, id="area-crossing"),
+    pytest.param("N32", {"index": _band_index("N32")}, id="band-N32"),
+    pytest.param("O32", {"index": _selective_index()}, id="selective-O32"),
+]
+
+
+@requires_mir
+@pytest.mark.parametrize(
+    "out_grid",
+    [pytest.param({"grid": [5, 5]}, id="ll-5x5"), pytest.param({"grid": "O16"}, id="o16")],
+)
+@pytest.mark.parametrize("name,kwargs", GG_NUMBER_INPUTS)
+def test_regrid_xarray_cf_reduced_gaussian_dataarray_number_matches_dataset(name, kwargs, out_grid):
+    """A variable selected from a CF dataset regrids on its gaussian_number, as the dataset does.
+
+    The table of points per latitude runs along the latitudes of the grid and can
+    be no coordinate of the field, so the selection keeps the mapping and loses the
+    table — and the ``gaussian_number`` the mapping carries names the very grid the
+    table names for the whole dataset, down to the permutation the handler runs
+    before the backend on a crossing sub-area (decision A2).
+    """
+    ds = _cf_reduced_gaussian_dataset(name, gaussian_number=int(name[1:]), mapping_coord=True, **kwargs)
+
+    da = ds["air_temperature"]
+    assert "reduced_gaussian" in da.coords, "the mapping must travel with the selection"
+    assert "pl" not in da.coords, "the table the mapping names must not travel with it"
+
+    # both halves are read on the same grid — through the table for the dataset,
+    # and through the number alone for the variable
+    (whole,) = get_variables(ds)
+    (selected,) = get_variables(da.to_dataset())
+    assert whole.xr_grid.grid_spec == selected.xr_grid.grid_spec
+    order_whole, order_selected = whole.xr_grid.point_order, selected.xr_grid.point_order
+    assert (order_whole is None) == (order_selected is None)
+    if order_whole is not None:
+        np.testing.assert_array_equal(np.asarray(order_whole), np.asarray(order_selected))
+
+    result_ds = regrid(ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
+    result_da = regrid(da, out_grid=out_grid, interpolation="linear")
+
+    assert result_da.name == "air_temperature"
+    assert dict(result_da.sizes) == dict(result_ds.sizes)
+    np.testing.assert_allclose(result_da.values, result_ds.values)
+
+    if isinstance(out_grid["grid"], str):
+        # the partial CF output of the variable (decision D4) numbers the very
+        # increasing index the full encoding of the dataset writes
+        np.testing.assert_array_equal(
+            result_da["reduced_gaussian_index"].values, result_ds["reduced_gaussian_index"].values
+        )
 
 
 @requires_mir
@@ -976,6 +1057,8 @@ def test_regrid_xarray_cf_output_dataset(name, area, subtype):
         "grid_subtype": subtype,
         "latitude_dimension": "lat",
         "points_per_latitude": "pl",
+        # the resolution the mapping names directly: N of the grid's O<N>/N<N>
+        "gaussian_number": int(name[1:]),
     }
 
     # the stale mapping of the input is gone, the new one names the target (A6)
@@ -1109,7 +1192,9 @@ def test_regrid_xarray_cf_output_matches_reference_file():
         np.testing.assert_allclose(r["lat"].values, ref["lat"].values)
         np.testing.assert_array_equal(r["pl"].values, ref["pl"].values)
         assert r["pl"].dtype == ref["pl"].dtype
-        assert r["reduced_gaussian"].attrs == ref["reduced_gaussian"].attrs
+        # the reference file was written before the output named the resolution
+        # in the mapping itself: that one attribute is the only difference
+        assert r["reduced_gaussian"].attrs == dict(ref["reduced_gaussian"].attrs, gaussian_number=32)
     finally:
         ref.close()
 
@@ -1488,3 +1573,64 @@ def test_regrid_xarray_cf_reduced_gaussian_t2m_subarea(filename, ll_target, rg_t
                 assert result["air_temperature"].attrs["grid_mapping"] == "reduced_gaussian"
                 assert {"pl", "reduced_gaussian"} <= set(result.data_vars)
                 np.testing.assert_array_equal(index, _cf_indices_of(returned))
+
+
+# ---------------------------------------------------------------------------------------
+# The thirteenth file of the server: the O1280 cut whose mapping carries the number
+# ---------------------------------------------------------------------------------------
+
+
+# t2m_O1280_subarea_gaussian_number.nc lives in the test-data/xr/ folder of the ECMWF
+# download server — the URL_ROOT of earthkit.geo.utils.testing which get_test_data
+# downloads from. Like the twelve above it is a cut of the real t2m_O1280 sample, of
+# 39,277 points in the area [73.497, 33.301, 33.076, 44.945]; unlike them its mapping
+# names the gaussian_number of the grid beside the table of points per latitude, and
+# is written as a coordinate of the field. The selection it makes therefore keeps a
+# grid without its table, and is an input of its own.
+@requires_mir
+@pytest.mark.long_test
+@pytest.mark.download
+@pytest.mark.timeout(300)
+def test_regrid_xarray_cf_reduced_gaussian_O1280_subarea_gaussian_number():
+    """The real O1280 cut with a ``gaussian_number`` regrids the same way whole and selected.
+
+    The dataset is read on the grid its table of points per latitude names, the
+    variable taken out of it — with the default decoding, which keeps the mapping
+    coordinate and leaves the table behind — on the grid its ``gaussian_number``
+    names, and the two give one and the same 5 by 5 degree field over the area.
+    """
+    path = get_test_data("t2m_O1280_subarea_gaussian_number.nc", subfolder="xr")
+
+    with xr.open_dataset(path) as ds:
+        da = ds["air_temperature"]
+        assert "reduced_gaussian" in da.coords, "the file writes the mapping as a coordinate"
+        assert "pl" in ds.data_vars and "pl" not in ds.coords, "the table runs along the latitudes"
+
+        # both halves of the comparison are read on the same grid: the table for the
+        # dataset, the number alone for the variable
+        selection = da.to_dataset()
+        assert "pl" not in selection.variables, "the selection reaches no table"
+        (whole,) = get_variables(ds)
+        (selected,) = get_variables(selection)
+        assert whole.xr_grid.grid_spec == selected.xr_grid.grid_spec
+        assert selected.xr_grid.grid_spec["grid"] == "O1280"
+
+        out_grid = {"grid": [5, 5]}
+        result_ds = regrid(ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
+        result_da = regrid(da, out_grid=out_grid, interpolation="linear")
+
+    # the 5 by 5 degree grid MIR clips to the area of the input: two longitudes of
+    # the 33.301–44.945 E span, eight latitudes of the 33.076–73.497 N one, under the
+    # time and height singletons the file holds before its points
+    assert result_da.name == "air_temperature"
+    assert result_da.dims == ("time", "height", "latitude", "longitude")
+    assert result_da.shape == (1, 1, 8, 2)
+    assert dict(result_da.sizes) == dict(result_ds.sizes)
+
+    # no error of any kind: the selection regrids without a word, and the field it
+    # answers is filled — every point of the clip has an input around it
+    values = result_da.values
+    assert np.isfinite(values).all(), f"{int((~np.isfinite(values)).sum())} of {values.size} points are not filled"
+    assert 200.0 <= float(values.min()) and float(values.max()) <= 330.0
+
+    np.testing.assert_allclose(values, result_ds.values)

@@ -23,6 +23,7 @@ from earthkit.geo.grids.xarray.grid import (
     XarrayGrid,
 )
 from earthkit.geo.grids.xarray.grid_spec import (
+    _cf_reduced_gaussian_subtype,
     cf_reduced_gaussian_grid_spec,
     healpix_grid_spec_from_points,
     reduced_gg_grid_spec_from_points,
@@ -2105,6 +2106,89 @@ def test_cf_reduced_gaussian_grid_spec_normal_caches_the_eckit_table():
     info = grid_spec._classical_pl.cache_info()
     assert info.misses == 1, "the reference table of N16 was built more than once"
     assert info.hits == 2
+
+
+# the mapping checks of the table path, factored out into the one function the
+# gaussian_number path shares (see the detection tests in
+# tests/xarray_grid/test_dataarray_grid_mapping.py for what the number does with them)
+
+
+@pytest.mark.parametrize(
+    "spelling,subtype",
+    [
+        ("octahedral", "octahedral"),
+        ("Octahedral", "octahedral"),
+        ("  OCTAHEDRAL ", "octahedral"),
+        (b"octahedral", "octahedral"),
+        (b"OctaHedral", "octahedral"),
+        ("normal", "normal"),
+        ("NORMAL", "normal"),
+        (b"Normal", "normal"),
+    ],
+)
+def test_cf_reduced_gaussian_subtype(spelling, subtype):
+    # the two subtypes eckit builds grids from, in the spellings a netCDF read hands out
+    attrs = dict(CF_OCTAHEDRAL_MAPPING, grid_subtype=spelling)
+    assert _cf_reduced_gaussian_subtype(attrs) == subtype
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        None,
+        "reduced_gaussian",
+        {},
+        dict(CF_OCTAHEDRAL_MAPPING, grid_mapping_name="healpix"),
+        dict(CF_OCTAHEDRAL_MAPPING, grid_mapping_name="reduced_gaussian_grid"),
+        {k: v for k, v in CF_OCTAHEDRAL_MAPPING.items() if k != "grid_mapping_name"},
+        dict(CF_OCTAHEDRAL_MAPPING, grid_subtype="linear"),
+        dict(CF_OCTAHEDRAL_MAPPING, grid_subtype=""),
+        dict(CF_OCTAHEDRAL_MAPPING, grid_subtype=42),
+        dict(CF_OCTAHEDRAL_MAPPING, grid_subtype=None),
+        {k: v for k, v in CF_OCTAHEDRAL_MAPPING.items() if k != "grid_subtype"},
+        dict(CF_OCTAHEDRAL_MAPPING, longitude_of_first_meridian=10.0),
+        dict(CF_OCTAHEDRAL_MAPPING, longitude_of_first_meridian="not a number"),
+        dict(CF_OCTAHEDRAL_MAPPING, longitude_of_first_meridian=np.array([0.0, 10.0])),
+    ],
+)
+def test_cf_reduced_gaussian_subtype_rejects(attrs):
+    # no usable mapping, no subtype eckit builds from, or a first meridian which
+    # is not Greenwich: neither an O<n> nor an N<n> comes of it, table or number
+    assert _cf_reduced_gaussian_subtype(attrs) is None
+
+
+def test_cf_reduced_gaussian_subtype_greenwich():
+    # an absent meridian, one held as None, or one of 0 in any spelling, is the
+    # Greenwich meridian eckit builds both grids from
+    for value in (None, 0, 0.0, np.float64(0.0), "0.0"):
+        attrs = dict(CF_OCTAHEDRAL_MAPPING, longitude_of_first_meridian=value)
+        assert _cf_reduced_gaussian_subtype(attrs) == "octahedral"
+
+    # longitude_of_first_point is not the CF name and is not weighed here: the
+    # guesser folds it into the meridian before the mapping is read (as it always
+    # did on the table path)
+    attrs = dict(CF_OCTAHEDRAL_MAPPING, longitude_of_first_point=10.0)
+    assert _cf_reduced_gaussian_subtype(attrs) == "octahedral"
+
+
+def test_cf_reduced_gaussian_grid_spec_is_table_only():
+    # the gaussian_number a mapping may carry is none of this function's business:
+    # cf_reduced_gaussian_grid_spec names the grid from the table alone, matching,
+    # contradicting or absent alike, and it is the guesser which reads a whole
+    # dataset that weighs the number against the table it finds there
+    pl = _octahedral_pl(16)
+
+    for number in (None, 16, 8, 0, "not a number", np.nan):
+        attrs = dict(CF_OCTAHEDRAL_MAPPING)
+        if number is not None:
+            attrs["gaussian_number"] = number
+        assert cf_reduced_gaussian_grid_spec(attrs, pl, 1600, np.arange(1600)) == {"grid": "O16"}
+
+    # a number alone, without the table, names nothing here: this function reads
+    # no mapping without a table to check, and stands the number on its own
+    # elsewhere (cf_reduced_gaussian_number_grid_name, tested in test_reduced_gaussian.py)
+    attrs = dict(CF_OCTAHEDRAL_MAPPING, gaussian_number=16)
+    assert cf_reduced_gaussian_grid_spec(attrs, None, 1600, np.arange(1600)) is None
 
 
 # the CF grid mapping attributes of a rotated latitude/longitude grid whose
