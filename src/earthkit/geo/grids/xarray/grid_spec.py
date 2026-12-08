@@ -3141,29 +3141,20 @@ def _classical_pl(rows: int) -> Optional[tuple]:
     return tuple(int(size) for size in np.diff(np.concatenate(([0], ends, [lat.size]))))
 
 
-def _cf_reduced_gaussian_table(
-    attrs: Any,
-    pl: Any,
-    accumulated: bool = False,
-) -> Optional[tuple]:
-    """Check a CF reduced Gaussian grid mapping and its global points-per-latitude table.
+def _cf_reduced_gaussian_subtype(attrs: Any) -> Optional[str]:
+    """The normalised grid subtype of a CF reduced Gaussian grid mapping, or ``None``.
 
-    These are the checks that a mapping and a table can answer on their own, before
-    any of the file's points are looked at: the mapping is a ``reduced_gaussian`` one
-    naming an "octahedral" or "normal" grid whose first meridian is Greenwich, and
-    the table is a 1D even number of mirrored lines of whole counts, following the
-    octahedral rule when it claims to. The classical table of an ``N<n>`` grid
-    follows no rule to check against, so it is only the mirroring that is settled
-    here; the comparison against the table eckit builds ``N<n>`` from (a lookup that
-    means generating that grid) is left to the caller, once the cheaper point counts
-    and index checks have narrowed the candidates.
+    These are the checks a mapping answers on its own, whichever way it counts its
+    points: it is a ``reduced_gaussian`` one naming an "octahedral" or "normal"
+    grid, and its first meridian is Greenwich — an absent ``longitude_of_first_meridian``
+    holds the CF default the eckit grids are built on, and any other meridian is one
+    they start neither ``O<n>`` nor ``N<n>`` from.
 
     Returns
     -------
-    tuple or None
-        ``(subtype, counts)``, the normalised grid subtype and the points per
-        latitude (``pl`` un-accumulated when ``accumulated``), or ``None`` if the
-        metadata does not describe the global table of a reduced Gaussian grid.
+    str or None
+        ``"octahedral"`` or ``"normal"``, or ``None`` when the attributes describe
+        no reduced Gaussian mapping whose grid eckit can build.
     """
     if not isinstance(attrs, dict):
         return None
@@ -3185,6 +3176,37 @@ def _cf_reduced_gaussian_table(
     meridian = attrs.get("longitude_of_first_meridian", 0.0)
     meridian = _scalar_number(0.0 if meridian is None else meridian)
     if meridian is None or not np.isclose(meridian, 0.0, rtol=0.0, atol=1e-9):
+        return None
+
+    return subtype
+
+
+def _cf_reduced_gaussian_table(
+    attrs: Any,
+    pl: Any,
+    accumulated: bool = False,
+) -> Optional[tuple]:
+    """Check a CF reduced Gaussian grid mapping and its global points-per-latitude table.
+
+    These are the checks that a mapping and a table can answer on their own, before
+    any of the file's points are looked at: the mapping is one
+    :func:`_cf_reduced_gaussian_subtype` accepts, and the table is a 1D even number
+    of mirrored lines of whole counts, following the octahedral rule when it claims
+    to. The classical table of an ``N<n>`` grid follows no rule to check against, so
+    it is only the mirroring that is settled here; the comparison against the table
+    eckit builds ``N<n>`` from (a lookup that means generating that grid) is left to
+    the caller, once the cheaper point counts and index checks have narrowed the
+    candidates.
+
+    Returns
+    -------
+    tuple or None
+        ``(subtype, counts)``, the normalised grid subtype and the points per
+        latitude (``pl`` un-accumulated when ``accumulated``), or ``None`` if the
+        metadata does not describe the global table of a reduced Gaussian grid.
+    """
+    subtype = _cf_reduced_gaussian_subtype(attrs)
+    if subtype is None:
         return None
 
     counts = _integer_row(pl)

@@ -55,11 +55,16 @@ encoding, where the reader follows it as it follows the attributes.
     ds = xr.open_dataset("swiss_grid_lv95.nc", decode_coords="all")
     regrid(ds["PS"], out_grid=...)  # the selection of a decoded Dataset
 
-A reduced Gaussian grid is the exception the two selecting ways of the three cannot serve: its mapping
-names the table of points per latitude of the global grid, and that table runs along a ``lat``
-dimension of its own which a variable never shares, so promoting it or decoding it into a coordinate
-still leaves it behind. Only the whole ``Dataset`` carries it, or the grid has to be brought yourself
-in ``in_grid``; cut out of a reduced Gaussian file, a ``DataArray`` warns and detects nothing.
+A reduced Gaussian grid is the exception the two selecting ways of the three cannot fully serve: its
+mapping names the table of points per latitude of the global grid, and that table runs along a
+``lat`` dimension of its own which a variable never shares, so promoting it or decoding it into a
+coordinate still leaves the table behind. The mapping may however carry the draft CF attribute
+``gaussian_number``, the number N of latitude lines of the global grid between pole and equator,
+which with the mapping's ``grid_subtype`` names that grid as well as the table does — and being an
+attribute of the mapping, it travels with the variable. A ``DataArray`` cut out of a reduced Gaussian
+file therefore keeps its grid when its mapping holds the number; the whole ``Dataset``, or the grid
+brought yourself in ``in_grid``, is only needed when it holds neither the number nor the table, and
+the ``DataArray`` then warns and detects nothing.
 
 A projected grid held by nothing but the 1D ``x``/``y`` axes of its plane, with no latitude/longitude
 coordinates, is detected when its grid mapping variable carries ``crs_wkt``, or ``proj4_params``
@@ -85,7 +90,14 @@ variable (``grid_mapping_name = "reduced_gaussian"``) and the table of points pe
 (``points_per_latitude`` or ``accumulated_points_per_latitude``). An octahedral grid (``grid_subtype =
 "octahedral"``) gives ``{"grid": "O<N>"}``. A classical one (``grid_subtype = "normal"``) gives ``{"grid":
 "N<N>"}``, but only when its points per latitude are those of the classical grid of that resolution.
-Mapping and table always describe the *global* grid, whichever part of it the data is on: it is the
+Where the data no longer holds that table — a variable cut from a dataset keeps its mapping but never
+a table running along a dimension of its own — the draft CF attribute ``gaussian_number`` of the
+mapping names the global grid on its own: it is N, the count of latitude lines of each hemisphere,
+and with the ``grid_subtype`` it gives the ``{"grid": "O<N>"}`` of an octahedral or the classical
+``{"grid": "N<N>"}`` of a normal grid. The table decides wherever the two reach :func:`regrid`
+together and the number only has to agree with it: a number which is not a positive whole number,
+one at odds with the table, or a table which cannot be read names no grid. Mapping, table and number
+always describe the *global* grid, whichever part of it the data is on: it is the
 ``reduced_gaussian_index``, the number each point has on the global grid, west to east within a latitude
 line and north to south from line to line, which says which points the data holds. The direction of the
 latitude table does not matter, but the index has to be a strictly increasing sequence of numbers of the
@@ -106,10 +118,12 @@ it numbers:
 
 The mapping takes precedence over the per-point latitude/longitude coordinates CF also allows: a variable
 holding both is detected from the mapping, and its values number the points the index names, in the order
-of the file. Both the mapping and the table have to reach :func:`regrid` for that: a ``DataArray`` cut out
-of a CF dataset holds the index but neither of them, and regridding it raises an error unless it also
-holds the latitude and longitude of its points. Pass the ``Dataset``, or the grid yourself in ``in_grid``
-with the point dimension in ``in_dims``: the values are then regridded as they stand, with no reordering.
+of the file. The mapping, and whichever of the table or the ``gaussian_number`` names its grid, have
+to reach :func:`regrid` for that: a ``DataArray`` cut out of a CF dataset travels with its index and
+its mapping, so it is detected when the mapping carries the number or the data still holds the
+table; with neither, regridding it raises an error unless it also holds the latitude and longitude
+of its points. Pass the ``Dataset``, or the grid yourself in ``in_grid`` with the point dimension in
+``in_dims``: the values are then regridded as they stand, with no reordering.
 
 An explicitly provided ``in_grid`` always takes precedence over what can be inferred from the dataset.
 
@@ -176,19 +190,24 @@ alone, with no per-point latitude/longitude. The result of regridding a field on
 
 ``pl`` counts the points of every latitude line of the global grid, ``lat`` gives their latitudes, and
 the scalar ``reduced_gaussian`` variable is the grid mapping (``grid_mapping_name = "reduced_gaussian"``,
-``grid_subtype`` ``"octahedral"`` or ``"normal"``, ``latitude_dimension = "lat"`` and
-``points_per_latitude = "pl"``) which every regridded variable refers to with its ``grid_mapping``
-attribute. Such a result written with :meth:`~xarray.Dataset.to_netcdf` and read back is therefore
-detected again as the grid it was regridded onto.
+``grid_subtype`` ``"octahedral"`` or ``"normal"``, ``latitude_dimension = "lat"``,
+``points_per_latitude = "pl"`` and ``gaussian_number`` the N of the target grid) which every regridded
+variable refers to with its ``grid_mapping`` attribute. The mapping is a data variable of the result,
+so selecting a variable out of it with ``result["t"]`` leaves it behind: call
+:func:`~earthkit.geo.grids.xarray.promote_grid_mappings` on the ``Dataset`` before selecting from it,
+and the mapping then travels with the selection, naming the grid through its number alone without
+the table no variable can share. Such a result written with :meth:`~xarray.Dataset.to_netcdf` and
+read back is therefore detected again as the grid it was regridded onto.
 
-A ``DataArray`` can hold neither the table nor the mapping, so its encoding is only partial: the index
-coordinate, the latitude and longitude of every point, and no ``grid_mapping`` attribute — enough to
-regrid it again, which is not the case of an index-only ``DataArray`` cut out of a CF file. Any other
+A ``DataArray`` output — what :func:`regrid` returns for a ``DataArray`` input — holds no mapping, and
+no ``DataArray`` can ever hold the table, so its encoding is only partial: the index coordinate, the
+latitude and longitude of every point, and no ``grid_mapping`` attribute — enough to regrid it again,
+as is a ``DataArray`` cut out of a CF file whose mapping carries the ``gaussian_number``. Any other
 one-dimensional target keeps the ``values`` form above, including a reduced Gaussian grid with a
 rotation, a projection or a table of its own. In every case the ``grid_mapping`` attribute the input
 carried is not passed on to the result. Since the encoding writes ``lat``, ``pl`` and
-``reduced_gaussian`` into the result, regridding onto such a target raises a ``ValueError`` when the data
-already takes one of those names.
+``reduced_gaussian`` into the result, regridding onto such a target raises a ``ValueError`` when the
+data already takes one of those names.
 
 .. _regrid-xarray-output-mapping:
 

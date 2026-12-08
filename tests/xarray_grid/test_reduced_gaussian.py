@@ -11,8 +11,8 @@
 """Unit tests for the CF reduced Gaussian helpers.
 
 No downloads: every grid is built from eckit, and the CF metadata a file
-would hold (the grid mapping, the global pl table, the point index) is
-computed from those grids.
+would hold (the grid mapping, the global pl table, the point index and the
+mapping's ``gaussian_number``) is computed from those grids.
 """
 
 import numpy as np
@@ -24,6 +24,8 @@ from earthkit.geo.grids.xarray.reduced_gaussian import (
     SELECTIVE,
     cf_reduced_gaussian_encoding,
     cf_reduced_gaussian_grid_name,
+    cf_reduced_gaussian_number,
+    cf_reduced_gaussian_number_grid_name,
     cf_reduced_gaussian_subset,
 )
 
@@ -195,6 +197,176 @@ def test_grid_name_rejects_pl(n):
     # a mirrored classical-shaped table of a resolution eckit does not build
     longer = np.concatenate(([normal[0]], normal, [normal[0]]))
     assert cf_reduced_gaussian_grid_name(_mapping("normal"), longer) is None
+
+
+# --------------------------------------------------------------------------------------
+# cf_reduced_gaussian_number: the gaussian_number a mapping carries
+# --------------------------------------------------------------------------------------
+
+# a number of latitudes which is one: the Python int, the numpy integers and the
+# whole floats a netCDF read hands out, and the 0D array either of them may come
+# back as
+VALID_NUMBERS = [
+    8,
+    np.int64(8),
+    np.int32(8),
+    np.uint8(8),
+    8.0,
+    np.float64(8.0),
+    np.float32(8.0),
+    np.array(8),
+    np.array(8.0),
+]
+
+# values which are there and are no number of a grid: nothing counted, a count
+# written as text, a fraction, the specials, and the bool Python counts as an
+# int — the wrong types in whichever wrapping they come: a 0D string or bool
+# array converts to a number if its type is not weighed first, a complex loses
+# its imaginary part to the same conversion, and a Python integer past int64
+# converts to no number at all, which must be weighed and never raised
+INVALID_NUMBERS = [
+    0,
+    -8,
+    "8",
+    b"8",
+    3.5,
+    np.float32(3.5),
+    np.nan,
+    np.inf,
+    -np.inf,
+    True,
+    False,
+    np.bool_(True),
+    np.array([8.0]),
+    np.array("8"),
+    np.array(True),
+    np.complex64(8 + 2j),
+    np.complex128(8 + 2j),
+    10**400,
+    np.array(10**400),
+]
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        None,
+        "not a mapping",
+        {},
+        _mapping("octahedral"),  # a reduced Gaussian mapping with no number on it
+        _mapping("octahedral", gaussian_number=None),  # an attribute held as None
+    ],
+)
+def test_number_absent(attrs):
+    # nothing to weigh, and nothing contradicted either: the number is simply not there
+    assert cf_reduced_gaussian_number(attrs) == (False, None)
+
+
+def test_number_is_weighed_on_its_own():
+    # the number is weighed whatever else the mapping holds — a healpix mapping
+    # carrying it answers the number just the same; which grids the name of the
+    # mapping lets speak of it is for cf_reduced_gaussian_number_grid_name to say
+    assert cf_reduced_gaussian_number({"grid_mapping_name": "healpix", "gaussian_number": 16}) == (True, 16)
+
+
+@pytest.mark.parametrize("value", VALID_NUMBERS)
+def test_number_accepted(value):
+    present, number = cf_reduced_gaussian_number(_mapping("octahedral", gaussian_number=value))
+
+    assert (present, number) == (True, 8)
+    assert type(number) is int  # whatever type the attribute came in as
+
+
+@pytest.mark.parametrize("value", INVALID_NUMBERS)
+def test_number_rejected(value):
+    # there, and not a positive whole number: present with no value, so the caller
+    # can tell a number which contradicts itself from one which is absent
+    assert cf_reduced_gaussian_number(_mapping("octahedral", gaussian_number=value)) == (True, None)
+
+
+# --------------------------------------------------------------------------------------
+# cf_reduced_gaussian_number_grid_name: the global grid the number names alone
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "subtype, number, grid",
+    [
+        ("octahedral", 8, "O8"),
+        ("octahedral", 1280, "O1280"),  # named from the number alone, of course
+        ("normal", 16, "N16"),
+        ("normal", 32, "N32"),
+    ],
+)
+def test_number_grid_name(subtype, number, grid):
+    assert cf_reduced_gaussian_number_grid_name(_mapping(subtype, gaussian_number=number)) == (grid, subtype)
+
+
+def test_number_grid_name_subtype_spellings():
+    # the spellings a netCDF read hands out normalise to the same subtype, as in
+    # the table case
+    for spelling in ("OCTAHEDRAL", "  octahedral ", b"OctaHedral"):
+        assert cf_reduced_gaussian_number_grid_name(_mapping(spelling, gaussian_number=8)) == ("O8", "octahedral")
+    for spelling in ("NORMAL", "  normal ", b"Normal"):
+        assert cf_reduced_gaussian_number_grid_name(_mapping(spelling, gaussian_number=16)) == ("N16", "normal")
+
+
+def test_number_grid_name_octahedral_asks_nothing_of_eckit():
+    # an O<n> is named by the number alone: eckit is not asked whether it has the
+    # grid, which is what makes 1280 free here and keeps a resolution it cannot
+    # build a name it hands back all the same (whether any points fit such a grid
+    # is what cf_reduced_gaussian_subset answers)
+    assert cf_reduced_gaussian_number_grid_name(_mapping("octahedral", gaussian_number=7)) == ("O7", "octahedral")
+
+
+@pytest.mark.parametrize("number", [8, 17])
+def test_number_grid_name_normal_needs_the_eckit_table(number):
+    # a classical N<n> is only a grid at a resolution eckit has its table of:
+    # 8 and 17 are no classical resolutions, and their number names no grid
+    assert cf_reduced_gaussian_number_grid_name(_mapping("normal", gaussian_number=number)) is None
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        None,
+        "not a mapping",
+        {},
+        {"grid_mapping_name": "healpix", "grid_subtype": "octahedral", "gaussian_number": 8},
+        _mapping("octahedral"),  # a valid mapping with no number on it
+        _mapping("linear", gaussian_number=8),
+        _mapping(42, gaussian_number=8),
+        _mapping(None, gaussian_number=8),  # no subtype: nothing to name the grid with
+        dict(_mapping("octahedral", gaussian_number=8), grid_mapping_name="latitude_longitude"),
+    ],
+)
+def test_number_grid_name_needs_the_mapping_and_the_number(attrs):
+    assert cf_reduced_gaussian_number_grid_name(attrs) is None
+
+
+@pytest.mark.parametrize("value", INVALID_NUMBERS)
+def test_number_grid_name_rejects_invalid_numbers(value):
+    # a number which is there and is not one names no grid, however valid the
+    # rest of the mapping is
+    assert cf_reduced_gaussian_number_grid_name(_mapping("octahedral", gaussian_number=value)) is None
+
+
+def test_number_grid_name_greenwich_meridian():
+    for value in (None, 0, 0.0, np.float64(0.0), "0.0"):
+        attrs = _mapping("octahedral", gaussian_number=16, longitude_of_first_meridian=value)
+        assert cf_reduced_gaussian_number_grid_name(attrs) == ("O16", "octahedral")
+
+    # eckit starts an O<n> grid at Greenwich, so a mapping whose first line sits
+    # on another meridian names no grid it could build
+    for value in (10.0, -0.5, "not a number", np.array([0.0, 10.0])):
+        attrs = _mapping("octahedral", gaussian_number=16, longitude_of_first_meridian=value)
+        assert cf_reduced_gaussian_number_grid_name(attrs) is None
+
+    # longitude_of_first_point is not the CF name and is not weighed here: it is
+    # the guesser which folds it into the meridian before calling (see the
+    # detection tests in test_dataarray_grid_mapping.py)
+    attrs = _mapping("octahedral", gaussian_number=16, longitude_of_first_point=10.0)
+    assert cf_reduced_gaussian_number_grid_name(attrs) == ("O16", "octahedral")
 
 
 # --------------------------------------------------------------------------------------

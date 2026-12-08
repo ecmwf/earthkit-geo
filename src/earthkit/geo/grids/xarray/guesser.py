@@ -69,7 +69,13 @@ from .grid import (
 )
 from .healpix import SUBSET as HEALPIX_SUBSET  # the subset kind of the HEALPix helpers
 from .healpix import cf_healpix_grid, cf_healpix_subset
-from .reduced_gaussian import SELECTIVE, cf_reduced_gaussian_grid_name, cf_reduced_gaussian_subset
+from .reduced_gaussian import (
+    SELECTIVE,
+    cf_reduced_gaussian_grid_name,
+    cf_reduced_gaussian_number,
+    cf_reduced_gaussian_number_grid_name,
+    cf_reduced_gaussian_subset,
+)
 
 # CoordinateAttributes = namedtuple("CoordinateAttributes", ["axis", "name", "long_name", "standard_name", "units"])
 
@@ -773,16 +779,22 @@ class CoordinateGuesser(ABC):
         coordinates :meth:`grid` derives a grid from. The mapping and the table of
         points per latitude it names are read off the dataset, the point index
         among the coordinates of the variable itself; the two together locate the
-        variable's points on the *global* grid the mapping describes. The whole
-        index yields the :class:`~.grid.ReducedGaussianGrid` of that grid, the
-        indices of a rectangular sub-area the same grid with an ``area`` in its
+        variable's points on the *global* grid the mapping describes. Where the
+        data no longer holds that table — a variable cut from a dataset keeps its
+        mapping but not the table running along the grid's latitudes — the
+        mapping's ``gaussian_number`` names the same global grid on its own; where
+        both are held the table decides and the number only has to agree with it,
+        and a table which is held but cannot be used says no grid either, number
+        or none. The whole index yields the :class:`~.grid.ReducedGaussianGrid` of
+        that grid, the indices of a rectangular sub-area the same grid with an
+        ``area`` in its
         spec — and with a :attr:`~.grid.ReducedGaussianGrid.point_order`
         permutation when eckit iterates the area in another order than the file —
         and any other valid subset the unstructured points of a
         :class:`~.grid.SelectiveReducedGaussianGrid`. Metadata an eckit grid
-        cannot be built from — an unusable mapping or table, a point index which
-        is no subset of the named grid — yields ``None``, like a dataset which
-        does not describe such a grid at all.
+        cannot be built from — an unusable mapping, table or number, a point index
+        which is no subset of the named grid — yields ``None``, like a dataset
+        which does not describe such a grid at all.
 
         Parameters
         ----------
@@ -814,31 +826,59 @@ class CoordinateGuesser(ABC):
             return self._reduced_gaussian_cache[key]
 
         grid: Optional[XarrayGrid] = None
-        pl = self._points_per_latitude(mapping)
-        if pl is not None:
-            counts, accumulated = pl
 
-            # a few files spell the meridian their first point sits on as
-            # longitude_of_first_point rather than the CF name
-            # longitude_of_first_meridian: whichever a file uses, eckit builds an
-            # O<n> grid from the Greenwich meridian, so it must be that one
-            if "longitude_of_first_meridian" not in mapping and "longitude_of_first_point" in mapping:
-                mapping = dict(mapping, longitude_of_first_meridian=mapping["longitude_of_first_point"])
+        # a few files spell the meridian their first point sits on as
+        # longitude_of_first_point rather than the CF name
+        # longitude_of_first_meridian: whichever a file uses, eckit builds an
+        # O<n> grid from the Greenwich meridian, so it must be that one
+        if "longitude_of_first_meridian" not in mapping and "longitude_of_first_point" in mapping:
+            mapping = dict(mapping, longitude_of_first_meridian=mapping["longitude_of_first_point"])
+
+        # the table of points per latitude names the grid when the data holds it;
+        # the gaussian_number the same mapping may carry names it when the data no
+        # longer holds the table, and is only weighed against it when it does
+        table, unusable = self._points_per_latitude(mapping)
+        present, number = cf_reduced_gaussian_number(mapping)
+
+        named = None
+        if table is not None:
+            counts, accumulated = table
 
             named = cf_reduced_gaussian_grid_name(mapping, counts, accumulated=accumulated)
             if named is None:
                 LOG.debug("The mapping of '%s' describes no global reduced Gaussian grid", variable.name)
+            elif present and (number is None or 2 * number != counts.size):
+                # the number is there and it is not the one the table holds: the
+                # metadata contradicts itself and names no grid
+                LOG.debug(
+                    "The 'gaussian_number' of the mapping of '%s' is not the resolution of its table",
+                    variable.name,
+                )
+                named = None
+        elif unusable:
+            # a table the data holds but cannot read: a number cannot mend
+            # metadata which is there and wrong, it only stands in for one which
+            # is not there at all
+            LOG.debug("The mapping of '%s' names no usable table of points per latitude", variable.name)
+        elif present:
+            named = cf_reduced_gaussian_number_grid_name(mapping)
+            if named is None:
+                LOG.debug(
+                    "The 'gaussian_number' of the mapping of '%s' names no global reduced Gaussian grid",
+                    variable.name,
+                )
+
+        if named is not None:
+            subset = cf_reduced_gaussian_subset(named[0], self.ds[name].values)
+            if subset is None:
+                LOG.debug("The points numbered by '%s' are no subset of the grid '%s'", name, named[0])
+            elif subset.kind == SELECTIVE:
+                grid = SelectiveReducedGaussianGrid(subset.lats, subset.lons, (dim,))
             else:
-                subset = cf_reduced_gaussian_subset(named[0], self.ds[name].values)
-                if subset is None:
-                    LOG.debug("The points numbered by '%s' are no subset of the grid '%s'", name, named[0])
-                elif subset.kind == SELECTIVE:
-                    grid = SelectiveReducedGaussianGrid(subset.lats, subset.lons, (dim,))
-                else:
-                    # GLOBAL or RECTANGULAR: the subset's spec places its points,
-                    # and its order says whether eckit iterates them the way the
-                    # file holds them
-                    grid = ReducedGaussianGrid(subset.spec, (dim,), point_order=subset.order)
+                # GLOBAL or RECTANGULAR: the subset's spec places its points,
+                # and its order says whether eckit iterates them the way the
+                # file holds them
+                grid = ReducedGaussianGrid(subset.spec, (dim,), point_order=subset.order)
 
         self._reduced_gaussian_cache[key] = grid
         return grid
@@ -961,7 +1001,7 @@ class CoordinateGuesser(ABC):
 
         return candidates[0]
 
-    def _points_per_latitude(self, mapping: Dict[str, Any]) -> Optional[Tuple[Any, bool]]:
+    def _points_per_latitude(self, mapping: Dict[str, Any]) -> Tuple[Optional[Tuple[Any, bool]], bool]:
         """The longitude points per latitude a reduced Gaussian mapping names, and whether they are accumulated.
 
         Either of the two CF attributes names the variable the mapping counts the
@@ -975,10 +1015,18 @@ class CoordinateGuesser(ABC):
 
         Returns
         -------
-        Optional[Tuple[Any, bool]]
-            The values of the table as a 1D array and whether they are the
-            accumulated points per latitude, or ``None`` when the mapping names no
-            usable table.
+        Tuple[Optional[Tuple[Any, bool]], bool]
+            ``(table, unusable)``: the values of the table as a 1D array and
+            whether they are the accumulated points per latitude, and ``False``,
+            when the mapping names a usable table; ``(None, False)`` when it names
+            no table at all, or names the variable of one the data does not hold —
+            a variable cut from its dataset keeps the mapping and loses the table
+            running along the grid's latitudes; ``(None, True)`` when it names a
+            table the data holds but cannot read, one which is not 1D or does not
+            run along the named dimension. The last two cases are told apart
+            because only an absent table leaves the naming of the grid to the
+            mapping's ``gaussian_number``: one which is held and broken names no
+            grid, number or none.
         """
         for attr, accumulated in _POINTS_PER_LATITUDE:
             name = mapping.get(attr)
@@ -987,21 +1035,21 @@ class CoordinateGuesser(ABC):
 
             if name not in self.ds.variables:
                 LOG.debug(f"Points per latitude variable '{name}' not found in dataset")
-                return None
+                return None, False
 
             pl = self.ds[name]
             if pl.ndim != 1:
                 LOG.debug(f"Points per latitude variable '{name}' is not 1D")
-                return None
+                return None, True
 
             latitude = mapping.get("latitude_dimension")
             if isinstance(latitude, str) and latitude and latitude not in pl.dims:
                 LOG.debug(f"Points per latitude variable '{name}' is not along '{latitude}'")
-                return None
+                return None, True
 
-            return pl.values, accumulated
+            return (pl.values, accumulated), False
 
-        return None
+        return None, False
 
     @abstractmethod
     def _is_point(self, c: xr.DataArray, attributes: CoordinateAttributes) -> PointCoordinate | None:
