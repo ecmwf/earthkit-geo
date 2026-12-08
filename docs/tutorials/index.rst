@@ -9,3 +9,4 @@ Tutorials
 
     regrid/index.rst
     polyline/index.rst
+    grids/index.rst

@@ -59,5 +59,4 @@ and classes in `earthkit-geo`.
    autoapi/earthkit/geo/grids/_regrid/array/index
    autoapi/earthkit/geo/grids/_regrid/backends/index
    autoapi/earthkit/geo/grids/_regrid/data/index
-   autoapi/earthkit/geo/grids/_regrid/input/index
    autoapi/earthkit/geo/grids/_regrid/regrid/index

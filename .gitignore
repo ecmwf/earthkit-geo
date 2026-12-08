@@ -370,3 +370,5 @@ _dev
 *.npz
 *.nc
 *.covjson
+
+.opencode
