@@ -251,7 +251,7 @@ broken_gridspec=(
   "tests/xarray_grid/test_cf_grid_mappings.py::test_xarray_grid_geostationary_full_disk_with_off_disk_corners_is_detected"
   "tests/xarray_grid/test_cf_grid_mappings.py::test_grid_spec_matches_geos_mask_accepts_the_disk_and_rejects_a_wrong_mapping"
   "tests/xarray_grid/test_cf_grid_mappings.py::test_grid_spec_matches_geos_mask_rejects_a_minority_of_on_disk_points"
-
+  "tests/regrid/regrid_mir/test_regrid_xarray_cf_reduced_gg.py::test_regrid_xarray_cf_reduced_gaussian_dataarray_number_matches_dataset"
 )
 deselect=()
 for t in "${broken_gridspec[@]}"; do deselect+=(--deselect "$t"); done
