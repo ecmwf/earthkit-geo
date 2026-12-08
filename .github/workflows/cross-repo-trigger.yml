@@ -127,7 +127,7 @@ jobs:
         with:
           client-id: ${{ vars.CI_READER_APP_CLIENT_ID }}
           private-key: ${{ secrets.CI_READER_APP_PRIVATE_KEY }}
-          repositories: earthkit-geo,earthkit-utils,multiurl
+          repositories: earthkit-geo,earthkit-utils
           permissions: contents:read actions:read
       - id: pick
         uses: ecmwf/ci-infrastructure/actions/pick-ref@main
@@ -159,7 +159,7 @@ jobs:
         uses: ecmwf/ci-infrastructure/actions/dispatch-producers@main
         with:
           dispatch-plans: ${{ needs.resolve.outputs.dispatch-plans }}
-          repositories: earthkit-geo,earthkit-utils,multiurl
+          repositories: earthkit-geo,earthkit-utils
           client-id: ${{ vars.CI_DISPATCHER_APP_CLIENT_ID }}
           app-private-key: ${{ secrets.CI_DISPATCHER_APP_PRIVATE_KEY }}
 
@@ -179,7 +179,7 @@ jobs:
         with:
           client-id: ${{ vars.CI_READER_APP_CLIENT_ID }}
           private-key: ${{ secrets.CI_READER_APP_PRIVATE_KEY }}
-          repositories: earthkit-geo,earthkit-utils,multiurl
+          repositories: earthkit-geo,earthkit-utils
           permissions: contents:read actions:read
       - name: Announce image
         uses: ecmwf/ci-infrastructure/actions/announce-image@main
