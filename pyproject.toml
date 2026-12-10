@@ -19,7 +19,7 @@ classifiers = [
   "Programming Language :: Python :: Implementation :: PyPy"
 ]
 dependencies = [
-  "earthkit-utils>=1.0.3",
+  "earthkit-utils>=1.0.3,<2",
   "eckit>=2.5.0.32",
   "filelock",
   "mir-python>=1.30.2.32",
@@ -38,13 +38,10 @@ name = "earthkit-geo"
 optional-dependencies.all = ["cartopy"]
 optional-dependencies.cartography = ["cartopy"]
 optional-dependencies.ci = [
-  "earthkit-utils",
   "pytest",
   "pytest-cov",
   "requests",
   "cartopy",
-  "scipy",
-  "pyproj"
 ]
 optional-dependencies.dev = [
   "earthkit-geo[all,docs,test]"
@@ -65,7 +62,6 @@ optional-dependencies.docs = [
 ]
 optional-dependencies.test = [
   "covjsonkit",
-  "earthkit-utils",
   "pytest",
   "pytest-cov",
   "pytest-timeout",
