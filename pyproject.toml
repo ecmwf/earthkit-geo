@@ -41,7 +41,7 @@ optional-dependencies.ci = [
   "pytest",
   "pytest-cov",
   "requests",
-  "cartopy",
+  "cartopy"
 ]
 optional-dependencies.dev = [
   "earthkit-geo[all,docs,test]"
