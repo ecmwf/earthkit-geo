@@ -7,4 +7,6 @@ Tutorials
 .. toctree::
     :maxdepth: 1
 
-    mir_regrid_xarray.ipynb
+    regrid/index.rst
+    polyline/index.rst
+    grids/index.rst

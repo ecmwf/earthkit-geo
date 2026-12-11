@@ -1,0 +1,8 @@
+# Exemptions from the check-ci-approval pre-commit hook of ecmwf/ci-infrastructure.
+# An entry here is a claim that the job never executes pull request code.
+# Re-check that claim whenever one of these jobs gains a checkout step.
+
+exempt:
+  # Posts the new pull request to Teams; no checkout.
+  - workflow: notify-new-pr.yml
+    jobs: [notify]

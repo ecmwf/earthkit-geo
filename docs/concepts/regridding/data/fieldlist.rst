@@ -14,7 +14,7 @@ When ``in_grid`` is not specified, the input grid is inferred independently for 
 
 1. First, the field's ``geography.grid_spec()`` metadata is used, when available.
 2. If no grid spec can be produced this way, the field's latitude/longitude arrays
-   (``geography.latlons()``) are used instead to build an unstructured lat/lon grid.
+   (``geography.latlons()``) are used instead to build an unstructured lat/lon grid. See :ref:`regridding-unstructured` for more details.
 
 Each field is regridded differently depending on whether it is backed by an actual GRIB message.
 
@@ -23,7 +23,7 @@ GRIB fields
 
 If a field has an associated GRIB message, GRIB-specific regridding is used so that, as far as
 possible, the original GRIB metadata is preserved in the result (only the geometry-related keys
-change). See :ref:`regrid-grib` for further details on how a GRIB message itself is regridded.
+change). See :ref:`regrid-grib-message` for further details on how a GRIB message itself is regridded.
 
 Whenever possible, the GRIB message is regridded directly by the backend, without going through an
 intermediate NumPy array. This fast path is only used when:
@@ -81,4 +81,4 @@ See also
 
 - :ref:`mir-regrid-high`
 - :ref:`precomputed-regrid-high`
-- :ref:`gridspec`
+- :ref:`grid-spec`

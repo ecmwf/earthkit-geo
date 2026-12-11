@@ -11,9 +11,10 @@
 
 Provides :class:`XarrayDataHandler`, the entry point used by the generic
 regrid machinery (see ``..handler.DataHandler``) when the data to regrid is
-an ``xarray.Dataset`` or ``xarray.DataArray``. It uses :mod:`~.loader` to
-identify the geographical variables and their input grid, builds the output
-geography via :class:`XarrayGeographyBuilder`, and regrids each variable
+an ``xarray.Dataset`` or ``xarray.DataArray``. It uses
+:mod:`~earthkit.geo.grids.xarray.loader` to identify the geographical
+variables and their input grid, builds the output geography via
+:class:`XarrayGeographyBuilder`, and regrids each variable
 with ``xarray.apply_ufunc`` (dask-aware) delegating the actual point-to-point
 interpolation to ``..numpy.NumpyDataHandler``.
 """
@@ -24,10 +25,225 @@ import logging
 from earthkit.geo.utils import ensure_list
 
 from ..handler import DataHandler
-from ..utils import create_grid_object
-from .output import XarrayOutputGeographyBuilder
+from ..utils import create_grid_object, scatter_projected_grid
 
 LOG = logging.getLogger(__name__)
+
+
+def _cf_indexed_message(names) -> str:
+    """The error message for data variables numbered by a reduced Gaussian index the data cannot place.
+
+    Parameters
+    ----------
+    names : List
+        The names of the variables which are indexed by a CF
+        ``reduced_gaussian_index`` coordinate whose grid mapping and points per
+        latitude the dataset does not hold (decision A7).
+
+    Returns
+    -------
+    str
+        A message naming the way out: the dataset which holds the tables, or the
+        explicit ``in_grid`` and ``in_dims``.
+    """
+    listed = ", ".join(f"'{name}'" for name in names)
+    return (
+        f"Variable {listed} is indexed by a CF reduced Gaussian point index, but the data does not hold "
+        "the grid mapping and the table of points per latitude or the gaussian_number which place the "
+        "points it numbers. Pass the dataset which holds them, or give an 'in_grid' and the point "
+        "dimension in 'in_dims'."
+    )
+
+
+def _no_grid_message(ds, in_grid, in_dims) -> str:
+    """The error message for a regrid input which holds no regriddable variable.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        The dataset the variables were looked for in (a DataArray input already
+        turned into one by :meth:`XarrayDataHandler.regrid`).
+    in_grid : Any
+        The user's ``in_grid``, or None when no grid was given.
+    in_dims : Any
+        The user's ``in_dims``, or None when no dimensions were given.
+
+    Returns
+    -------
+    str
+        A message naming the way out: the data which describes the grid, or the
+        explicit ``in_grid`` and ``in_dims``.
+    """
+    from earthkit.geo.grids.xarray.loader import reduced_gaussian_indexed
+
+    names = reduced_gaussian_indexed(ds)
+
+    if names and in_grid is None:
+        return _cf_indexed_message(names)
+
+    if in_grid is not None:
+        if in_dims is None:
+            return (
+                "The data does not describe its grid, and no 'in_dims' were given with the 'in_grid': the "
+                "values can only be regridded once the dimensions they number the grid points with are named."
+            )
+        return (
+            f"None of the data variables is regridded on the given 'in_grid': no variable is indexed by all "
+            f"of the given 'in_dims' {ensure_list(in_dims)}. Check the dimension names, or pass data which "
+            "describes its grid."
+        )
+
+    return (
+        "Could not determine the grid of the data: no variable of the input is described by latitude and "
+        "longitude coordinates or by a CF grid mapping earthkit-geo recognises. Pass data which describes "
+        "its grid (e.g. the dataset holding the coordinates or the CF mapping), or give an 'in_grid' and "
+        "its grid dimensions in 'in_dims'."
+    )
+
+
+def _input_grid_mappings(ds) -> set:
+    """The CF grid mapping variables an input object refers to.
+
+    Parameters
+    ----------
+    ds : xr.Dataset or xr.DataArray
+        The data which is being regridded.
+
+    Returns
+    -------
+    Set[Hashable]
+        Every name a ``grid_mapping`` of one of the variables of the input names:
+        the mapping variables of the input, in the plain form of the attribute and
+        in its expanded one (see :func:`~earthkit.geo.grids.xarray.guesser.parse_grid_mapping`).
+
+    Notes
+    -----
+    The reference is read from the attributes of a variable and, failing that,
+    from its encoding, where xarray leaves it once the mapping has been decoded
+    into a coordinate (see :func:`~earthkit.geo.grids.xarray.guesser.cf_reference`).
+    A coordinate goes with the variable it describes, so a mapping decoded that way
+    travels into a regridded result on its own unless it is dropped from there.
+
+    Only a variable refers to a grid mapping in CF, so only variables are read: a
+    ``grid_mapping`` of the dataset as a whole is not one, and names no mapping of
+    its grid, but may well name one of the fields which are regridded with it.
+    """
+    import xarray as xr
+
+    from earthkit.geo.grids.xarray.guesser import cf_reference, parse_grid_mapping
+
+    if isinstance(ds, xr.Dataset):
+        holders = list(ds.variables.values())
+    else:
+        holders = [ds, *ds.coords.values()]
+
+    named = set()
+    for holder in holders:
+        reference = cf_reference(holder, "grid_mapping")
+        if reference:
+            named.update(name for name, _coords in parse_grid_mapping(reference))
+
+    return named
+
+
+def _refer_to_mapping(obj, name, names):
+    """Make the regridded variables of an object refer to a grid mapping by name.
+
+    Parameters
+    ----------
+    obj : xr.Dataset or xr.DataArray
+        The regridded data.
+    name : str
+        The name of the mapping coordinate the variables refer to.
+    names : List
+        The regridded variables of a Dataset; ignored for a DataArray, which
+        refers to the mapping itself.
+
+    Returns
+    -------
+    xr.Dataset or xr.DataArray
+        ``obj``, with the CF ``grid_mapping`` attribute written.
+    """
+    import xarray as xr
+
+    if isinstance(obj, xr.Dataset):
+        for var in names:
+            obj[var].attrs["grid_mapping"] = name
+    else:
+        obj.attrs["grid_mapping"] = name
+
+    return obj
+
+
+def _mapping_under_the_dims(mapping, dims):
+    """The copy of a target grid mapping whose axes are named after the dimensions they number.
+
+    Parameters
+    ----------
+    mapping : TargetGridMapping
+        The mapping of the grid, with its axes named as CF names them.
+    dims : List
+        The geography dimensions of the object the mapping goes into, outermost
+        first: the names its caller gave them.
+
+    Returns
+    -------
+    TargetGridMapping
+        The same mapping, each of whose axes is named after the dimension it
+        numbers. An axis written under the name of its own dimension is that
+        dimension's coordinate, so no dimension has to be renamed for it.
+    """
+    from earthkit.geo.grids.xarray.output import TargetGridAxis, TargetGridMapping
+
+    return TargetGridMapping(
+        name=mapping.name,
+        attrs=dict(mapping.attrs),
+        axes=tuple(
+            TargetGridAxis(str(dims[axis.index]), axis.index, str(dims[axis.index]), axis.values, dict(axis.attrs))
+            for axis in mapping.axes
+        ),
+    )
+
+
+def _check_user_in_dims(var, ek_grid, in_dims) -> None:
+    """Check the user-named grid dimensions of a variable whose data does not describe them.
+
+    Parameters
+    ----------
+    var : xr.DataArray
+        The variable to regrid.
+    ek_grid : Any
+        The eckit-geo grid the values number, given explicitly by the caller.
+    in_dims : List
+        The dimension names taken from the user's ``in_dims`` argument.
+
+    Raises
+    ------
+    ValueError
+        If one of ``in_dims`` does not index the variable, or the values laid
+        out along them do not fill the grid: index-only data of an explicitly
+        given grid is the user's responsibility, but a size which cannot match
+        the grid is a mistake worth naming (decision A8).
+    """
+    import numpy as np
+
+    missing = [str(d) for d in in_dims if d not in var.sizes]
+    if missing:
+        raise ValueError(
+            f"Variable '{var.name}' does not have the dimension(s) {missing} named by 'in_dims'; "
+            f"its dimensions are {list(var.dims)}."
+        )
+
+    shape = getattr(ek_grid, "shape", None)
+    if shape is not None:
+        n_grid = int(np.prod(shape))
+        n_values = int(np.prod([var.sizes[d] for d in in_dims]))
+        if n_values != n_grid:
+            raise ValueError(
+                f"Variable '{var.name}' holds {n_values} values along the dimensions {list(in_dims)} named "
+                f"by 'in_dims', but the given 'in_grid' has {n_grid} points: 'in_grid' and 'in_dims' do "
+                "not describe the same grid."
+            )
 
 
 class XarrayDataHandler(DataHandler):
@@ -61,14 +277,43 @@ class XarrayDataHandler(DataHandler):
             return False
 
     @staticmethod
-    def add_geo_coords(ds, out_coords):
-        """Add the geographical coordinates to the dataset."""
-        dims, coords, coords_dim = out_coords
+    def add_geo_coords(ds, out_coords, dims=None):
+        """Add the geographical coordinates of the grid to a regridded object.
+
+        Parameters
+        ----------
+        ds : xr.Dataset
+            The regridded data.
+        out_coords : Tuple
+            The dimension sizes, the coordinate arrays and the dimensions each
+            coordinate is defined on, as
+            :meth:`~earthkit.geo.grids.xarray.output.XarrayOutputGeographyBuilder.coords`
+            makes them.
+        dims : Optional[List]
+            The names to write those dimensions under, outermost first: the
+            geography dimensions of ``ds``, which are the ones its caller named
+            when it gave an ``out_dims``. The names the builder gives the geography
+            of the grid, by default.
+
+        Returns
+        -------
+        xr.Dataset
+            ``ds``, with the coordinates of the grid on its own dimensions.
+
+        Notes
+        -----
+        A coordinate of the grid is of no use on a dimension the values do not run
+        along, and the values run along the dimensions of the result: the geography
+        is therefore written on those, in the order of the shape of the grid.
+        """
+        sizes, coords, coords_dim = out_coords
 
         import xarray as xr
 
+        named = dict(zip(sizes, dims)) if dims is not None and len(sizes) == len(dims) else {}
+
         for k, v in coords.items():
-            c_dims = {x: dims[x] for x in coords_dim[k]}
+            c_dims = {named.get(x, x): sizes[x] for x in coords_dim[k]}
             ds.coords[k] = xr.Variable(c_dims, v)
 
         return ds
@@ -85,12 +330,12 @@ class XarrayDataHandler(DataHandler):
 
         # This low level check should be replaced by a more robust way to
         # determine if the dataset/array is created from earthkit-data.
+        import xarray as xr
+
         has_earthkit = False
         if "_earthkit" in ds.attrs:
             has_earthkit = True
         else:
-            import xarray as xr
-
             if isinstance(ds, xr.Dataset):
                 for var in ds.data_vars.values():
                     if "_earthkit" in var.attrs:
@@ -144,12 +389,49 @@ class XarrayDataHandler(DataHandler):
         xr.Dataset or xr.DataArray
             The regridded data, with updated geographical coordinates and
             (where possible) an updated grid_spec attribute. The return type
-            matches the type of ``values``.
+            matches the type of ``values``. Chunked (dask-backed) input stays
+            lazy: the result is only computed by the caller, and its geography
+            already describes the grid the backend produces (see
+            :meth:`_regrid_variable`). When no ``out_dims`` are given, the
+            geographical dimensions follow the grid the backend returns: they
+            are derived from the requested grid and renamed to the geography
+            of the returned one if the two classify it differently; a
+            requested ``out_dims`` is never renamed.
+
+            A target which is a plain reduced Gaussian grid, global or with an
+            area, is encoded with the CF ``reduced_gaussian`` grid mapping: its
+            points are numbered by a ``reduced_gaussian_index`` dimension
+            coordinate holding their index on the global grid, in that increasing
+            order, and a Dataset carries the global latitude lines, the points
+            per latitude and the grid mapping alongside the regridded variables
+            (decisions D2 and D3). A DataArray holds none of those tables, so it
+            keeps the latitude and longitude of every point (decision D4). Any
+            other target, and a reduced Gaussian grid the encoding does not
+            cover, is written as it was: on a ``values`` dimension with
+            per-point coordinates.
+
+            Whatever the target, nothing of the ``grid_mapping`` the input carried
+            is left in the result: neither the attribute, in the attributes or in
+            the encoding of a variable, nor the variable it named (decision A6). A
+            target CF describes with a grid mapping of its own — a rotated
+            latitude/longitude grid, a grid in the plane of a projection or a
+            HEALPix one — then gets that mapping written into the output: a scalar
+            coordinate carrying the projection, the axes it needs as the dimension
+            coordinates of the field, and every regridded variable referring to it,
+            so that the grid the values are on is read back from the result alone,
+            with no trace of the one it came from (decisions D3 and D6). A rotated
+            frame is written under the names CF gives it, ``rlat`` and ``rlon``,
+            which renames the geography dimensions the handler derived; dimensions
+            the caller named with ``out_dims`` keep their names, and the geography
+            of the grid and the axes of its mapping are written onto them.
 
         Raises
         ------
         ValueError
-            If the input grid or input dimensions cannot be determined and are not provided.
+            If the input grid or input dimensions cannot be determined and are not provided, if a
+            variable of the input is numbered by a CF reduced Gaussian index which the data cannot
+            place and no ``in_grid`` is given, or if the CF encoding of a target grid finds a name
+            it needs taken by the regridded data (decisions A9 and D3).
         """
         ds = values
         kwargs = kwargs.copy()
@@ -166,13 +448,33 @@ class XarrayDataHandler(DataHandler):
 
         import xarray as xr
 
-        from .loader import variables as get_variables
+        from earthkit.geo.grids.xarray.loader import reduced_gaussian_indexed
+        from earthkit.geo.grids.xarray.loader import variables as get_variables
+        from earthkit.geo.grids.xarray.output import XarrayOutputGeographyBuilder
 
         input_is_dataset = isinstance(ds, xr.Dataset)
         if not input_is_dataset:
             ds = ds.to_dataset()
 
-        variables = get_variables(ds, user_ek_grid=in_grid)
+        variables = get_variables(ds, user_ek_grid=in_grid, user_in_dims=in_dims_arg)
+
+        if not variables:
+            raise ValueError(_no_grid_message(ds, in_grid, in_dims_arg))
+
+        if in_grid is None:
+            # a variable numbered by a CF reduced Gaussian index whose mapping the
+            # dataset cannot resolve is not lost among the variables which did:
+            # it sits on the points of a grid nobody described, and the result
+            # would silently leave it out (decision A7). One with usable per-point
+            # latitudes and longitudes was regridded through them, so it is in the
+            # variables found; only those which are in none of them are named. A
+            # variable the dataset declares auxiliary is never named: the loader
+            # skips it as data whatever tables the dataset holds. An explicitly
+            # given 'in_grid' takes the data as it stands (decision A8).
+            regridded = {v.name for v in variables}
+            unresolved = [name for name in reduced_gaussian_indexed(ds) if name not in regridded]
+            if unresolved:
+                raise ValueError(_cf_indexed_message(unresolved))
 
         for v in variables:
             if v.ek_grid is None:
@@ -183,20 +485,21 @@ class XarrayDataHandler(DataHandler):
                     )
                 else:
                     raise ValueError("Could not determine grid from 'in_grid' argument.")
-            if not v.geo_dims:
-                if in_dims_arg is None:
-                    raise ValueError(
-                        f"Could not determine grid dimensions for variable {v.name} from dataset. Please provide "
-                        "an 'in_dims' argument."
-                    )
-                else:
-                    raise ValueError(
-                        f"Dimensions for variable {v.name} from dataset do not match the provided 'in_dims' argument."
-                    )
+            if not v.geo_dims and in_dims_arg is None:
+                # without detected grid dimensions the variable can only be regridded
+                # through the ones the caller named; a variable with neither is no
+                # geographical variable at all, and the loader did not return it
+                raise ValueError(
+                    f"Could not determine grid dimensions for variable {v.name} from dataset. Please provide "
+                    "an 'in_dims' argument."
+                )
 
         # the output geography builder which can provide the output grid and the output coordinates
         out_geo = XarrayOutputGeographyBuilder(out_grid)
 
+        # The output dimensions are taken from the user or, failing that, derived
+        # from the REQUESTED grid; they are matched to the geography of the grid
+        # the backend really returns at the end of this method.
         out_dims = out_dims_arg
         if out_dims is None:
             out_dims = out_geo.geo_dims()
@@ -216,6 +519,17 @@ class XarrayDataHandler(DataHandler):
             if res_out_grid is None:
                 res_out_grid = res_out_grid_v
 
+        # the variables which sit on the target grid: the mapping of that grid is
+        # written for them, and for nothing else the result may hold
+        regridded_names = list(ds_out.data_vars)
+
+        # a CF grid mapping names a variable of the dataset which describes it, and
+        # the regridded result is not that dataset: the attribute of the input would
+        # point at nothing, whatever grid the values are now on, and a mapping decoded
+        # into a coordinate of the input would go on describing the grid the values
+        # came from (decision A6)
+        ds_out = self.drop_grid_mapping(ds_out, _input_grid_mappings(ds))
+
         # for a DataArray input will return a single DataArray instead of a Dataset
         if not input_is_dataset:
             ds_out = ds_out[list(ds.keys())[0]]
@@ -224,10 +538,192 @@ class XarrayDataHandler(DataHandler):
         # with the new grid spec
         out_grid = create_grid_object(res_out_grid)
         out_geo = XarrayOutputGeographyBuilder(out_grid)
-        ds_out = self.add_geo_coords(ds_out, out_geo.coords())
+
+        # The dimensions to regrid onto were derived above from the REQUESTED grid,
+        # while the coordinates are built from the grid the backend really returned.
+        # The two can classify their geography differently (e.g. the requested
+        # regular mesh becomes, after the backend adjusted it, a grid without
+        # distinct latitudes/longitudes), so when the caller did not choose the
+        # dimensions, follow the final geography and rename them. A rename only
+        # touches the dimension labels and works on a lazy result too; a
+        # user-provided out_dims always wins and is never renamed.
+        if out_dims_arg is None:
+            final_dims = out_geo.geo_dims()
+            if final_dims != out_dims:
+                if len(final_dims) != len(out_dims):
+                    raise ValueError(
+                        f"Cannot match the output dimensions {out_dims} of the regridded data to the "
+                        f"geography dimensions {final_dims} of the grid the backend returned: they "
+                        "differ in number. Please provide an 'out_dims' argument."
+                    )
+                clash = sorted(set(final_dims) & (set(ds_out.sizes) - set(out_dims)))
+                if clash:
+                    raise ValueError(
+                        f"Cannot rename the output dimensions {out_dims} of the regridded data to "
+                        f"{final_dims}: the result already has the dimensions {clash}. Please "
+                        "provide an 'out_dims' argument."
+                    )
+                ds_out = ds_out.rename(dict(zip(out_dims, final_dims)))
+        else:
+            final_dims = out_dims
+
+        # A plain reduced Gaussian target is written as a CF reduced Gaussian grid,
+        # which also says how its values are ordered; anything else, and a reduced
+        # Gaussian grid the encoding does not cover (decision A10), keeps the
+        # per-point coordinates of the geography (decisions D3 and D4).
+        if out_geo.cf_reduced_gaussian is not None and len(final_dims) == 1 and final_dims[0] in ds_out.dims:
+            ds_out = out_geo.add_cf_reduced_gaussian(ds_out, final_dims[0], as_dataset=input_is_dataset)
+        else:
+            # the geography of the grid, on the dimensions the result has: whatever
+            # those are named, the caller's names included, the coordinates of the
+            # grid locate the values and so go on the dimensions the values run along
+            ds_out = self.add_geo_coords(ds_out, out_geo.coords(), final_dims)
+
+        # The grid the values are now on, written into them the way CF describes it:
+        # what lets the reader find the target grid in the output alone (decision D3).
+        ds_out = self.add_cf_target_mapping(ds_out, out_geo, final_dims, regridded_names, derived=out_dims_arg is None)
+
         ds_out = self.update_attributes(ds_out, out_grid)
 
         return ds_out
+
+    @staticmethod
+    def drop_grid_mapping(ds, mappings=()):
+        """Remove every trace of the CF grid mapping the input carried from a regridded object.
+
+        The attribute names the variable of the input dataset which carries the
+        attributes of the grid the values came from. The result is on another grid
+        and holds nothing that variable described, so the reference would dangle
+        (decision A6). Everything the reference is made of goes with it: the
+        attribute, whether it sits in the attributes of a variable or in its
+        encoding, and the coordinate it names — a mapping decoded into a coordinate
+        travels with the field it describes, and would otherwise be regridded data
+        pointing at the grid it left behind. No data variable of the result is ever
+        dropped: the values it holds are the ones the caller asked for. A Dataset on
+        a grid with a CF encoding gets the mapping of its target back, from
+        :meth:`~earthkit.geo.grids.xarray.output.XarrayOutputGeographyBuilder.add_cf_reduced_gaussian`
+        or from :meth:`add_cf_target_mapping`.
+
+        Parameters
+        ----------
+        ds : xr.Dataset or xr.DataArray
+            The regridded data.
+        mappings : Iterable
+            The names of the mapping variables the input refers to, as
+            :func:`_input_grid_mappings` collects them. Only those of them which are
+            a coordinate of ``ds`` are dropped.
+
+        Returns
+        -------
+        xr.Dataset or xr.DataArray
+            The object without the mappings: a new one, because dropping variables
+            copies the data which held them.
+        """
+        import itertools
+
+        import xarray as xr
+
+        if isinstance(ds, xr.Dataset):
+            variables = ds.variables.values()
+        else:
+            variables = itertools.chain([ds.variable], ds.coords.values())
+
+        for var in variables:
+            for holder in (var.attrs, var.encoding):
+                holder.pop("grid_mapping", None)
+        for holder in (ds.attrs, ds.encoding):
+            holder.pop("grid_mapping", None)
+
+        # Only a coordinate of the result can be the mapping the input named: a data
+        # variable of it holds the values which were just regridded, however the input
+        # referred to it, and a dimension is the shape of those values, not the grid
+        # which describes them.
+        if isinstance(ds, xr.Dataset):
+            candidates = set(ds.variables) - set(ds.data_vars)
+        else:
+            candidates = set(ds.coords)
+        taken = candidates - set(ds.dims) - {getattr(ds, "name", None)}
+        drop = sorted(str(name) for name in set(mappings) & taken)
+
+        return ds.drop_vars(drop) if drop else ds
+
+    @staticmethod
+    def add_cf_target_mapping(obj, out_geo, dims, names, derived):
+        """Write the CF grid mapping of the target grid into a regridded object.
+
+        The mapping says which grid the regridded values sit on, and the axes which
+        go with it say where the points of that grid are: together they are what
+        lets :func:`~earthkit.geo.grids.xarray.loader.variables` detect the target
+        again in the output alone, without the input it came from (decision D3).
+        The targets CF describes this way are a rotated latitude/longitude grid, a
+        grid in the plane of a projection and a HEALPix one; a plain regular grid, a
+        scattered one and a reduced Gaussian one are not written here — the first
+        two by their coordinates, the last by
+        :meth:`~earthkit.geo.grids.xarray.output.XarrayOutputGeographyBuilder.add_cf_reduced_gaussian`.
+
+        Parameters
+        ----------
+        obj : xr.Dataset or xr.DataArray
+            The regridded data, its geography already written into it.
+        out_geo : XarrayOutputGeographyBuilder
+            The builder of the grid the backend returned.
+        dims : List
+            The geography dimensions of ``obj``, outermost first.
+        names : List
+            The regridded variables of ``obj`` which sit on the grid.
+        derived : bool
+            Whether these dimensions are the ones the handler derived from the grid,
+            rather than the ones the caller named with ``out_dims``.
+
+        Returns
+        -------
+        xr.Dataset or xr.DataArray
+            ``obj``, with the mapping written into it, or as it was when the grid has
+            no CF mapping of its own.
+
+        Raises
+        ------
+        ValueError
+            If a name the mapping needs is taken by the data already, or an axis
+            holds another number of points than the dimension it is written on.
+
+        Notes
+        -----
+        Derived dimensions follow the names CF gives the axes of the grid they
+        number, so the frame of a rotated output is named ``rlat`` and ``rlon``
+        (decision D6). Named ones keep the caller's names: the mapping is still
+        written, with its axes as the dimension coordinates of the field under the
+        names the caller gave the dimensions they number. Nothing here renames a
+        dimension a caller named.
+        """
+        from earthkit.geo.grids.xarray.output import cf_target_clash
+
+        mapping = out_geo.cf_target_mapping(dims)
+        if mapping is None:
+            return obj
+
+        if derived:
+            return out_geo.add_cf_target_mapping(obj, dims=dims, variables=names)
+
+        mapping = _mapping_under_the_dims(mapping, dims)
+
+        clash = cf_target_clash(obj, mapping)
+        if clash:
+            raise ValueError(
+                f"Cannot write the CF grid mapping '{mapping.name}' of the grid '{out_geo.grid.spec}' "
+                f"into the regridded data: the mapping writes {', '.join(clash)}."
+            )
+
+        for axis in mapping.axes:
+            size = obj.sizes.get(axis.dim)
+            if size is None or size != len(axis.values):
+                raise ValueError(
+                    f"Cannot write the '{axis.name}' axis of the CF grid mapping '{mapping.name}' of "
+                    f"the grid '{out_geo.grid.spec}' into the regridded data: the axis holds "
+                    f"{len(axis.values)} points, the dimension '{axis.dim}' of the data has {size}."
+                )
+
+        return _refer_to_mapping(obj.assign_coords(mapping.coords(dims)), mapping.name, names)
 
     def _regrid_variable(self, backend, variable, out_grid, in_dims_arg, out_dims, **kwargs):
         """Regrid a single variable using ``xarray.apply_ufunc``.
@@ -237,7 +733,8 @@ class XarrayDataHandler(DataHandler):
         backend : Any
             The backend providing the ``regrid`` method.
         variable : Variable
-            The variable to regrid, as produced by :func:`~.loader.variables`.
+            The variable to regrid, as produced by
+            :func:`~earthkit.geo.grids.xarray.loader.variables`.
         out_grid : Any
             The output grid.
         in_dims_arg : Optional[List[str]]
@@ -254,6 +751,19 @@ class XarrayDataHandler(DataHandler):
         Tuple[xr.DataArray, Any]
             The regridded ``xr.DataArray`` and the (possibly updated) output
             grid spec as returned by the point-to-point regrid method.
+
+        Notes
+        -----
+        A backend may interpolate onto another grid than the one that was asked
+        for (see :meth:`~earthkit.geo.grids._regrid.backends.mir.MirBackend.regrid`),
+        so the grid spec of the result is the one it reports, not the requested
+        one. ``apply_ufunc`` only learns it while running the backend, which for
+        a dask-backed variable happens when the graph is computed, long after the
+        output sizes of the graph have been fixed. For that case the backend is
+        therefore run once here on a dummy slice of the geographical dimensions
+        before the graph is built, and the output sizes and the result grid come
+        from the spec that probe returns. Eager variables are untouched by this:
+        their backend is called exactly as often as before.
         """
 
         # regrid() can change the specified output gridspec.
@@ -312,13 +822,73 @@ class XarrayDataHandler(DataHandler):
 
         in_dims = ensure_list(in_dims)
 
+        if variable.geo_dims is None:
+            # the grid dimensions are only what the user named: they must index
+            # the variable and hold exactly as many values as the grid has
+            # points (index-only data, see the loader fallback and decision A8)
+            _check_user_in_dims(var, variable.ek_grid, in_dims)
+
+        # A detected grid whose longitude axis holds both edges of the globe
+        # repeats its first meridian as its last column, which eckit counts as
+        # that meridian rather than as one of the grid's own: the values have to
+        # leave the column out to number the grid's points, or the backend gets
+        # one more of them than the grid has (see the loader's
+        # repeated_lon_dim, set by the detection). The cut stays lazy for a
+        # dask-backed variable, and the probe below sizes its dummy slice on the
+        # trimmed variable; the output is rebuilt on the output grid, which
+        # holds no repeated column.
+        if variable.repeated_lon_dim is not None:
+            var = var.isel({variable.repeated_lon_dim: slice(0, -1)})
+
+        # The points of a CF reduced Gaussian sub-area are held in the order of
+        # the file's index, which the detected eckit grid of its area may scan
+        # in another order: gather the values into the order of the grid the
+        # backend is given (decision A2). The loader only hands out a point
+        # order for a grid it detected itself, so values of an explicitly given
+        # grid are regridded as they stand (decision A8); the indexing stays
+        # lazy for a dask-backed variable.
+        if variable.point_order is not None:
+            if len(in_dims) != 1:
+                raise ValueError(
+                    f"Variable '{variable.name}' is reordered onto its grid along its single grid "
+                    f"dimension, but is regridded along {len(in_dims)} dimensions {in_dims}."
+                )
+            var = var.isel({in_dims[0]: variable.point_order})
+
         exclude_dims = set()
         if set(in_dims) == set(out_dims):
             exclude_dims = set(in_dims)
 
-        in_grid = variable.ek_grid
+        # Backends cannot be expected to parse a PROJ-source projected input grid
+        # (e.g. the regular_xy grid the loader detects from a CF grid mapping), so
+        # the handler converts it here into the unstructured lat/lon grid of its
+        # points, which every backend reads (see scatter_projected_grid). Only the
+        # input grid is converted: the output grid must keep its own shape.
+        in_grid = scatter_projected_grid(variable.ek_grid)
 
         method = _RegridMethod(in_grid, out_grid, **kwargs)
+
+        # With a dask-backed variable apply_ufunc() does not run the backend while
+        # it builds the graph, so the grid the backend really produces is still
+        # unknown at that point (see the Notes above). Ask for it with one dummy
+        # call on a slice of the geographical dimensions only, in the in_dims order
+        # the backend is handed the data in. The probe costs one full spatial
+        # interpolation of one slice; whether MIR reuses the weights it computed
+        # for it depends on its configuration and on the worker process, so
+        # correctness must not rely on that reuse.
+        lazy = var.chunks is not None
+        if lazy:
+            import numpy as np
+
+            method(np.zeros(tuple(var.sizes[dim] for dim in in_dims), dtype=var.dtype))
+
+        # The shape the output sizes of the graph are taken from: the grid of the
+        # probe when there was one, and the requested grid otherwise, whose shape
+        # the backend cannot disagree with before apply_ufunc() has run it.
+        if lazy and method.out_grid is not None:
+            out_grid_shape = create_grid_object(method.out_grid).shape
+        else:
+            out_grid_shape = out_grid.shape
 
         import xarray as xr
 
@@ -331,14 +901,19 @@ class XarrayDataHandler(DataHandler):
             vectorize=True,
             dask="parallelized",
             dask_gufunc_kwargs={
-                "output_sizes": {dim: out_grid.shape[i] for i, dim in enumerate(out_dims)},
+                "output_sizes": {dim: out_grid_shape[i] for i, dim in enumerate(out_dims)},
                 "allow_rechunk": True,
             },
             output_dtypes=[var.dtype],
             keep_attrs="identical",
         )
 
-        res_out_grid = method.out_grid.copy() if method.out_grid is not None else method.out_grid
+        # The grid spec the backend reported, which the caller builds the output
+        # geography from. Only a plain spec is copied: it is the value the method
+        # keeps updating, and a Grid has no copy() to take a defensive copy with.
+        res_out_grid = method.out_grid
+        if isinstance(res_out_grid, dict):
+            res_out_grid = res_out_grid.copy()
         return res, res_out_grid
 
 

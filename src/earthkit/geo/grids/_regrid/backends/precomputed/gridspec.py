@@ -66,7 +66,7 @@ class _GridWrapper(dict):
             for a few other grid families ``eckit.geo.Grid`` cannot parse
             reliably, and :class:`_EckitGridWrapper` otherwise.
         """
-        # in some environments eckit.geoGrid generate a lot of erros when
+        # in some environments eckit.geoGrid generate a lot of errors when
         # initializing with some specific gridspecs. We use dedicated classes
         # for these gridspecs to avoid the issue.
         if isinstance(d, dict):
@@ -119,7 +119,7 @@ class _GridWrapper(dict):
 
     @property
     def type(self):
-        """Str or None: The eckit-geo grid type, e.g. ``"regular-ll"``, ``"healpix"``."""
+        """Str or None: The eckit-geo grid type, e.g. ``"regular_ll"``, ``"HEALPix"``."""
         return None
 
     @property
@@ -237,7 +237,7 @@ class _EckitGridWrapper(_GridWrapper):
 
     @property
     def type(self):
-        """str: The eckit-geo grid type, e.g. ``"regular-ll"``, ``"healpix"``."""
+        """str: The eckit-geo grid type, e.g. ``"regular_ll"``, ``"HEALPix"``."""
         return self._grid_object.type
 
     @property

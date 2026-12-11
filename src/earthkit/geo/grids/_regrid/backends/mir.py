@@ -13,8 +13,6 @@ Provides :class:`MirBackend`, which delegates point-to-point interpolation
 (of arrays and GRIB messages) to the MIR C++ library via its Python bindings.
 """
 
-from warnings import warn
-
 from . import Backend
 
 
@@ -24,87 +22,42 @@ class MirBackend(Backend):
     name = "mir"
 
     @staticmethod
-    def normalise_area(area):
-        """Normalise an ``area`` value into the string format MIR expects.
-
-        Parameters
-        ----------
-        area : str, list or tuple
-            The area, either already a string, or a 4-element
-            ``[north, west, south, east]`` sequence.
-
-        Returns
-        -------
-        str
-            ``area`` unchanged if it was already a string, otherwise its
-            4 elements joined with ``"/"``.
-
-        Raises
-        ------
-        ValueError
-            If ``area`` is neither a string nor a 4-element list/tuple.
-        """
-        if isinstance(area, str):
-            return area
-        if isinstance(area, (list, tuple)):
-            if len(area) == 4:
-                return "/".join(map(str, area))
-
-        raise ValueError(f"Invalid area format: {area}")
-
-    @staticmethod
-    def adjust_options(grid, kwargs):
-        """Move a temporary ``"area"`` grid-spec key into the MIR job options.
-
-        This is a temporary workaround for representing ``area`` in a grid
-        spec: MIR expects it as a job option, not a grid-spec key.
-
-        Parameters
-        ----------
-        grid : dict
-            The (output) grid spec, possibly containing an ``"area"`` key.
-        kwargs : dict
-            The extra MIR job options to update.
-
-        Returns
-        -------
-        Tuple[dict, dict]
-            ``(grid, kwargs)`` unchanged if ``grid`` has no ``"area"`` key,
-            otherwise copies of both with ``"area"`` removed from ``grid``
-            and added (normalised via :meth:`normalise_area`) to ``kwargs``.
-        """
-        # TODO: remove this once we have a better way to handle area in gridspec
-        if "area" in grid:
-            warn(
-                "The area key is a temporary workaround for area in gridspec",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            grid = grid.copy()
-            kwargs = kwargs.copy()
-            area = grid.pop("area")
-            kwargs["area"] = MirBackend.normalise_area(area)
-        return grid, kwargs
-
-    @staticmethod
     def get_grid_spec(grid):
         """Return the grid spec dict for ``grid``.
 
         Parameters
         ----------
-        grid : eckit.geo.Grid or dict
+        grid : eckit.geo.Grid|dict|str
             The grid, either as a ``Grid`` object or an already-plain spec.
 
         Returns
         -------
-        dict
+        dict | str
             ``grid.spec`` if ``grid`` is a ``Grid`` instance, otherwise
-            ``grid`` unchanged.
+            ``grid`` unchanged. There is a special treatment for unstructured
+            grids (see Notes). If ``grid`` is a dict or JSON string, it is
+            returned as-is.
+
+
+        Notes
+        -----
+        MIR (>= 1.30.2) accepts the grid specification either as a ``Grid`` object, as
+        a plain dictionary or as a JSON string. In former versions the ``Grid`` object
+        was not supported and the spec was extracted from it and passed to MIR as a
+        plain dictionary. We keep this behaviour for backward compatibility, but will
+        likely change it in future versions.
+
+        Unstructured grids, at present, require a special treatment. For these grids, the
+        most performant option is to pass the "uid" wrapped in a plain dictionary.
+        This may be subject to change in future versions of MIR.
         """
         from eckit.geo import Grid
 
         if isinstance(grid, Grid):
-            return grid.spec
+            if grid.type in ("unstructured_ll", "unstructured"):
+                grid = {"uid": grid.uid}
+            else:
+                return grid.spec
         return grid
 
     def regrid(
@@ -137,14 +90,8 @@ class MirBackend(Backend):
         import mir
         import numpy as np
 
-        kwargs = {
-            "interpolation": interpolation,
-        }
-
         in_grid = self.get_grid_spec(in_grid)
         out_grid = self.get_grid_spec(out_grid)
-
-        out_grid, kwargs = self.adjust_options(out_grid, {})
 
         # mir.ArrayInput requires a C-contiguous array but apply_ufunc's dim
         # reordering can produce non-contiguous views. No-op if already contiguous.
@@ -156,8 +103,6 @@ class MirBackend(Backend):
         job = mir.Job()
         job.set("grid", out_grid)
         job.set("interpolation", interpolation)  # NOTE: needs generalisation
-        for k, v in kwargs.items():
-            job.set(k, v)
 
         job.execute(input, out)
 
@@ -200,8 +145,6 @@ class MirBackend(Backend):
         kremove = [k for k, v in kwargs.items() if v == "automatic"]
         for k in kremove:
             del kwargs[k]
-
-        out_grid, kwargs = self.adjust_options(out_grid, kwargs)
 
         in_data = mir.GribMemoryInput(message)
         out = BytesIO()
