@@ -5,7 +5,9 @@ name: Downstream runner (earthkit-geo)
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows:
+      - CI
+      - CI (fork)
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -20,7 +22,7 @@ on:
         type: string
 
 concurrency:
-  group: trigger-downstream-runner-${{ github.event.workflow_run.head_sha || inputs.pull-request }}
+  group: trigger-downstream-runner-${{ (github.event.workflow_run.name == 'CI (fork)' && github.event.workflow_run.display_title) || github.event.workflow_run.head_sha || inputs.pull-request }}
   cancel-in-progress: true
 
 jobs:
@@ -51,6 +53,7 @@ jobs:
         uses: ecmwf/ci-infrastructure/actions/resolve-dispatch-context@main
         with:
           pull-request: ${{ inputs.pull-request }}
+          fork-ci-workflow: ci-fork.yml
     needs: [ci-approval]
 
   label-gate:
@@ -115,7 +118,7 @@ jobs:
           client-id: ${{ vars.CI_READER_APP_CLIENT_ID }}
           private-key: ${{ secrets.CI_READER_APP_PRIVATE_KEY }}
           repositories: earthkit-data,earthkit-geo,earthkit-utils
-          permissions: contents:read actions:read
+          permissions: contents:read actions:read pull-requests:read
       - name: Pin the commits the upstream's CI resolved
         env:
           GH_TOKEN: ${{ steps.mint.outputs.token }}
