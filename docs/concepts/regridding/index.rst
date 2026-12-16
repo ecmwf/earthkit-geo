@@ -8,3 +8,5 @@ Regridding
 
    mir/index
    precomputed/index
+   data/index
+   unstructured

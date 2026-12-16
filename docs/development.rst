@@ -40,6 +40,12 @@ To run the test suite, you can use the following command:
 
     pytest
 
+The ``earthkit-data`` package is not installed by the extras, because it depends on earthkit-geo itself. Tests that need it are skipped when it is missing. To enable them, install it by hand:
+
+.. code-block:: shell
+
+    pip install earthkit-data
+
 
 Build documentation
 -------------------

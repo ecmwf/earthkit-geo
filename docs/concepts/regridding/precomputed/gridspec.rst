@@ -1,116 +1,66 @@
-.. _gridspec-precomputed:
+.. _precomputed-gridspec:
 
-Gridspecs (for precomputed weights)
-=====================================
+Precomputed gridspecs
+=====================
 
-A gridspec describes spatial grids in the form a dict.
+A gridspec is the spec of a ``Grid`` object (:ref:`grid-object`): a dict of
+keys that describes a grid completely (:ref:`grid-spec`). With the
+precomputed backend, the source and target grids of a regridding,
+``in_grid`` and ``out_grid``, are each given as a gridspec.
 
-.. warning::
+Regridding only works for the source-target gridspec pairs listed in the
+:ref:`weights inventory <precomputed_inventory>`, which is the authoritative
+list of what is available. In addition:
 
-    The gridspec format is not finalised yet and may change in future releases. Subarea specification is not yet supported.
+- only global grids are supported
+- for regular latitude-longitude grids, only the default scanning mode used
+  at ECMWF is supported (values start at North-West and follow in
+  consecutive rows from West to East)
+- for ORCA grids, only the ``linear`` and ``nearest-neighbour``
+  interpolation methods are supported
 
+Supported gridspec forms
+------------------------
 
-The gridspecs supported when :ref:`regridding <precomputed-backend>` with the ``precomputed`` backend are summarised below:
+The gridspecs in the :ref:`inventory <precomputed_inventory>` use the
+following forms. The "Role" column says whether the form appears as a
+source grid, as a target grid, or as both.
 
+.. list-table:: Gridspec forms in the precomputed inventory
+   :widths: 32 30 14 24
+   :header-rows: 1
 
+   * - Form
+     - Example
+     - Role
+     - Grid documentation
+   * - ``O<N>`` reduced Gaussian, octahedral
+     - ``{"grid": "O320"}``
+     - source, target
+     - :ref:`grid-gaussian`
+   * - ``N<N>`` reduced Gaussian, non-octahedral
+     - ``{"grid": "N320"}``
+     - source, target
+     - :ref:`grid-gaussian`
+   * - ``[dlon, dlat]`` regular latitude-longitude
+     - ``{"grid": [0.25, 0.25]}``
+     - source, target
+     - :ref:`grid-regular-ll`
+   * - ``H<N>`` HEALPix, ring order (the default)
+     - ``{"grid": "H1024"}``
+     - source
+     - :ref:`grid-healpix`
+   * - ``H<N>`` HEALPix, nested order
+     - ``{"grid": "H1024", "order": "nested"}``
+     - source
+     - :ref:`grid-healpix`
+   * - ORCA grid
+     - ``{"grid": "eORCA025_T"}``
+     - source
+     - :ref:`grid-orca`
 
-Global octahedral reduced Gaussian grid
-------------------------------------------
+.. seealso::
 
-The ``grid`` format is::
-
-    [Oo]XXX
-
-where *XXX* is the number of latitude lines between the pole and equator. For details about this grid, see `here <https://confluence.ecmwf.int/display/FCST/Introducing+the+octahedral+reduced+Gaussian+grid>`_.
-
-Example:
-
-.. code-block::
-
-    {"grid": "O320"}
-    {"grid": "o320"}
-
-
-Global (non-octahedral) reduced Gaussian grid
-------------------------------------------------
-
-The ``grid`` format is::
-
-    [Nn]XXX
-
-where *XXX* is the number of latitude lines between the pole and equator. For details about this grid, see `here <https://confluence.ecmwf.int/display/FCST/Gaussian+grids>`_.
-
-Example:
-
-.. code-block::
-
-    {"grid": "N320"}
-    {"grid": "n320"}
-
-
-Global regular latitude-longitude grid
-----------------------------------------
-
-The ``grid`` format is::
-
-    [DLON, DLAT]
-
-where *DLON* and *DLAT* are the increments in degrees in longitudes and latitudes, respectively. This grid definition uses the default scanning mode used at ECMWF: values start at North-West and follow in consecutive rows from West to East, where West is always the 0° meridian.
-
-Example:
-
-.. code-block::
-
-    {"grid": [1, 1]}
-
-
-
-HEALPix nested grid
-------------------------------------------
-
-The ``grid`` format is::
-
-    [Hh]XXX
-
-The ``order`` must be set to ``"nested"``. For details about this grid, see `here  <https://en.wikipedia.org/wiki/HEALPix>`_.
-
-Example:
-
-.. code-block::
-
-    {"grid": "H512", "order": "nested"}
-    {"grid": "h512", "order": "nested"}
-
-
-HEALPix ring grid
-------------------------------------------
-
-The ``grid`` format is::
-
-    [Hh]XXX
-
-The ``order`` can be omitted or set to ``"ring"``.  For details about this grid, see `here  <https://en.wikipedia.org/wiki/HEALPix>`_.
-
-Example:
-
-.. code-block::
-
-    {"grid": "H512", "order": "ring"}
-    {"grid": "H512"}
-    {"grid": "h512"}
-
-
-ORCA grid
-------------------------------------------
-
-The ``grid`` format is::
-
-    eORCAXXX_subtype
-
-The ``subtype`` must be "T", "U", "V" or "W".
-
-Example:
-
-.. code-block::
-
-    {"grid": "eORCA025_T"}
+    :ref:`grid-ref-grids` for the spec keys of these grids, and the
+    :ref:`inventory pages <precomputed_inventory>` for the exact
+    source-target combinations with available weights.
