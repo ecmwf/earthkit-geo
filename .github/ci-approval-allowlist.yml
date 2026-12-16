@@ -4,5 +4,5 @@
 
 exempt:
   # Posts the new pull request to Teams; no checkout.
-  - workflow: notify-new-pr.yml
-    jobs: [notify]
+- workflow: notify-new-pr.yml
+  jobs: [notify]
