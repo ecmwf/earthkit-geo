@@ -9,13 +9,16 @@
 from pathlib import Path
 
 import pytest
-from scipy.sparse import load_npz
+from scipy.sparse import csr_array, load_npz
 
 from earthkit.geo.utils.mir import mir_cached_matrix_to_array, mir_make_matrix
 
 L1 = [1.0, 2.0, 3.0, 4.0]
 L2 = [1.1, 1.9, 3.1, 3.9]
 L3 = [5.0]
+
+# TODO the skipped tests below pass with mir-python>=2.0.0: remove their skip markers once it is released and required
+# (see pyproject.toml)
 
 
 @pytest.mark.skip(reason="This test is disabled until further integration.")
@@ -144,6 +147,51 @@ def test_make_matrix_unstructured_to_unstructured_alternate(tmp_path, in_lat, in
 
     array = mir_cached_matrix_to_array(mat)
     assert array.shape == (len(out_lat), len(in_lat))
+
+
+@pytest.mark.skip(reason="This test is disabled until further integration.")
+@pytest.mark.parametrize(
+    "grids, shape",
+    [
+        (dict(in_grid=dict(grid="h2"), out_grid=dict(grid=[30, 30])), (12 * 7, 48)),
+        (dict(in_lat=L1, in_lon=L2, out_grid=dict(grid="h2")), (48, 4)),
+        (dict(in_grid=dict(grid="h2"), out_lat=L2, out_lon=L1), (4, 48)),
+        (dict(in_lat=L1, in_lon=L2, out_lat=L2 + L3, out_lon=L1 + L3), (5, 4)),
+    ],
+)
+def test_make_matrix_returned(grids, shape):
+    array = mir_make_matrix(**grids, interpolation="nn")
+
+    assert isinstance(array, csr_array)
+    assert array.shape == shape
+
+
+@pytest.mark.skip(reason="This test is disabled until further integration.")
+def test_make_matrix_returned_is_not_stale():
+    # consecutive calls must not return the matrix of the first one
+    first = mir_make_matrix(in_lat=L1, in_lon=L2, out_grid=dict(grid="h2"), interpolation="nn")
+    second = mir_make_matrix(in_lat=L1 + L3, in_lon=L2 + L3, out_grid=dict(grid="h2"), interpolation="nn")
+
+    assert first.shape == (48, 4)
+    assert second.shape == (48, 5)
+
+
+@pytest.mark.skip(reason="This test is disabled until further integration.")
+@pytest.mark.parametrize("ext", [".mat", ".npz"])
+def test_make_matrix_written_is_the_returned(tmp_path, ext):
+    grids = dict(in_lat=L1, in_lon=L2, out_grid=dict(grid="h2"))
+    mat = Path(tmp_path) / f"matrix{ext}"
+
+    assert mir_make_matrix(**grids, output=mat, interpolation="nn") is None
+    written = mir_cached_matrix_to_array(mat) if ext == ".mat" else load_npz(mat)
+
+    returned = mir_make_matrix(**grids, interpolation="nn")
+    assert (written != returned).nnz == 0
+
+
+def test_make_matrix_output_extension(tmp_path):
+    with pytest.raises(ValueError, match="extension"):
+        mir_make_matrix(in_grid=dict(grid="h2"), out_grid=dict(grid="o2"), output=tmp_path / "matrix.txt")
 
 
 if __name__ == "__main__":
