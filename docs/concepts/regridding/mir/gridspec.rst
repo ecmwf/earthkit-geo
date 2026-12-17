@@ -14,9 +14,13 @@ Supported specs
 ---------------
 
 The MIR backend accepts the grids described in the Grid documentation: the grid types of
-:ref:`grid-types` and every spec key listed in :ref:`grid-reference`. The one exception is
-spherical harmonics (:ref:`grid-sh`: the ``sh`` type, named ``T<T>``), which describes spectral
-coefficients rather than points, and is not supported.
+:ref:`grid-types` and the spec keys listed in :ref:`grid-reference`, with two exceptions:
+
+- spherical harmonics (:ref:`grid-sh`: the ``sh`` type, named ``T<T>``), which describes spectral
+  coefficients rather than points, is not supported;
+- projected grids and projections: the ``regular_xy`` type (:ref:`grid-projected`, including the
+  names ``swisslv95`` and ``swisslv03``) and the refining keys ``projection`` and ``rotation`` are
+  rejected by a regridding job (:ref:`gridspec-rotated`).
 
 Besides the grid type, a spec can contain components that refine the grid. They are explained in
 :ref:`grid-shared`:
@@ -26,7 +30,8 @@ Besides the grid type, a spec can contain components that refine the grid. They 
 - **figure**: the shape and size of the reference surface, a sphere or an ellipsoid, such as
   ``wgs84`` (:ref:`grid-figure`).
 - **projection**: how the points of the grid are mapped to longitude and latitude, for example a
-  rotation or a map projection (:ref:`grid-projection`).
+  rotation or a map projection (:ref:`grid-projection`); not accepted in a regridding gridspec
+  (:ref:`gridspec-rotated`).
 - **order**: how the points of the grid are numbered, such as the scanning mode of a regular grid
   (:ref:`grid-order`).
 
@@ -179,25 +184,33 @@ Examples:
     {"latitudes": [34.05, 36.12, 40.71], "longitudes": [-118.24, -115.17, -74.01]}
 
 
+.. _gridspec-rotated:
+
 Rotated and projected grids
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A gridspec is not limited to a grid name: the keys of :ref:`grid-reference` can be combined. A
-rotated regular latitude-longitude grid:
+A gridspec is not limited to a grid name: the keys of :ref:`grid-reference` can be combined, for
+example the ``area``, the ``order`` or the ``figure`` of a grid:
 
 .. code-block::
 
-    {"grid": [5, 5], "rotation": [-40, -20]}
+    {"grid": [1, 1], "area": [72, -25, 25, 45]}
+    {"grid": [1, 1], "order": "i+j+", "figure": "wgs84"}
 
-where ``rotation`` is a shortcut for a rotation projection, and gives the latitude and then the
-longitude of its south pole (:ref:`grid-projection`). A projected grid, named from the catalogue:
+Rotation and projection are the exception. A spec with a ``rotation`` shortcut or a ``projection``
+key, such as a rotated regular latitude–longitude grid, builds a grid — ``rotation`` gives the
+latitude and then the longitude of the south pole of the rotation (:ref:`grid-projection`) — but a
+regridding job rejects it with ``Not implemented``:
 
 .. code-block::
 
-    {"grid": "LAEA-EFAS-5km"}
+    {"grid": [5, 5], "rotation": [-40, -20]}      # grid: yes; regridding: no
 
-See :ref:`grid-projected` for grids in a projection plane and :ref:`grid-ref-grids` for their spec
-keys.
+Projected grids in a plane (:ref:`grid-projected`: the ``regular_xy`` type, e.g. the names
+``swisslv95`` and ``swisslv03``) are not supported either: regridding raises
+``unsupported grid type: 'regular_xy'``, or leaves the data on the input grid. Data defined on a
+rotated or projected grid can be regridded through the latitude and longitude of its points, as
+described in :ref:`regridding-unstructured`.
 
 
 Related Grid concepts
@@ -207,7 +220,7 @@ Related Grid concepts
 - :ref:`grid-spec-names` — the names, patterns and shortcuts a spec can use
 - :ref:`grid-types` — the concepts specific to each family of grids
 - :ref:`grid-reference` — the spec keys of every grid type
-- :ref:`grid-area` — the ``area`` key, and cropping grids
+- :ref:`grid-area` — the ``area`` key, the extent of a regional grid
 - :ref:`grid-figure` — the shape and size of the reference surface
 - :ref:`grid-projection` — the projection mapping a grid's points to longitude and latitude
 - :ref:`grid-order` — how the points of a grid are numbered

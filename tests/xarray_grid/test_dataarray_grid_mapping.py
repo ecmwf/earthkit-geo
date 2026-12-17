@@ -49,9 +49,10 @@ eckit_geo = pytest.importorskip("eckit.geo")
 # only worth proving once the selection has something to lose.
 #
 # The two geostationary samples scan angles wider than the disk their
-# perspective point height sees: they are detected as regular_xy grids on the
-# points the disk holds, the off-disk ones staying NaN in the grid's latlons —
-# the eckit grid cannot keep a gap and answers made-up finite points there.
+# perspective point height sees: their points past the limb are NaN in the
+# grid's latlons, which eckit cannot echo back as the box of a regular_xy grid
+# (see ECKIT_OFF_DISC_SPEC below), so no spec is claimed for them today and the
+# pair is marked.
 # None is no gridspec at all, the answer no sample of the list gives today;
 # these answers are here to be matched by the selections, not to be improved:
 # a selection raising on what the dataset answers without a word is the bug
@@ -193,12 +194,45 @@ def _assert_same_grid(got, expected, what):
         assert np.array_equal(values, points, equal_nan=True), f"{what}: its {key} are not the dataset's points"
 
 
+# The geostationary samples whose scan reaches past the disk: eckit 2.5.1.38 aborts
+# — "Assertion failed: min_.lon() <= max_.lon() && min_.lat() <= max_.lat()"
+# (BoundingBox.cc:69) — when the .spec of a geostationary regular_xy grid with
+# off-disk points is read, because it answers the points past the limb with a NaN and
+# takes the box of its own latlons. src therefore claims no spec for them (the abort
+# guard of _grid_spec_matches), so neither the dataset nor a selection of it answers a
+# grid type. The fix belongs in eckit, in answering a bounding box of the points it
+# does not have; until then these samples are marked, not let pass untested
+ECKIT_OFF_DISC_SPEC = {
+    "gdal_geos_microradian.nc",
+    "gdal_geos_rad.nc",
+}
+
+
 @pytest.mark.long_test
 @pytest.mark.download
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize(
     "name,grid_type,variable_dims",
-    [pytest.param(*entry) for entry in SAMPLES],
+    [
+        pytest.param(
+            *entry,
+            marks=pytest.mark.xfail(
+                strict=True,
+                run=True,
+                reason=(
+                    f"eckit 2.5.1.38 aborts — 'Assertion failed: min_.lon() <= max_.lon() && "
+                    "min_.lat() <= max_.lat()' (BoundingBox.cc:69) — when the .spec of a "
+                    f"geostationary regular_xy grid with off-disk points is read, so src claims "
+                    f"no spec for {entry[0]} and neither the dataset nor a selection of it "
+                    "answers a grid type (see ECKIT_OFF_DISC_SPEC of test_cf_grid_mappings.py; "
+                    "needs eckit to answer a bounding box of the points it does not have)"
+                ),
+            ),
+        )
+        if entry[0] in ECKIT_OFF_DISC_SPEC
+        else pytest.param(*entry)
+        for entry in SAMPLES
+    ],
     ids=[entry[0] for entry in SAMPLES],
 )
 def test_selected_variable_keeps_the_grid_of_the_dataset(name, grid_type, variable_dims):

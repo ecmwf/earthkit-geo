@@ -13,10 +13,11 @@
 See :ref:`gridspec <grid-spec>` for the gridspec format.
 """
 
+import math
 import warnings
 from fractions import Fraction
 from functools import lru_cache
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 import numpy as np
 
@@ -497,19 +498,23 @@ _GAUSSIAN_AXIS_ATOL = 1e-6
 def _gaussian_latitudes(n: int) -> Optional[np.ndarray]:
     """The ``2 * n`` latitudes of the regular Gaussian grid ``F<n>``, north to south.
 
-    They are read off eckit itself, from a one-column area of the grid, so that only
-    the latitude lines are generated and not the whole mesh. ``None`` when eckit does
-    not build such a grid. The result is cached per resolution and read-only.
+    They are read off eckit itself, as the distinct latitudes of the global grid
+    ``F<n>``. Only the latitude lines are generated, not the whole mesh, and the
+    values are the same ones a cropped grid would produce. ``None`` when eckit
+    does not answer with 2n latitudes strictly decreasing from north to south.
+    The result is cached per resolution and read-only.
     """
     try:
         from eckit.geo import Grid as EckitGrid
 
-        lats, _ = EckitGrid({"grid": f"F{n}", "area": [90.0, 0.0, -90.0, 45.0 / n]}).to_latlons()
+        # (the one-column area this used to ask for, [90, 0, -90, 45/n], trips an
+        # assertion in eckit's longitude-range cropping; the global grid is just
+        # as cheap here, as only the latitudes are generated)
+        lats = np.asarray(EckitGrid({"grid": f"F{n}"}).distinct_latitudes(), dtype=np.float64)
     except Exception:
         return None
 
-    lats = np.asarray(lats, dtype=np.float64)
-    if lats.size != 2 * n:
+    if lats.size != 2 * n or not bool(np.all(np.diff(lats) < 0)):
         return None
 
     lats.flags.writeable = False
@@ -839,9 +844,10 @@ def swiss_projection(mapping: Any) -> Optional[tuple]:
     whatever CF parameters it spells beside the WKT — the oblique_mercator
     parameters pyproj's :meth:`~pyproj.CRS.to_cf` writes lose the angle of the
     rectified grid, so only the CRS named by the WKT's authority can vouch for
-    the grid. In either case the gridspec carries the named projection string
-    rather than a ``{"type": "proj"}`` dict, and the EPSG code is what turns
-    its x/y axes into lat/lon points.
+    the grid. In either case :func:`proj_projection` spells the gridspec's
+    projection as the ``target`` of that EPSG code (eckit takes neither the
+    named projection string nor the old ``source`` key), and the EPSG code is
+    what turns the grid's x/y axes into lat/lon points.
     """
     if not isinstance(mapping, dict):
         return None
@@ -855,7 +861,7 @@ def swiss_projection(mapping: Any) -> Optional[tuple]:
     return _swiss_from_crs_wkt(_proj_string(mapping.get("crs_wkt")))
 
 
-def proj_projection(mapping: Any) -> Optional[Union[dict, str]]:
+def proj_projection(mapping: Any) -> Optional[dict]:
     """Build the eckit-geo PROJ projection of a CF grid mapping.
 
     Parameters
@@ -867,17 +873,21 @@ def proj_projection(mapping: Any) -> Optional[Union[dict, str]]:
 
     Returns
     -------
-    dict or str or None
+    dict or None
         The ``projection`` entry for a gridspec, or ``None`` if ``mapping``
         carries no usable PROJ description of the projection.
 
     Notes
     -----
+    The entry is always a ``{"type": "proj"}`` dict whose ``target`` is the
+    definition of the projection: the EPSG code when pyproj resolves the
+    definition to one (see :func:`_proj_target`), the PROJ string otherwise.
     A Swiss grid mapping is recognised by its fieldextra name, or by a
     ``crs_wkt`` which resolves to one of the Swiss EPSG codes, and gives the
-    eckit named projection string ("swisslv95" or "swisslv03", see
-    :func:`swiss_projection`); nothing else is read from it. Any other mapping
-    gives a ``{"type": "proj"}`` dict, its definition read from the CF
+    ``target`` of that code (see :func:`swiss_projection`); nothing else is
+    read from it. eckit takes neither the old ``source`` key nor a named
+    projection string, so neither is ever emitted here. Any other mapping
+    gives a dict whose definition is read from the CF
     ``proj4_params`` attribute, then from ``crs_wkt`` and ``proj4_string``
     translated with pyproj, and, when the mapping holds none of those,
     assembled from its individual CF attributes with :func:`pyproj.CRS.from_cf`
@@ -893,7 +903,9 @@ def proj_projection(mapping: Any) -> Optional[Union[dict, str]]:
         source = _proj_string_from_crs(mapping)
         if source is None:
             return None
-        return {"type": "proj", "source": source}
+        if _is_geographic_definition(source):
+            return None
+        return {"type": "proj", "target": _proj_target(source)}
 
     if not isinstance(mapping, dict):
         return None
@@ -903,7 +915,7 @@ def proj_projection(mapping: Any) -> Optional[Union[dict, str]]:
 
     swiss = swiss_projection(mapping)
     if swiss is not None:
-        return swiss[0]
+        return {"type": "proj", "target": f"EPSG:{swiss[1]}"}
 
     source = _proj_string(mapping.get("proj4_params"))
     if source is None:
@@ -915,12 +927,276 @@ def proj_projection(mapping: Any) -> Optional[Union[dict, str]]:
     if source is None:
         return None
 
-    return {"type": "proj", "source": source}
+    if _is_geographic_definition(source):
+        # a geographic definition (a plain or rotated lat/lon CRS, as ORCA's
+        # crs_wkt holds one): eckit's regular_xy scans a plane in metres, and
+        # a grid of the sphere's angles stated as one takes the interpreter
+        # down with an assertion no Python except can catch
+        return None
+
+    return {"type": "proj", "target": _proj_target(source)}
 
 
-def _xy_range(step: float, low: float, high: float) -> list:
-    """The ``[start, stop, step]`` range of a fitted axis, in the direction it runs."""
-    return [low, high, step] if step > 0 else [high, low, step]
+def _is_geographic_definition(source: str) -> bool:
+    """Whether a projection definition spells the sphere's angles, not a plane.
+
+    Parameters
+    ----------
+    source : str
+        A normalised PROJ definition string.
+
+    Returns
+    -------
+    bool
+        True when pyproj reads ``source`` as a geographic (lat/lon) CRS and
+        not as a projected one. A definition pyproj makes nothing of is not
+        reported as geographic: the point check of the detection has the last
+        word on definitions the builders cannot judge here.
+    """
+    try:
+        from pyproj import CRS
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            crs = CRS(source)
+    except Exception:
+        return False
+    return bool(crs.is_geographic) and not crs.is_projected
+
+
+@lru_cache(maxsize=256)
+def _proj_target(source: str) -> str:
+    """The ``target`` definition of a projection, preferred as an EPSG code.
+
+    Parameters
+    ----------
+    source : str
+        A normalised PROJ definition string, as :func:`_proj_string_from_crs`
+        and friends give one.
+
+    Returns
+    -------
+    str
+        ``"EPSG:<code>"`` when pyproj resolves the definition to an EPSG code
+        (the form eckit's canonical specs carry, and one which survives every
+        way of handing a gridspec to eckit), the PROJ string itself otherwise.
+        A definition pyproj makes nothing of is passed through: eckit is the
+        judge of what it can build, and the point check of the detection has
+        the last word on what describes the data.
+
+    Notes
+    -----
+    eckit 2.5.1 reads a ``{"type": "proj"}`` entry's definition under the
+    ``target`` key, as a PROJ string, an EPSG code or any other authority
+    string; it no longer takes the ``source`` key (the stream parser reads it
+    as the start of a new entry) nor a named projection string (which trips an
+    assertion and aborts the interpreter).
+
+    An EPSG code means what the PROJ database it is read from says it means,
+    and pyproj's and eckit's databases do not always agree: the lambert
+    azimuthal grid of the OSI SAF sea ice files resolves to EPSG:6931 in
+    pyproj, which is that projection, while the PROJ behind eckit reads the
+    same code as a polar stereographic turned forty-five degrees about the
+    pole. A code is therefore only kept when the eckit grid it builds puts a
+    handful of sample points of the plane where the source definition puts
+    them; a code which disagrees, which eckit cannot resolve, or which agrees
+    nowhere the samples can see, is dropped and the definition itself is
+    handed on.
+    """
+    try:
+        from pyproj import CRS
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            crs = CRS(source)
+            # only a projected definition has an EPSG plane to vouch for; a
+            # geographic one is passed through for whatever reads it next
+            code = crs.to_epsg() if crs.is_projected else None
+    except Exception:
+        code = None
+    if code is not None and not _eckit_target_agrees(f"EPSG:{code}", crs):
+        code = None
+    if code is None:
+        return source
+    return f"EPSG:{code}"
+
+
+# the sample points of the projection plane the guessed EPSG code is checked
+# against the source definition at: eastings and northings on the axes and a
+# thousand kilometres off them, spanning a hemisphere. The origin itself can
+# be degenerate (an azimuthal projection's centre, a meridian's vanishing
+# pole); it is kept because the two definitions must agree there too, or be
+# silent together
+_PROJ_TARGET_SAMPLES = tuple((x, y) for y in (0.0, 1e6) for x in (0.0, 1e6, 2e6))
+
+# how far a sample may move between the eckit grid of the code and the source
+# definition, in degrees: ten metres, loose enough for two PROJ versions to
+# converge by and some four orders tighter than the disagreement this guards
+# against
+_PROJ_TARGET_ATOL = 1e-5
+
+
+def _eckit_target_agrees(target: str, crs: Any) -> bool:
+    """Whether eckit's reading of ``target`` projects the plane like ``crs``.
+
+    A small ``regular_xy`` grid of the sample points is built through eckit
+    with ``target`` as its projection, and its latitudes and longitudes are
+    compared, modulo 360, against :class:`pyproj.crs.CRS` ``crs`` transforming
+    the same plane points. The definitions agree when at least one sample
+    lands inside both of them and every sample either of them sees lands
+    within :data:`_PROJ_TARGET_ATOL` degrees of the other's point. A target
+    eckit cannot build, or whose grid yields no coordinates at all, does not
+    agree: the caller drops the code and states the definition itself.
+    """
+    try:
+        from pyproj import Transformer
+
+        from earthkit.geo.grids.utils.spec_form import eckit_grid_from_spec
+
+        spec = {
+            "type": "regular_xy",
+            "grid": [1e6, 1e6],
+            "bounding_box_xy": [
+                0.0,
+                0.0,
+                (len({x for x, _ in _PROJ_TARGET_SAMPLES}) - 1 + 0.5) * 1e6,
+                (len({y for _, y in _PROJ_TARGET_SAMPLES}) - 1 + 0.5) * 1e6,
+            ],
+            # scan northward so that the points come in the order of the samples
+            "order": "i+j+",
+            "projection": {"type": "proj", "target": target},
+        }
+        grid = eckit_grid_from_spec(spec)
+        ek_lats, ek_lons = grid.to_latlons()
+        ek_lats = np.asarray(ek_lats, dtype=np.float64).reshape(-1)
+        ek_lons = np.asarray(ek_lons, dtype=np.float64).reshape(-1)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            to_latlon = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+            samples = [to_latlon.transform(x, y) for x, y in _PROJ_TARGET_SAMPLES]
+
+        compared = 0
+        for k, (x, y) in enumerate(_PROJ_TARGET_SAMPLES):
+            a_lon, a_lat = float(samples[k][0]), float(samples[k][1])
+            b_lon, b_lat = float(ek_lons[k]), float(ek_lats[k])
+            a_ok = np.isfinite(a_lon) and np.isfinite(a_lat)
+            b_ok = np.isfinite(b_lon) and np.isfinite(b_lat)
+            if not (a_ok or b_ok):
+                continue
+            if a_ok != b_ok:
+                return False
+            # the pole: the meridian it falls on has no longitude to agree about
+            if abs(a_lat) > 90.0 - 1e-9 and abs(b_lat) > 90.0 - 1e-9:
+                continue
+            if abs((a_lon - b_lon + 180.0) % 360.0 - 180.0) > _PROJ_TARGET_ATOL:
+                return False
+            if abs(a_lat - b_lat) > _PROJ_TARGET_ATOL:
+                return False
+            compared += 1
+
+        return compared > 0
+    except Exception:
+        return False
+
+
+# the ending corner of a ``regular_xy`` bounding box is stated halfway between
+# the last point of the axis and the next lattice point beyond it. eckit
+# anchors each axis at the corner its scan starts from (which the builders
+# state as the axis's own end, exactly) and counts the whole increments which
+# fit the box to the corner it ends at, over rationals approximating the
+# doubles it is given (its continued-fraction conversion is good to a few
+# parts in 1e9, and its counting floors onto the anchored lattice), so an edge
+# stated to the last point itself could round down short of it and lose a line
+# of points. Half an increment is far past any such rounding and far short of
+# the next point
+_XY_EDGE_SLACK = 0.5
+
+# the cap eckit puts on the numerator and the denominator of the continued
+# fraction it makes of a double (``isqrt`` of the largest ``long long``): past
+# it both are halved with truncation, which can move a large ugly number of
+# metres by hundreds of metres — or turn it to nothing, which is the "Cannot
+# compute fraction from 1.3e12" a geostationary grid used to answer with, and
+# the sign it can flip trips an assertion no Python can catch. Every number of
+# a plane spec is therefore stated on a quantum of the metre which leaves the
+# fraction nothing to truncate: a dyadic one (a decimal quantum is no better
+# than the raw double, since a metre over a power of ten is not a binary
+# fraction), with a numerator the fraction reads whole.
+_FRACTION_CAP = 3037000499.0
+
+# the headroom kept under the cap for an increment: eckit takes products of the
+# numerators of the lattice ratios, which stay exact while they fit a
+# ``long long`` and fall back to the continued fraction when they do not
+_FRACTION_HEADROOM = 16.0
+
+# the finest quantum a plane is stated on: no projection plane on Earth asks
+# for a finer division of the metre than this
+_PLANE_QUANTUM_MAX = 18
+
+# how many quanta an increment is worth at the least, so that the rounding
+# never vanishes a step and its own error stays below two percent of it
+_PLANE_QUANTUM_FLOOR_STEPS = 64.0
+
+
+def _plane_quantum(*increments: float) -> float:
+    """The quantum of the metre on which a ``regular_xy`` spec states its plane.
+
+    Parameters
+    ----------
+    *increments : float
+        The positive increments of the plane's axes.
+
+    Returns
+    -------
+    float
+        ``2 ** -k`` for the ``k`` which keeps every increment a whole number of
+        quanta with a numerator under the cap eckit's continued fraction reads
+        whole (so the lattice never drifts along the axis), at most
+        :data:`_PLANE_QUANTUM_MAX` binary places fine and never so coarse that
+        an increment rounds to a handful of quanta: see
+        :func:`_plane_quantised` for what the quantum is worth.
+    """
+    steps = [abs(float(value)) for value in increments if np.isfinite(value) and float(value) > 0.0]
+    if not steps:
+        return 1.0
+
+    # the numerator of the largest increment stays under the cap with headroom,
+    # so the fraction reads every step exactly and the lattice never drifts
+    k = min(int(math.floor(math.log2(_FRACTION_CAP / (_FRACTION_HEADROOM * max(steps))))), _PLANE_QUANTUM_MAX)
+    # an increment as coarse as a continent is stated in whole metres
+    k = max(k, 0)
+    # and no increment may round away: a step of a few quanta is a step lost.
+    # A finer quantum costs nothing of the headroom above: an increment of a
+    # few dozen quanta has a numerator of a few dozen, wherever the cap sits
+    while min(steps) < _PLANE_QUANTUM_FLOOR_STEPS * 2.0**-k:
+        k += 1
+    return 2.0**-k
+
+
+def _plane_quantised(value: float, quantum: float) -> float:
+    """``value``, the nearest multiple of ``quantum``, exactly representable.
+
+    Parameters
+    ----------
+    value : float
+        A coordinate of the projection plane, in metres.
+    quantum : float
+        The quantum of :func:`_plane_quantum` the spec is stated on.
+
+    Returns
+    -------
+    float
+        ``value`` rounded to the quantum, as the double which states that
+        multiple of it exactly. eckit's continued fraction reads such a number
+        to the metre-scale error of its numerator's halving at worst — no more
+        than a few steps of the quantum, far below any tolerance the points of
+        a grid are checked at, and with the increment exact the lattice eckit
+        lays from it no longer drifts along the axis.
+    """
+    value = float(value)
+    if not np.isfinite(value):
+        return value
+    return round(value / quantum) * quantum
 
 
 def regular_xy_grid_spec(x: Any, y: Any, projection: Any) -> Optional[dict]:
@@ -951,6 +1227,13 @@ def regular_xy_grid_spec(x: Any, y: Any, projection: Any) -> Optional[dict]:
     the plane, as :func:`projection_plane_scale` turns the values a file holds
     into; a caller which fits them in another unit would state a spec in that
     unit, which the eckit grid of the ``projection`` reads as metres.
+
+    eckit's ``regular_xy`` grid is a spacing and the bounding box of the plane
+    it scans: the spec carries ``grid`` (the increments, which eckit takes as
+    positive) and ``bounding_box_xy`` (the two corners), and the direction each
+    axis is scanned in — with its x axis fastest, as the values of a variable
+    laid out on the grid run — is the ``order`` entry, named for the inner axis
+    first and stated only when it is not eckit's own ``i+j-`` default.
     """
     x = np.asarray(x)
     y = np.asarray(y)
@@ -964,12 +1247,51 @@ def regular_xy_grid_spec(x: Any, y: Any, projection: Any) -> Optional[dict]:
     if x_fit is None or y_fit is None:
         return None
 
-    return {
+    x_step, x_low, x_high = x_fit[:3]
+    y_step, y_low, y_high = y_fit[:3]
+    nx, ny = len(x), len(y)
+
+    # state the plane on the quantum eckit's continued fraction reads whole
+    # (see _plane_quantum): the increments exact, so the lattice it anchors at
+    # the starting corner cannot drift along the axis, and the corners rounded
+    # to the same quantum, which costs their reading at most a few steps of it
+    quantum = _plane_quantum(abs(x_step), abs(y_step))
+    dx, dy = _plane_quantised(abs(x_step), quantum), _plane_quantised(abs(y_step), quantum)
+
+    # eckit anchors each axis at the corner its scan starts from and counts
+    # whole increments towards the corner it ends at: state the starting
+    # corner as the axis's own end, and the ending corner half an increment
+    # the further way, so the counted lattice is the data's whatever rounding
+    # the product took (see _XY_EDGE_SLACK)
+    if x_step > 0:
+        x_min = _plane_quantised(x_low, quantum)
+        x_max = _plane_quantised(x_min + (nx - 1 + _XY_EDGE_SLACK) * dx, quantum)
+    else:
+        x_max = _plane_quantised(x_high, quantum)
+        x_min = _plane_quantised(x_max - (nx - 1 + _XY_EDGE_SLACK) * dx, quantum)
+    if y_step > 0:
+        y_min = _plane_quantised(y_low, quantum)
+        y_max = _plane_quantised(y_min + (ny - 1 + _XY_EDGE_SLACK) * dy, quantum)
+    else:
+        y_max = _plane_quantised(y_high, quantum)
+        y_min = _plane_quantised(y_max - (ny - 1 + _XY_EDGE_SLACK) * dy, quantum)
+
+    spec = {
         "type": "regular_xy",
-        "x": _xy_range(*x_fit[:3]),
-        "y": _xy_range(*y_fit[:3]),
+        "grid": [dx, dy],
+        "bounding_box_xy": [x_min, y_min, x_max, y_max],
         "projection": projection,
     }
+
+    order = f"i{'-' if x_step < 0 else '+'}j{'+' if y_step > 0 else '-'}"
+    if order != "i+j-":
+        # eckit scans its default grid west to east with every row run north to
+        # south, the inner axis named first: state the order whenever the data
+        # runs the other way about either axis, so that the points of the eckit
+        # grid number the values in the order the data holds them
+        spec["order"] = order
+
+    return spec
 
 
 # the coordinate units which name a length, and the metres in one of them. CF

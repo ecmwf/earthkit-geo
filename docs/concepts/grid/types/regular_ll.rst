@@ -49,7 +49,7 @@ Staggering: arrangement
 
 Models often place different variables at different positions of the same mesh
 (Arakawa staggering). The **arrangement** selects which positions a grid's points
-are at, and ``grid.arrangement`` returns it:
+are at, and for catalogue grids ``grid.catalog['arrangement']`` returns it:
 
 .. list-table::
    :header-rows: 1

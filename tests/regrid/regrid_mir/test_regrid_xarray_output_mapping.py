@@ -44,7 +44,12 @@ from math import sqrt
 
 import numpy as np
 import pytest
-from regrid_common import requires_mir
+from regrid_common import (
+    MIR_NO_REGULAR_XY,
+    MIR_NO_ROTATION_SPEC,
+    expect_upstream_bug,
+    requires_mir,
+)
 
 from earthkit.geo import regrid
 from earthkit.geo.grids._regrid.data.utils import create_grid_object
@@ -64,18 +69,22 @@ ROTATED = {
     "grid": [1, 1],
     "projection": {"type": "rotation", "south_pole": [-50.0, -40.0]},
 }
-# The projected targets: a named Swiss grid, and one described by a PROJ definition.
+# The projected targets: a grid in the plane of a CRS named by its EPSG code, and one in
+# the plane of a PROJ definition. eckit 2.5.1 describes a projected grid by the step of
+# its lattice and the bounding box of its plane, and its projection names the CRS under
+# "target" ("source" is the retired key, and a projection name of its own, such as
+# "swisslv95", no longer has a place in the spec).
 SWISS = {
     "type": "regular_xy",
-    "projection": "swisslv95",
-    "x": [2500000, 2800000, 20000],
-    "y": [1100000, 1200000, 20000],
+    "grid": [20000.0, 20000.0],
+    "bounding_box_xy": [2500000.0, 1100000.0, 2800000.0, 1200000.0],
+    "projection": {"type": "proj", "target": "EPSG:2056"},
 }
 LAEA = {
     "type": "regular_xy",
-    "projection": {"type": "proj", "source": "+proj=laea +lat_0=52 +lon_0=10"},
-    "x": [-1000000, 1000000, 500000],
-    "y": [-1000000, 1000000, 500000],
+    "grid": [500000.0, 500000.0],
+    "bounding_box_xy": [-1000000.0, -1000000.0, 1000000.0, 1000000.0],
+    "projection": {"type": "proj", "target": "+proj=laea +lat_0=52 +lon_0=10"},
 }
 HEALPIX = {"type": "healpix", "grid": "H4"}
 HEALPIX_NESTED = {"type": "healpix", "grid": "H4", "order": "nested"}
@@ -105,7 +114,10 @@ class Target:
     dims : Tuple[str, ...]
         The geography dimensions of the regridded field.
     items : dict
-        Entries the gridspec read back from the output must hold.
+        Entries the gridspec read back from the output must hold. The extent of a
+        projected grid is not among them: the reader writes back the box its cells
+        cover, half a step beyond the last centre of each axis, and where the grid
+        really is gets checked on its points.
     projection : str or None
         A phrase the projection of that gridspec must contain, or None when the target
         is not a projection.
@@ -141,8 +153,8 @@ T_SWISS = Target(
     axes=("y", "x"),
     roles=("projection_y_coordinate", "projection_x_coordinate"),
     dims=("y", "x"),
-    items={"x": [2500000.0, 2800000.0, 20000.0], "y": [1100000.0, 1200000.0, 20000.0]},
-    projection="swisslv95",
+    items={"grid": [20000.0, 20000.0]},
+    projection="EPSG:2056",
 )
 T_LAEA = Target(
     spec=LAEA,
@@ -152,7 +164,7 @@ T_LAEA = Target(
     axes=("y", "x"),
     roles=("projection_y_coordinate", "projection_x_coordinate"),
     dims=("y", "x"),
-    items={"x": [-1000000.0, 1000000.0, 500000.0], "y": [-1000000.0, 1000000.0, 500000.0]},
+    items={"grid": [500000.0, 500000.0]},
     projection="+proj=laea",
 )
 T_HEALPIX = Target(
@@ -177,23 +189,23 @@ T_HEALPIX_NESTED = Target(
 )
 
 MAPPED_TARGETS = [
-    pytest.param(target, id=name)
-    for name, target in [
-        ("rotated", T_ROTATED),
-        ("swiss", T_SWISS),
-        ("laea", T_LAEA),
-        ("healpix-ring", T_HEALPIX),
-        ("healpix-nested", T_HEALPIX_NESTED),
+    pytest.param(target, id=name, marks=marks)
+    for name, target, marks in [
+        ("rotated", T_ROTATED, MIR_NO_ROTATION_SPEC),  # G4: no projection in a spec
+        ("swiss", T_SWISS, MIR_NO_REGULAR_XY),  # L-I: no regular_xy branch in mir
+        ("laea", T_LAEA, MIR_NO_REGULAR_XY),
+        ("healpix-ring", T_HEALPIX, ()),
+        ("healpix-nested", T_HEALPIX_NESTED, ()),
     ]
 ]
 
 # The frames a caller named itself: the names it gave the dimensions of its result, with
 # the target whose geography has to be written onto them.
 NAMED_FRAMES = [
-    pytest.param(T_ROTATED, ["rlat", "rlon"], id="rotated-under-its-cf-names"),
-    pytest.param(T_ROTATED, ["a", "b"], id="rotated-under-names-of-its-own"),
-    pytest.param(T_SWISS, ["a", "b"], id="swiss-under-names-of-its-own"),
-    pytest.param(T_LAEA, ["y", "x"], id="laea-under-the-names-of-the-plane"),
+    pytest.param(T_ROTATED, ["rlat", "rlon"], id="rotated-under-its-cf-names", marks=MIR_NO_ROTATION_SPEC),  # G4
+    pytest.param(T_ROTATED, ["a", "b"], id="rotated-under-names-of-its-own", marks=MIR_NO_ROTATION_SPEC),
+    pytest.param(T_SWISS, ["a", "b"], id="swiss-under-names-of-its-own", marks=MIR_NO_REGULAR_XY),  # L-I
+    pytest.param(T_LAEA, ["y", "x"], id="laea-under-the-names-of-the-plane", marks=MIR_NO_REGULAR_XY),
 ]
 
 
@@ -232,7 +244,11 @@ NO_MAPPING = [
         ),
         id="unstructured",
     ),
-    pytest.param(PlainTarget(ROTATED_REDUCED_GG, "unstructured_ll", ("values",)), id="reduced_gg-rotated"),
+    pytest.param(
+        PlainTarget(ROTATED_REDUCED_GG, "unstructured_ll", ("values",)),
+        id="reduced_gg-rotated",
+        marks=MIR_NO_ROTATION_SPEC,  # G4: the rotated spec never reaches the backend
+    ),
 ]
 
 
@@ -518,9 +534,9 @@ class TestTargetMapping:
     """Every regridded variable of a target CF describes carries that target's mapping."""
 
     @pytest.mark.parametrize("target", MAPPED_TARGETS)
-    def test_dataset_output(self, target):
+    def test_dataset_output(self, request, target):
         """Each variable of a regridded Dataset refers to the mapping of the target."""
-        out = regrid(_ll_input(), out_grid=target.spec, interpolation="linear")
+        out = expect_upstream_bug(request, regrid, _ll_input(), out_grid=target.spec, interpolation="linear")
 
         assert out["f"].attrs["grid_mapping"] == target.mapping
         assert out["g"].attrs["grid_mapping"] == target.mapping
@@ -530,17 +546,19 @@ class TestTargetMapping:
         _assert_target(out[["f"]], target, ["f"])
 
     @pytest.mark.parametrize("target", MAPPED_TARGETS)
-    def test_dataarray_output(self, target):
+    def test_dataarray_output(self, request, target):
         """A regridded DataArray carries the mapping too, and reads back without its Dataset."""
-        out = regrid(_ll_input("coordinate")["f"], out_grid=target.spec, interpolation="linear")
+        out = expect_upstream_bug(
+            request, regrid, _ll_input("coordinate")["f"], out_grid=target.spec, interpolation="linear"
+        )
 
         assert out.attrs["grid_mapping"] == target.mapping
         _assert_target(out, target, ["f"])
 
     @pytest.mark.parametrize("target", MAPPED_TARGETS)
-    def test_mapping_and_axes_are_coordinates(self, target):
+    def test_mapping_and_axes_are_coordinates(self, request, target):
         """The mapping is a scalar coordinate, and the axes it needs are coordinates of the field."""
-        out = regrid(_ll_input(), out_grid=target.spec, interpolation="linear")
+        out = expect_upstream_bug(request, regrid, _ll_input(), out_grid=target.spec, interpolation="linear")
 
         mapping = out[target.mapping]
         assert mapping.dims == (), mapping.dims
@@ -555,9 +573,9 @@ class TestTargetMapping:
             assert coord.size == out.sizes[coord.dims[0]], (axis, coord.size)
 
     @pytest.mark.parametrize("target", MAPPED_TARGETS)
-    def test_frame_axes_number_the_field(self, target):
+    def test_frame_axes_number_the_field(self, request, target):
         """The axes of a frame are the dimension coordinates which number the field."""
-        out = regrid(_ll_input(), out_grid=target.spec, interpolation="linear")
+        out = expect_upstream_bug(request, regrid, _ll_input(), out_grid=target.spec, interpolation="linear")
 
         for axis in target.axes:
             if axis == "healpix_index":
@@ -574,9 +592,9 @@ class TestTargetMapping:
             assert np.allclose(np.diff(values), values[1] - values[0]), (axis, values)
 
     @pytest.mark.parametrize("target", MAPPED_TARGETS)
-    def test_netcdf_round_trip(self, target, tmp_path):
+    def test_netcdf_round_trip(self, request, target, tmp_path):
         """The written file holds the mapping as a variable its fields refer to, and reads back."""
-        out = regrid(_ll_input(), out_grid=target.spec, interpolation="linear")
+        out = expect_upstream_bug(request, regrid, _ll_input(), out_grid=target.spec, interpolation="linear")
         path = tmp_path / "regridded.nc"
         out.to_netcdf(path)
 
@@ -595,22 +613,24 @@ class TestInputMappingIsGone:
     """Nothing of the mapping the input carried is left in the regridded data."""
 
     @pytest.mark.parametrize("form", ["dataset", "coordinate", "expanded"], ids=lambda value: str(value))
-    def test_forms_of_the_input(self, form):
+    @MIR_NO_REGULAR_XY  # L-I: the swiss target of the round trip
+    def test_forms_of_the_input(self, request, form):
         """The attribute, its expanded form and the decoded coordinate all go."""
         ds = _ll_input(form)
 
-        out = regrid(ds, out_grid=SWISS, interpolation="linear")
+        out = expect_upstream_bug(request, regrid, ds, out_grid=SWISS, interpolation="linear")
 
         # a variable which names a mapping that the dataset it is selected out of does not
         # hold is reported by the reader while it looks for the grid the values come from
         holder = nullcontext() if form == "coordinate" else pytest.warns(UserWarning, match="names no variable")
         with holder:
-            dataarray = regrid(ds["f"], out_grid=SWISS, interpolation="linear")
+            dataarray = expect_upstream_bug(request, regrid, ds["f"], out_grid=SWISS, interpolation="linear")
 
         for obj in (out, out[["f"]], dataarray, dataarray.to_dataset()):
             _assert_no_trace(obj)
 
-    def test_decoded_coordinate_and_promoted_input(self, tmp_path):
+    @MIR_NO_REGULAR_XY  # L-I: the swiss and laea targets of the test
+    def test_decoded_coordinate_and_promoted_input(self, request, tmp_path):
         """An input opened with ``decode_coords="all"``, and one promoted, leave nothing behind."""
         ds = _ll_input("dataset")
         path = tmp_path / "input.nc"
@@ -625,7 +645,7 @@ class TestInputMappingIsGone:
             assert MAPPING in promoted["f"].coords
 
             for item in (opened, opened["f"], promoted, promoted["f"]):
-                out = regrid(item, out_grid=LAEA, interpolation="linear")
+                out = expect_upstream_bug(request, regrid, item, out_grid=LAEA, interpolation="linear")
                 _assert_no_trace(out)
                 # the target mapping is the only reference left, and it names the target
                 assert set(reference for _, _, reference in _references(out)) == {"lambert_azimuthal_equal_area"}
@@ -649,7 +669,8 @@ class TestInputMappingIsGone:
         assert out["healpix_index"].values.tolist() == list(range(out.sizes["values"]))
         _assert_target(out, T_HEALPIX, ["f"])
 
-    def test_a_reference_held_by_the_dataset_as_a_whole(self):
+    @MIR_NO_REGULAR_XY  # L-I: the swiss target
+    def test_a_reference_held_by_the_dataset_as_a_whole(self, request):
         """A ``grid_mapping`` of the dataset names nothing of its grid, and deletes no field.
 
         CF holds the grid mapping of a *variable*: a reference written on the dataset as a
@@ -660,20 +681,21 @@ class TestInputMappingIsGone:
         ds = _ll_input("coordinate")
         ds.attrs["grid_mapping"] = "g"  # not a mapping of the grid: a field of the dataset
 
-        out = regrid(ds, out_grid=SWISS, interpolation="linear")
+        out = expect_upstream_bug(request, regrid, ds, out_grid=SWISS, interpolation="linear")
 
         assert sorted(out.data_vars) == ["f", "g"], list(out.data_vars)
         assert "grid_mapping" not in out.attrs
         _assert_target(out, T_SWISS, ["f", "g"])
 
-    def test_a_variable_named_as_a_mapping_by_another(self):
+    @MIR_NO_REGULAR_XY  # L-I: the swiss target
+    def test_a_variable_named_as_a_mapping_by_another(self, request):
         """A field another field points at as its mapping is metadata to the reader."""
         ds = _ll_input("coordinate")
         ds["f"].attrs["grid_mapping"] = "g"
 
         # the reader takes a variable a reference names for auxiliary, so only f is
         # regridded here; what the cleanup must not do is take anything else with it
-        out = regrid(ds, out_grid=SWISS, interpolation="linear")
+        out = expect_upstream_bug(request, regrid, ds, out_grid=SWISS, interpolation="linear")
 
         assert sorted(out.data_vars) == ["f"], list(out.data_vars)
         assert out["f"].attrs["grid_mapping"] == "oblique_mercator"
@@ -698,11 +720,11 @@ class TestNoMappingTargets:
     """A target CF does not write a mapping for keeps the coordinates it always had."""
 
     @pytest.mark.parametrize("target", NO_MAPPING)
-    def test_no_mapping_is_written(self, target):
+    def test_no_mapping_is_written(self, request, target):
         """Neither a Dataset nor a DataArray output refers to a mapping."""
         ds = _ll_input("coordinate")
-        out = regrid(ds, out_grid=target.spec, interpolation="linear")
-        dataarray = regrid(ds["f"], out_grid=target.spec, interpolation="linear")
+        out = expect_upstream_bug(request, regrid, ds, out_grid=target.spec, interpolation="linear")
+        dataarray = expect_upstream_bug(request, regrid, ds["f"], out_grid=target.spec, interpolation="linear")
 
         _assert_no_trace(out)
         _assert_no_trace(dataarray)
@@ -799,33 +821,41 @@ class TestNamedOutDims:
         _assert_target(out, target, names)
 
     @pytest.mark.parametrize("target,dims", NAMED_FRAMES)
-    def test_dataset_on_named_dimensions(self, target, dims):
+    def test_dataset_on_named_dimensions(self, request, target, dims):
         """Every variable of a named Dataset refers to the mapping, on the names it gave."""
-        out = regrid(_ll_input(), out_grid=target.spec, out_dims=dims, interpolation="linear")
+        out = expect_upstream_bug(
+            request, regrid, _ll_input(), out_grid=target.spec, out_dims=dims, interpolation="linear"
+        )
 
         self._assert_on_the_named_dimensions(out, target, dims)
 
     @pytest.mark.parametrize("target,dims", NAMED_FRAMES)
-    def test_dataarray_on_named_dimensions(self, target, dims):
+    def test_dataarray_on_named_dimensions(self, request, target, dims):
         """The same for a DataArray, which carries the mapping itself."""
-        out = regrid(_ll_input("coordinate")["f"], out_grid=target.spec, out_dims=dims, interpolation="linear")
+        out = expect_upstream_bug(
+            request, regrid, _ll_input("coordinate")["f"], out_grid=target.spec, out_dims=dims, interpolation="linear"
+        )
 
         self._assert_on_the_named_dimensions(out, target, dims)
 
-    def test_named_dimensions_hold_the_values_of_the_derived_ones(self):
+    @MIR_NO_ROTATION_SPEC  # G4: the rotated target
+    def test_named_dimensions_hold_the_values_of_the_derived_ones(self, request):
         """Naming the dimensions changes their names, and nothing of the values or the grid."""
-        derived = regrid(_ll_input(), out_grid=ROTATED, interpolation="linear")
-        named = regrid(_ll_input(), out_grid=ROTATED, out_dims=["a", "b"], interpolation="linear")
+        derived = expect_upstream_bug(request, regrid, _ll_input(), out_grid=ROTATED, interpolation="linear")
+        named = expect_upstream_bug(
+            request, regrid, _ll_input(), out_grid=ROTATED, out_dims=["a", "b"], interpolation="linear"
+        )
 
         xr.testing.assert_allclose(named.rename({"a": "rlat", "b": "rlon"}), derived)
 
-    def test_named_dimensions_of_a_field_with_another_dimension(self):
+    @MIR_NO_ROTATION_SPEC  # G4: the rotated target
+    def test_named_dimensions_of_a_field_with_another_dimension(self, request):
         """Only the geography of the result is renamed: a level of the field keeps its name."""
         ds = _ll_input()
         ds["f"] = ds["f"].expand_dims("level")
         ds["g"] = ds["g"].expand_dims("level")
 
-        out = regrid(ds, out_grid=ROTATED, out_dims=["a", "b"], interpolation="linear")
+        out = expect_upstream_bug(request, regrid, ds, out_grid=ROTATED, out_dims=["a", "b"], interpolation="linear")
 
         assert out["f"].dims == ("level", "a", "b"), out["f"].dims
         assert dict(out.sizes) == {"level": 1, "a": 31, "b": 21}, dict(out.sizes)
@@ -866,11 +896,12 @@ class TestNamedOutDims:
 
 
 @requires_mir
-def test_regrid_xarray_output_mapping_name_clash():
+@MIR_NO_ROTATION_SPEC  # G4: the clash is probed on the rotated target
+def test_regrid_xarray_output_mapping_name_clash(request):
     """A target mapping whose name the regridded data has taken is refused, clearly (A9)."""
     ds = _ll_input()
     # a third field which takes the name of a rotated frame axis it would be written on
     ds["rlat"] = ds["f"] * 3.0
 
     with pytest.raises(ValueError, match="rlat"):
-        regrid(ds, out_grid=ROTATED, interpolation="linear")
+        expect_upstream_bug(request, regrid, ds, out_grid=ROTATED, interpolation="linear")

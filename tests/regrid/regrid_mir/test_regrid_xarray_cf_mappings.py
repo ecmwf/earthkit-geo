@@ -52,7 +52,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import pytest
-from regrid_common import data_path, requires_mir
+from regrid_common import MIR_NO_ROTATION_SPEC, data_path, expect_upstream_bug, requires_mir
 
 from earthkit.geo import regrid
 from earthkit.geo.grids.xarray.loader import variables as get_variables
@@ -122,9 +122,12 @@ class Case:
         The lat/lon target grid, over an area inside the footprint of the sample.
     out_dims : dict
         The sizes the result must have (see :func:`_dims`).
-    proj : str or None
-        The PROJ projection the detected gridspec must name, without the ``+proj=``,
-        or None when the grid is not a projection plane.
+    proj : str
+        The start of the PROJ definition the detected gridspec must name: either the
+        ``+proj=<name>`` of the projection itself, or the authority code
+        (:func:`~earthkit.geo.grids.xarray.grid_spec._proj_target` prefers the EPSG code
+        pyproj resolves the definition to, once eckit's reading of that code puts the plane
+        where the definition does).
     spec : dict or None
         Items the detected gridspec must carry, compared item by item, or None.
     min_finite : float
@@ -395,15 +398,59 @@ CASES = [
 ]
 
 
+# The cases a known upstream bug blocks from ever reaching the backend, by id: the strict
+# xfail(raises=RuntimeError) mark of the registry in regrid_common takes them down -- the
+# test regrids through regrid_common.expect_upstream_bug, so only the marked error is
+# allowed to do it (the day upstream fixes the
+# bug the case XPASSes, which is the failure that says to rerun the probes and delete the
+# mark; see .ecmwf-multi-agents/notes/upstream-bugs.md).
+BUGGED = {
+    "rotated-latitude-longitude": MIR_NO_ROTATION_SPEC,  # G4: the rotated input spec never reaches mir
+}
+
+
 def _marks(case: Case) -> list:
-    """The marks of one case: its timeout, and the long mark of the big samples."""
+    """The marks of one case: its timeout, the long mark of the big samples, its bug mark."""
     marks = [pytest.mark.timeout(case.timeout)]
     if case.long:
         marks.append(pytest.mark.long_test)
+    bug = BUGGED.get(case.id)
+    if bug is not None:
+        marks.append(bug)
     return marks
 
 
 PARAMS = [pytest.param(case, id=case.id, marks=_marks(case)) for case in CASES]
+
+
+def _proj_name(target: str) -> str:
+    """The name of the PROJ projection a gridspec ``target`` definition states.
+
+    Parameters
+    ----------
+    target : str
+        The ``target`` of the ``{"type": "proj"}`` projection of a gridspec: either a PROJ
+        definition string, or the EPSG code the loader resolved that definition to.
+
+    Returns
+    -------
+    str
+        The ``+proj=`` name the definition states, the one pyproj gives the authority code,
+        or an empty string when ``target`` names no projection at all.
+    """
+    if not target:
+        return ""
+    if target.startswith("+proj="):
+        return target.split()[0][len("+proj=") :]
+
+    import warnings
+
+    from pyproj import CRS
+
+    with warnings.catch_warnings():
+        # to_dict() of a code pyproj cannot fully spell warns about losing information
+        warnings.simplefilter("ignore")
+        return str(CRS.from_user_input(target).to_dict().get("proj", ""))
 
 
 def _field_and_mapping(ds, name):
@@ -434,7 +481,7 @@ def _field_and_mapping(ds, name):
 @requires_mir
 @pytest.mark.download
 @pytest.mark.parametrize("case", PARAMS)
-def test_regrid_xarray_cf_grid_to_ll(case):
+def test_regrid_xarray_cf_grid_to_ll(request, case):
     """Every grid the CF reader detects regrids through MIR onto a lat/lon grid inside its area."""
     with xr.open_dataset(data_path("legacy", case.file, subfolder="xr")) as ds:
         ds = _field_and_mapping(ds, case.var)
@@ -446,15 +493,17 @@ def test_regrid_xarray_cf_grid_to_ll(case):
 
         spec = variable.xr_grid.grid_spec or {}
         if case.proj is not None:
-            source = (spec.get("projection") or {}).get("source", "")
-            assert source.startswith(f"+proj={case.proj}"), (case.file, source)
+            # eckit 2.5.1 reads the definition of a PROJ projection under "target"; the loader
+            # states an EPSG code whenever pyproj resolves the mapping to one eckit agrees with
+            target = str((spec.get("projection") or {}).get("target", ""))
+            assert _proj_name(target) == case.proj, (case.file, target)
         if case.spec is not None:
             assert spec.items() >= case.spec.items(), (case.file, spec)
 
         values = np.asarray(variable.variable.values, dtype=np.float64)
         low, high = float(np.nanmin(values)), float(np.nanmax(values))
 
-        result = regrid(ds, out_grid=case.out_grid, interpolation="linear")
+        result = expect_upstream_bug(request, regrid, ds, out_grid=case.out_grid, interpolation="linear")
 
         assert isinstance(result, xr.Dataset)
         compare_dims(result, case.out_dims, sizes=True)

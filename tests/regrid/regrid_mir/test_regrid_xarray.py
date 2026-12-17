@@ -34,7 +34,15 @@ the skip marks of the sample tests, ``IN_GITHUB`` is re-exported there, and
 
 import numpy as np
 import pytest
-from regrid_common import IN_GITHUB, NO_EKD, data_path, requires_ekd, requires_mir
+from regrid_common import (
+    IN_GITHUB,
+    MIR_NO_ROTATION_SPEC,
+    NO_EKD,
+    data_path,
+    expect_upstream_bug,
+    requires_ekd,
+    requires_mir,
+)
 
 from earthkit.geo import regrid
 from earthkit.geo.utils.testing import NO_COVJSON, compare_dims, covjson_to_xarray
@@ -639,14 +647,15 @@ def test_regrid_xarray_swiss_lv95_dataset_to_ll(interpolation, regrid_kwargs):
 
     The mapping of the sample names its projection with fieldextra's non-CF
     ``Oblique Mercator (LV95)`` and carries no crs_wkt and no proj4_params, so its
-    detection reads that name alone and gives a ``regular_xy`` grid on the eckit
-    named projection ``swisslv95``, holding the file's own x/y axes (see
-    test_xarray_grid_swiss_lv95 in tests/xarray_grid/test_xarray_grid.py). Unlike
-    the LAEA and polar stereographic Datasets above, this spec is not scattered
-    into unstructured points for the backend:
-    :func:`~earthkit.geo.grids._regrid.data.utils.scatter_projected_grid` only
-    scatters dict PROJ sources, and MIR knows the named projection, so the
-    structured ``regular_xy`` reaches it as detected. The mapping is a data
+    detection reads that name alone and gives a ``regular_xy`` grid on the CRS it
+    resolves to — EPSG:2056, the Swiss LV95 grid eckit used to name ``swisslv95`` —
+    holding the file's own x/y axes as the step and bounding box of the grid (see
+    test_xarray_grid_swiss_lv95 in tests/xarray_grid/test_xarray_grid.py). Like the
+    LAEA and polar stereographic Datasets above, this spec is scattered into the
+    unstructured lat/lon points of its grid for the backend:
+    :func:`~earthkit.geo.grids._regrid.data.utils.scatter_projected_grid` scatters a
+    ``regular_xy`` grid whose projection names a PROJ definition, which is what a CRS
+    target is, and MIR reads no ``regular_xy`` grid spec at all. The mapping is a data
     variable of the file, so only the whole Dataset keeps it: a bare ``ds["PS"]``
     falls back to the 2D lat/lon points. The output grid covers part of the data
     area instead of the whole globe, for the reason given in the CORDEX test
@@ -659,7 +668,11 @@ def test_regrid_xarray_swiss_lv95_dataset_to_ll(interpolation, regrid_kwargs):
     # the regrid path is only exercised on the detected Swiss projection grid
     (v,) = variables(ds)
     assert v.ek_grid.type == "regular_xy"
-    assert v.xr_grid.grid_spec["projection"] == "swisslv95"
+    # the CRS the non-CF mapping name resolves to, spelled the way eckit 2.5.1 reads
+    # a projection: there is no named-projection entry in a regular_xy spec, and the
+    # file's own x/y axes are the step and bounding box of the grid
+    assert v.xr_grid.grid_spec["projection"] == {"type": "proj", "target": "EPSG:2056"}
+    assert v.xr_grid.grid_spec["grid"] == [1000.0, 1000.0]
 
     r = regrid(ds, out_grid=SWISS_OUT_GRID, **regrid_kwargs)
 
@@ -695,10 +708,11 @@ def test_regrid_xarray_swiss_lv95_dataset_to_ll(interpolation, regrid_kwargs):
     if interpolation == "nearest-neighbour":
         from pyproj import CRS, Transformer
 
-        # the target points in the plane of EPSG:2056: the named projection is what
-        # MIR was given, so this checks that the backend read the grid of the file,
-        # up to the few tens of metres in which its own lat/lon field (and the
-        # swisstopo formulas behind it) differ from the PROJ CRS
+        # the target points in the plane of EPSG:2056: the lat/lon points of the
+        # file's grid, scattered, are what MIR was given, so this checks that the
+        # backend read the grid of the file, up to the few tens of metres in which
+        # its own lat/lon field (and the swisstopo formulas behind it) differ from
+        # the PROJ CRS
         transformer = Transformer.from_crs("EPSG:4326", CRS.from_epsg(2056), always_xy=True)
         x = np.asarray(ds["x_1"].values, dtype=np.float64)
         y = np.asarray(ds["y_1"].values, dtype=np.float64)
@@ -888,7 +902,8 @@ def _synthetic_rotated_dataset():
 
 @requires_mir
 @skip_in_github
-def test_regrid_xarray_rotated_explicit_outer_order_grid_transposed_dims():
+@MIR_NO_ROTATION_SPEC
+def test_regrid_xarray_rotated_explicit_outer_order_grid_transposed_dims(request):
     """A transposed rotated field regrids identically on its detected and its explicit grid.
 
     The auto path detects the transposed field's grid as a regular_ll with an
@@ -907,8 +922,10 @@ def test_regrid_xarray_rotated_explicit_outer_order_grid_transposed_dims():
 
     out_grid = {"grid": [0.5, 0.5], "area": [65, -25, 20, 65]}
 
-    ref = regrid(ds_t, out_grid=out_grid, interpolation="nn")["a"].values
-    r = regrid(ds_t, in_grid=auto.ek_grid, out_grid=out_grid, interpolation="nn")["a"].values
+    ref = expect_upstream_bug(request, regrid, ds_t, out_grid=out_grid, interpolation="nn")["a"].values
+    r = expect_upstream_bug(request, regrid, ds_t, in_grid=auto.ek_grid, out_grid=out_grid, interpolation="nn")[
+        "a"
+    ].values
 
     np.testing.assert_allclose(r, ref, equal_nan=True)
 
@@ -984,7 +1001,8 @@ def test_regrid_xarray_laea_to_ll():
 
 
 @skip_in_github
-def test_regrid_xarray_cordex_rotated_ll_to_ll():
+@MIR_NO_ROTATION_SPEC
+def test_regrid_xarray_cordex_rotated_ll_to_ll(request):
     """Regrid the CORDEX Dataset on a rotated lat/lon grid onto a lat/lon grid over its area.
 
     The output grid covers the true (unrotated) footprint of the sample instead of the
@@ -995,7 +1013,7 @@ def test_regrid_xarray_cordex_rotated_ll_to_ll():
     ds = _open_xr("cordex.nc")
 
     out_grid = {"grid": [0.25, 0.25], "area": [42.25, 10.0, 39.75, 13.0]}
-    r = regrid(ds, out_grid=out_grid, interpolation="nn")
+    r = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="nn")
 
     # MIR crops the requested area to the 0.25 grid points inside the input footprint
     out_dims = {"time": 2, "latitude": 9, "longitude": 9}
@@ -1113,7 +1131,7 @@ def test_regrid_xarray_covjson_unstructured_to_ll():
 LAZY_REFS = [
     ({"grid": [5, 5]}, {}, {"step": 2, "latitude": 37, "longitude": 72}),
     ({"grid": [10, 10], "area": [80, -20, -10, 60]}, {}, {"step": 2, "latitude": 11, "longitude": 9}),
-    (
+    pytest.param(
         {
             "grid": [5, 5],
             "area": [65, -25, 20, 65],
@@ -1121,6 +1139,7 @@ LAZY_REFS = [
         },
         {},
         {"step": 2, "rlat": 10, "rlon": 19},
+        marks=MIR_NO_ROTATION_SPEC,  # G4: a rotated out_grid never reaches mir
     ),
 ]
 LAZY_REFS_IDS = ["ll-5x5", "ll-10x10-area", "rotated-ll"]
@@ -1272,20 +1291,24 @@ def _assert_lazy_like_eager(lazy, eager, dims):
 @requires_ekd
 @requires_dask
 @pytest.mark.parametrize("out_grid,out_kwargs,dims", LAZY_REFS, ids=LAZY_REFS_IDS)
-def test_regrid_xarray_dask_from_sample(in_process_scheduler, out_grid, out_kwargs, dims):
+def test_regrid_xarray_dask_from_sample(request, in_process_scheduler, out_grid, out_kwargs, dims):
     """A chunked DataArray and a chunked Dataset regridded by MIR stay lazy and agree with the eager result."""
     ds = _sample_fields("O32_t2.grib2").to_xarray()
     # the geographical dimension of the sample is split over several chunks, which the
     # regridding has to put back together for every slice it hands to MIR
     chunks = {"values": 1000}
 
-    eager = regrid(ds["2t"], out_grid=out_grid, interpolation="linear", **out_kwargs)
-    lazy = regrid(ds["2t"].chunk(chunks), out_grid=out_grid, interpolation="linear", **out_kwargs)
+    eager = expect_upstream_bug(request, regrid, ds["2t"], out_grid=out_grid, interpolation="linear", **out_kwargs)
+    lazy = expect_upstream_bug(
+        request, regrid, ds["2t"].chunk(chunks), out_grid=out_grid, interpolation="linear", **out_kwargs
+    )
     _assert_lazy_like_eager(lazy, eager, dims)
 
     # the same, for the whole Dataset
-    eager = regrid(ds, out_grid=out_grid, interpolation="linear", **out_kwargs)
-    lazy = regrid(ds.chunk(chunks), out_grid=out_grid, interpolation="linear", **out_kwargs)
+    eager = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear", **out_kwargs)
+    lazy = expect_upstream_bug(
+        request, regrid, ds.chunk(chunks), out_grid=out_grid, interpolation="linear", **out_kwargs
+    )
     _assert_lazy_like_eager(lazy, eager, dims)
 
 
@@ -1484,12 +1507,13 @@ def test_regrid_xarray_geo_dims_computes_latlons_once():
 
 
 @requires_mir
-def test_regrid_xarray_rotated_out_grid_default_out_dims():
+@MIR_NO_ROTATION_SPEC
+def test_regrid_xarray_rotated_out_grid_default_out_dims(request):
     """A rotated output grid gets its rlat/rlon geography without an out_dims argument."""
     da = _global_ll_dataarray()
 
-    r = regrid(da, out_grid=ROT_OUT_GRID, interpolation="linear")
-    ref = regrid(da, out_grid=ROT_OUT_GRID, interpolation="linear", out_dims=["y", "x"])
+    r = expect_upstream_bug(request, regrid, da, out_grid=ROT_OUT_GRID, interpolation="linear")
+    ref = expect_upstream_bug(request, regrid, da, out_grid=ROT_OUT_GRID, interpolation="linear", out_dims=["y", "x"])
 
     # the result is on the dimensions of its 2D geography, named as the CF mapping of the
     # grid names its frame axes (decision D6); that is the same geography the out_dims of
@@ -1507,12 +1531,15 @@ def test_regrid_xarray_rotated_out_grid_default_out_dims():
 
 @requires_mir
 @requires_dask
-def test_regrid_xarray_rotated_out_grid_default_out_dims_lazy(in_process_scheduler):
+@MIR_NO_ROTATION_SPEC
+def test_regrid_xarray_rotated_out_grid_default_out_dims_lazy(request, in_process_scheduler):
     """A chunked input regridded onto a rotated grid stays lazy without an out_dims argument."""
     da = _global_ll_dataarray()
 
-    eager = regrid(da, out_grid=ROT_OUT_GRID, interpolation="linear")
-    lazy = regrid(da.chunk({"latitude": 5}), out_grid=ROT_OUT_GRID, interpolation="linear")
+    eager = expect_upstream_bug(request, regrid, da, out_grid=ROT_OUT_GRID, interpolation="linear")
+    lazy = expect_upstream_bug(
+        request, regrid, da.chunk({"latitude": 5}), out_grid=ROT_OUT_GRID, interpolation="linear"
+    )
 
     assert list(lazy.dims) == ["rlat", "rlon"]
     _assert_lazy_like_eager(lazy, eager, ROT_OUT_SIZES)
@@ -1582,12 +1609,15 @@ def test_regrid_xarray_out_dims_follow_backend_grid_clash():
 
 
 @requires_mir
-def test_regrid_xarray_rotated_small_grid_default_out_dims():
+@MIR_NO_ROTATION_SPEC
+def test_regrid_xarray_rotated_small_grid_default_out_dims(request):
     """The review reproduction: a rotated 2 x 2 request regrids fine without out_dims."""
     da = _global_ll_dataarray()
 
-    r = regrid(da, out_grid=ROT_OUT_GRID_2X2, interpolation="linear")
-    ref = regrid(da, out_grid=ROT_OUT_GRID_2X2, interpolation="linear", out_dims=["y", "x"])
+    r = expect_upstream_bug(request, regrid, da, out_grid=ROT_OUT_GRID_2X2, interpolation="linear")
+    ref = expect_upstream_bug(
+        request, regrid, da, out_grid=ROT_OUT_GRID_2X2, interpolation="linear", out_dims=["y", "x"]
+    )
 
     # neither the requested 2 x 2 mesh nor the 3 x 2 grid MIR returns from it is a
     # regular lat/lon mesh: the geography is 2D on the frame of the grid whatever the
@@ -1605,12 +1635,15 @@ def test_regrid_xarray_rotated_small_grid_default_out_dims():
 
 @requires_mir
 @requires_dask
-def test_regrid_xarray_rotated_small_grid_default_out_dims_lazy(in_process_scheduler):
+@MIR_NO_ROTATION_SPEC
+def test_regrid_xarray_rotated_small_grid_default_out_dims_lazy(request, in_process_scheduler):
     """The chunked twin of the review reproduction stays lazy on the frame of its grid."""
     da = _global_ll_dataarray()
 
-    eager = regrid(da, out_grid=ROT_OUT_GRID_2X2, interpolation="linear")
-    lazy = regrid(da.chunk({"latitude": 5}), out_grid=ROT_OUT_GRID_2X2, interpolation="linear")
+    eager = expect_upstream_bug(request, regrid, da, out_grid=ROT_OUT_GRID_2X2, interpolation="linear")
+    lazy = expect_upstream_bug(
+        request, regrid, da.chunk({"latitude": 5}), out_grid=ROT_OUT_GRID_2X2, interpolation="linear"
+    )
 
     assert list(lazy.dims) == ["rlat", "rlon"]
     _assert_lazy_like_eager(lazy, eager, {"rlat": 3, "rlon": 2})

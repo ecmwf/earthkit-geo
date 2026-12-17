@@ -43,8 +43,14 @@ pytest run. Per pair the test checks:
 * nearest only, independently of the reference: every non-NaN result value is exactly a
   value of the input.
 
-Pairs that MIR cannot produce are listed in ``regrid_cases.BROKEN`` and become
-``xfail(run=False)`` parameters with that reason, never silently skipped. The extra tests
+Pairs that MIR cannot produce at all are listed in ``regrid_cases.BROKEN`` and become
+``xfail(run=False)`` parameters with that reason, never silently skipped. A pair whose
+source is listed in ``regrid_cases.SOURCE_BUG`` becomes a strict
+``xfail(raises=RuntimeError)`` parameter: the test runs the regridding through
+``regrid_common.expect_upstream_bug`` BEFORE loading the reference npz, so it dies on
+the bug's exact registered error text (which ``--runxfail`` prints); any other failure
+-- an unregistered error, a missing reference of an unmarked pair -- stays a real
+failure. The extra tests
 check the table itself, that every non-covered source has a reason, that BROKEN and
 CLIPPED name real matrix pairs, and how ``regrid_common.data_path`` finds its files: an
 override tree holds exactly the files the table expects (the on-demand download cache
@@ -89,16 +95,21 @@ from regrid_cases import (
     CLIPPED,
     NOT_COVERED,
     SELECTION,
+    SOURCE_BUG,
     SOURCES,
+    UNBUILDABLE,
     check_table,
     matrix,
 )
 from regrid_common import (
     CACHE_ROOT,
     INTERPOLATIONS,
+    KNOWN_UPSTREAM_BUGS,
     REGRID_TEST_DATA_ENV,
     assert_nearest_ties,
     data_path,
+    expect_upstream_bug,
+    known_upstream_xfail,
     load_values,
     requires_mir,
 )
@@ -114,8 +125,11 @@ pytestmark = [pytest.mark.long_test, requires_mir]
 def _matrix_params():
     """One ``pytest.param`` per (interpolation, source, target) pair of the whole matrix.
 
-    The BROKEN pairs are marked ``xfail(run=False)`` with their table reason; the id is
-    ``<interpolation>-<source id>-<target id>``.
+    The BROKEN pairs are marked ``xfail(run=False)`` with their table reason; a pair of a
+    source named in ``SOURCE_BUG`` is marked with that bug's strict
+    ``xfail(raises=RuntimeError)``, which still runs and takes the pair down inside the
+    guarded backend call of the test (see ``regrid_common.expect_upstream_bug``).
+    The id is ``<interpolation>-<source id>-<target id>``.
     """
     params = []
     for interpolation in SELECTION:
@@ -124,6 +138,8 @@ def _matrix_params():
             marks = []
             if key in BROKEN:
                 marks.append(pytest.mark.xfail(run=False, reason=BROKEN[key]))
+            elif source.id in SOURCE_BUG:
+                marks.append(known_upstream_xfail(SOURCE_BUG[source.id]))
             id = f"{interpolation}-{source.id}-{target.id}"
             params.append(pytest.param(interpolation, source, target, id=id, marks=marks))
     return params
@@ -166,11 +182,15 @@ def _assert_gridspec(actual, expected, path="gridspec"):
 
 
 @pytest.mark.parametrize("interpolation,source,target", _matrix_params())
-def test_regrid_numpy_grids(interpolation, source, target):
+def test_regrid_numpy_grids(request, interpolation, source, target):
     """Regrid the stored input of ``source`` onto ``target`` and check shape, gridspec, values.
 
     Parameters
     ----------
+    request : pytest.FixtureRequest
+        Passed to ``regrid_common.expect_upstream_bug``, which reads the bug ids of the
+        strict xfail marks off this node; a bug-marked pair then dies on the registered
+        error, not on anything further down the test.
     interpolation : str
         Canonical name of the interpolation, a key of ``regrid_cases.SELECTION``.
     source : regrid_cases.Source
@@ -180,9 +200,15 @@ def test_regrid_numpy_grids(interpolation, source, target):
         ``regrid/<interpolation>/<source>/<target>.npz``.
     """
     values = load_values(data_path("input", source.id))
-    reference = load_values(data_path("reference", interpolation, source.id, target.id))
 
-    result, returned = regrid_array(values, source.spec, target.spec, interpolation=interpolation)
+    # the regridding BEFORE the reference load: a pair marked for an upstream bug dies on the
+    # bug's error, and the marked sources are exactly the ones whose references the probe could
+    # never generate (the three Swiss pairs onto ll-10x10 have no file on the server at all)
+    result, returned = expect_upstream_bug(
+        request, regrid_array, values, source.spec, target.spec, interpolation=interpolation
+    )
+
+    reference = load_values(data_path("reference", interpolation, source.id, target.id))
 
     key = (interpolation, source.id, target.id)
 
@@ -255,6 +281,28 @@ def test_regrid_numpy_grids_broken_reasons():
     assert BROKEN, "BROKEN is empty, but the probe found failing pairs"
     for key, reason in BROKEN.items():
         assert reason.startswith("BROKEN: "), f"{key}: reason {reason!r}"
+
+
+def test_regrid_numpy_grids_known_bugs():
+    """SOURCE_BUG names a listed bug for a table source, and UNBUILDABLE sources really do not build.
+
+    The second half is the exact-text check behind the known-upstream-bug marks: the build
+    error of every source of :data:`UNBUILDABLE` must equal the text its bug id records in
+    ``regrid_common.KNOWN_UPSTREAM_BUGS``. A different text means either the table or the
+    registry went stale -- both are worth a failing test.
+    """
+    by_id = {source.id: source for source in SOURCES}
+
+    assert set(SOURCE_BUG) <= set(by_id), f"SOURCE_BUG names {sorted(set(SOURCE_BUG) - set(by_id))}"
+    assert set(UNBUILDABLE) <= set(SOURCE_BUG), f"UNBUILDABLE names {sorted(set(UNBUILDABLE) - set(SOURCE_BUG))}"
+    for source_id, bug in SOURCE_BUG.items():
+        assert bug in KNOWN_UPSTREAM_BUGS, f"{source_id}: unknown bug id {bug!r}"
+
+    for source_id in sorted(UNBUILDABLE):
+        _prefix, text, _why = KNOWN_UPSTREAM_BUGS[SOURCE_BUG[source_id]]
+        with pytest.raises(RuntimeError) as excinfo:
+            Grid(by_id[source_id].spec)
+        assert str(excinfo.value) == text, f"{source_id}: {excinfo.value}"
 
 
 def _expected_npz_files():

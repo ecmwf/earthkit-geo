@@ -78,7 +78,7 @@ TITLES = {
 
 # One sentence per catalogue, shown above its table.
 INTROS = {
-    "grid": "Regional grids, given as a map projection and regular ``x`` and ``y`` coordinate ranges.",
+    "grid": "Regional grids, given as a map projection and a regular ``grid`` step over a ``shape``.",
     "hydro": "Hydrological grids, given as a grid ``type``, a number of cells ``n`` and the area they cover.",
     "orca": "The ORCA ocean configurations, with one entry per grid arrangement.",
     "area": "Named areas which can be used in place of an explicit area specification.",
@@ -89,6 +89,23 @@ ICON_INTRO = "The ICON grids, given as a shape and, where available, an ICON typ
 
 # Above the merged table of the catalogues without a section of their own.
 ADDITIONAL_INTRO = "Further predefined {kind}."
+
+# The entry fields a grid catalogue can define, as (key, header, weight), in the
+# order they are shown. The grid.yaml of the current eckit describes a regional
+# grid by its ``type``, a PROJ string, the ``figure`` it uses, the lon/lat of its
+# first point and a regular ``grid`` step over a ``shape``. Older catalogue files
+# gave the projection by name and the coordinates as ``x`` and ``y`` ranges.
+GRID_FIELDS = (
+    ("type", "Type", 2),
+    ("projection", "Projection", 3),
+    ("proj", "Projection", 3),
+    ("figure", "Figure", 1),
+    ("grid", "Grid", 2),
+    ("x", "x", 2),
+    ("y", "y", 2),
+    ("shape", "Shape", 2),
+    ("first_lonlat", "First lonlat", 2),
+)
 
 
 def catalogue_dir(path=None):
@@ -355,6 +372,11 @@ def _details(name, fields):
     return "; ".join(f"{k} = {_text(v)}" for k, v in fields.items() if k != "type" and k not in HIDDEN)
 
 
+def _filled(key, rows):
+    """Whether every row of a table has something to show for one entry field."""
+    return all(bool(_text(fields.get(key))) for _, fields, _ in rows)
+
+
 def _generic_columns():
     """The columns of a table which is not of one specific catalogue kind.
 
@@ -385,12 +407,18 @@ def _columns(stem, rows):
     name = ("Name", 3, _name_of, "name")
 
     if stem == "grid":
-        return [
-            name,
-            ("Projection", 3, _field("projection"), "literal"),
-            ("x", 2, _field("x"), "literal"),
-            ("y", 2, _field("y"), "literal"),
-        ]
+        # A catalogue describes a regional grid in one of several ways, and not
+        # every entry of a file has the same fields: a column is only shown when
+        # all the rows fill it in, so that the table never has an empty column.
+        columns = []
+        for key, header, weight in GRID_FIELDS:
+            if _filled(key, rows):
+                columns.append((header, weight, _field(key), "literal"))
+
+        if not columns:
+            return _generic_columns()
+
+        return [name] + columns
 
     if stem == "hydro":
         return [

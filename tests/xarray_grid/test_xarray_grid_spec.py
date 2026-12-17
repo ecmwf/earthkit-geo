@@ -14,6 +14,7 @@ import warnings
 import numpy as np
 import pytest
 
+from earthkit.geo.grids.utils.spec_form import eckit_grid_from_spec
 from earthkit.geo.grids.xarray.coordinates import Coordinate
 from earthkit.geo.grids.xarray.grid import (
     MeshedGrid,
@@ -2582,10 +2583,29 @@ def test_unstructured_grid_spec_projected(ascending_y):
 
     assert isinstance(spec, dict)
     assert spec["type"] == "regular_xy"
-    # the ranges are [start, stop, step], in the direction each axis runs
-    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
-    assert spec["y"] == pytest.approx([float(y_values[0]), float(y_values[-1]), -5000.0 if not ascending_y else 5000.0])
-    assert spec["projection"] == {"type": "proj", "source": LAEA_PROJ4}
+    # the increments and the box the plane's axes scan: the corner the scan starts
+    # from is the first axis value, exact, and the one it ends at lies half a step
+    # past its last one; the order is named only when y runs north, away from
+    # eckit's own i+j- default
+    assert spec["grid"] == pytest.approx([5000.0, 5000.0])
+    if ascending_y:
+        assert spec["bounding_box_xy"] == pytest.approx([
+            4321000.0,
+            float(y_values[0]),
+            4348500.0,
+            float(y_values[-1]) + 2500.0,
+        ])
+        assert spec["order"] == "i+j+"
+    else:
+        assert spec["bounding_box_xy"] == pytest.approx([
+            4321000.0,
+            float(y_values[-1]) - 2500.0,
+            4348500.0,
+            float(y_values[0]),
+        ])
+        assert "order" not in spec
+    # pyproj recognises the mapping's CRS as the EPSG code of that LAEA on GRS80
+    assert spec["projection"] == {"type": "proj", "target": "EPSG:3035"}
 
     # the spec builds a grid of the data's shape reproducing its coordinates
     ek_grid = eckit_geo.Grid(spec)
@@ -2608,8 +2628,8 @@ def test_unstructured_grid_spec_projected_float32_axes():
     spec = grid.grid_spec
 
     assert isinstance(spec, dict)
-    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
-    assert spec["y"] == pytest.approx([3210000.0, 3195000.0, -5000.0])
+    assert spec["grid"] == pytest.approx([5000.0, 5000.0])
+    assert spec["bounding_box_xy"] == pytest.approx([4321000.0, 3192500.0, 4348500.0, 3210000.0])
     assert eckit_geo.Grid(spec).shape == (4, 6)
 
 
@@ -2804,8 +2824,9 @@ def _mesh_projected_grid(
 
 def _assert_mesh_points_match(grid, spec):
     # the eckit grid of the spec holds the same points as the grid's own, in the
-    # same order, the check a detected spec has to pass
-    ek_grid = eckit_geo.Grid(spec)
+    # same order, the check a detected spec has to pass; a dict spec crosses to
+    # eckit as JSON, which is how src hands its candidates over
+    ek_grid = eckit_grid_from_spec(spec)
     ek_lat, ek_lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in ek_grid.to_latlons())
     data_lat, data_lon = grid.latlons
 
@@ -2829,12 +2850,21 @@ def test_mesh_projection_grid_spec_projected(ascending_y):
 
     assert isinstance(spec, dict)
     assert spec["type"] == "regular_xy"
-    # the ranges are [start, stop, step], in the direction each axis runs
-    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
-    assert spec["y"] == pytest.approx([float(y_values[0]), float(y_values[-1]), 5000.0 if ascending_y else -5000.0])
-    assert spec["projection"] == {"type": "proj", "source": LAEA_WGS84}
+    # the increments and the box the axes scan, the starting corner of the scan
+    # exact and the ending one half a step past its last value; the order is named
+    # only when y runs north, away from eckit's own i+j- default
+    assert spec["grid"] == pytest.approx([5000.0, 5000.0])
+    if ascending_y:
+        assert spec["bounding_box_xy"] == pytest.approx([4321000.0, 3195000.0, 4348500.0, 3212500.0])
+        assert spec["order"] == "i+j+"
+    else:
+        assert spec["bounding_box_xy"] == pytest.approx([4321000.0, 3192500.0, 4348500.0, 3210000.0])
+        assert "order" not in spec
+    # pyproj makes nothing of an EPSG code for this WGS84 variant of the LAEA:
+    # the target is the PROJ definition itself, as the mapping gave it
+    assert spec["projection"] == {"type": "proj", "target": LAEA_WGS84}
 
-    assert eckit_geo.Grid(spec).shape == (4, 6)
+    assert eckit_grid_from_spec(spec).shape == (4, 6)
     _assert_mesh_points_match(grid, spec)
 
     # the points are the mesh of the axes, x fastest, as the (y, x) data holds them
@@ -2861,7 +2891,7 @@ def test_mesh_projection_grid_spec_projected_crs_wkt():
     assert isinstance(spec, dict)
     assert spec["type"] == "regular_xy"
     assert spec["projection"]["type"] == "proj"
-    assert eckit_geo.Grid(spec).shape == (4, 6)
+    assert eckit_grid_from_spec(spec).shape == (4, 6)
     _assert_mesh_points_match(grid, spec)
 
 
@@ -2908,12 +2938,12 @@ def test_mesh_projection_grid_spec_projected_without_proj_string():
 
     assert isinstance(spec, dict)
     assert spec["type"] == "regular_xy"
-    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
-    assert spec["y"] == pytest.approx([3210000.0, 3195000.0, -5000.0])
-    # the source is pyproj's own spelling of the CF parameters: the point check
+    assert spec["grid"] == pytest.approx([5000.0, 5000.0])
+    assert spec["bounding_box_xy"] == pytest.approx([4321000.0, 3192500.0, 4348500.0, 3210000.0])
+    # the target is pyproj's own spelling of the CF parameters: the point check
     # below is what vouches for it, not the string
     assert spec["projection"]["type"] == "proj"
-    assert eckit_geo.Grid(spec).shape == (4, 6)
+    assert eckit_grid_from_spec(spec).shape == (4, 6)
     _assert_mesh_points_match(grid, spec)
 
     lat, lon = grid.latlons
@@ -3153,7 +3183,9 @@ def test_unstructured_projection_grid_rejects_unpaired_coordinates():
 def test_proj_projection():
     from earthkit.geo.grids.xarray.grid_spec import proj_projection
 
-    assert proj_projection(PROJECTED_MAPPING) == {"type": "proj", "source": LAEA_PROJ4}
+    # pyproj recognises the CRS of the PROJ string as the EPSG code of that LAEA
+    # on GRS80, and that code is the target of the projection
+    assert proj_projection(PROJECTED_MAPPING) == {"type": "proj", "target": "EPSG:3035"}
 
     # a netCDF attribute may come as bytes
     assert proj_projection(dict(PROJECTED_MAPPING, proj4_params=LAEA_PROJ4.encode())) == proj_projection(
@@ -3169,7 +3201,7 @@ def test_proj_projection():
     # gridspec is built from -- to be vetoed by the point check if it disagrees
     named = proj_projection({"grid_mapping_name": "lambert_azimuthal_equal_area"})
     assert named["type"] == "proj"
-    assert named["source"].startswith("+proj=laea")
+    assert named["target"].startswith("+proj=laea")
 
     # the same, when the PROJ string the mapping holds is blank
     assert proj_projection(dict(PROJECTED_MAPPING, proj4_params="   ")) == named
@@ -3182,13 +3214,16 @@ def test_proj_projection():
 def test_regular_xy_grid_spec():
     from earthkit.geo.grids.xarray.grid_spec import regular_xy_grid_spec
 
-    projection = {"type": "proj", "source": LAEA_PROJ4}
+    projection = {"type": "proj", "target": "EPSG:3035"}
 
     spec = regular_xy_grid_spec(X_VALUES, Y_VALUES, projection)
+    # the new eckit regular_xy states the increments and the box the axes scan:
+    # the scan starts at the first axis values, exact, and ends half a step past
+    # the last ones; its own i+j- order (x east, y south) goes unnamed
     assert spec == {
         "type": "regular_xy",
-        "x": [4321000.0, 4346000.0, 5000.0],
-        "y": [3210000.0, 3195000.0, -5000.0],
+        "grid": [5000.0, 5000.0],
+        "bounding_box_xy": [4321000.0, 3192500.0, 4348500.0, 3210000.0],
         "projection": projection,
     }
 
@@ -3226,21 +3261,35 @@ def _epsg_points(epsg, x_values, y_values):
 
 
 # the axes of small synthetic Swiss grids, in the metres of each plane around its
-# false origin: LV95 at 2600000/1200000, LV03 at 600000/200000
+# false origin: LV95 at 2600000/1200000, LV03 at 600000/200000; the projection of
+# the spec is the EPSG code the crs_wkt resolves to, which is what pyproj reads
 SWISS_CASES = [
-    pytest.param(2056, "swisslv95", 2500000.0 + 1000.0 * np.arange(6), 1100000.0 + 1000.0 * np.arange(4), id="lv95"),
-    pytest.param(21781, "swisslv03", 590000.0 + 1000.0 * np.arange(6), 190000.0 + 1000.0 * np.arange(4), id="lv03"),
+    pytest.param(
+        2056,
+        {"type": "proj", "target": "EPSG:2056"},
+        2500000.0 + 1000.0 * np.arange(6),
+        1100000.0 + 1000.0 * np.arange(4),
+        id="lv95",
+    ),
+    pytest.param(
+        21781,
+        {"type": "proj", "target": "EPSG:21781"},
+        590000.0 + 1000.0 * np.arange(6),
+        190000.0 + 1000.0 * np.arange(4),
+        id="lv03",
+    ),
 ]
 
 
 def test_swiss_projection_reads_the_crs_wkt():
     from earthkit.geo.grids.xarray.grid_spec import proj_projection, swiss_projection
 
-    # the two Swiss CRSs, recognised by the EPSG code their crs_wkt resolves to
+    # the two Swiss CRSs, recognised by the EPSG code their crs_wkt resolves to:
+    # pyproj reads that code off the WKT, and the projection of a gridspec names it
     assert swiss_projection(_cf_mapping(2056)) == ("swisslv95", 2056)
     assert swiss_projection(_cf_mapping(21781)) == ("swisslv03", 21781)
-    assert proj_projection(_cf_mapping(2056)) == "swisslv95"
-    assert proj_projection(_cf_mapping(21781)) == "swisslv03"
+    assert proj_projection(_cf_mapping(2056)) == {"type": "proj", "target": "EPSG:2056"}
+    assert proj_projection(_cf_mapping(21781)) == {"type": "proj", "target": "EPSG:21781"}
 
     # a crs_wkt which names no Swiss CRS is no Swiss grid, and a mapping with
     # nothing to resolve stays unrecognised, as it was before the WKT was read
@@ -3248,29 +3297,31 @@ def test_swiss_projection_reads_the_crs_wkt():
     assert swiss_projection({"grid_mapping_name": "oblique_mercator"}) is None
     assert swiss_projection({"crs_wkt": "not a WKT"}) is None
 
-    # and a mapping the WKT lifts to a named projection gives no PROJ dict
+    # and a non-Swiss WKT is read as the projection it names, EPSG code included
     laea = proj_projection(_cf_mapping(3035))
-    assert laea["type"] == "proj"
-    assert "+proj=laea" in laea["source"]
+    assert laea == {"type": "proj", "target": "EPSG:3035"}
 
 
 @pytest.mark.parametrize("epsg,projection,x,y", SWISS_CASES)
 def test_unstructured_grid_spec_swiss_crs_wkt(epsg, projection, x, y):
     # a Swiss file shape — plane axes, a 2D lat/lon field and the pyproj mapping —
-    # is detected as the eckit named projection, as the fieldextra name is; the
-    # CF oblique_mercator parameters which come with that mapping are not read
+    # is detected as a regular grid in the Swiss plane, as the fieldextra name is;
+    # the CF oblique_mercator parameters which come with that mapping are not read
     lat2d, lon2d = _epsg_points(epsg, x, y)
     grid = _projected_grid(x, y, lat2d, lon2d, mapping=_cf_mapping(epsg))
     spec = grid.grid_spec
 
     assert spec == {
         "type": "regular_xy",
-        "x": [float(x[0]), float(x[-1]), 1000.0],
-        "y": [float(y[0]), float(y[-1]), 1000.0],
+        # the increments and the box of the ascending axes, the ending corner half
+        # a step past the last one, and the order they scan it in
+        "grid": [1000.0, 1000.0],
+        "bounding_box_xy": [float(x[0]), float(y[0]), float(x[-1]) + 500.0, float(y[-1]) + 500.0],
         "projection": projection,
+        "order": "i+j+",
     }
 
-    # the eckit grid of the named projection holds the file's own points
+    # the eckit grid of that projection holds the file's own points
     eckit_grid = eckit_geo.Grid(spec)
     assert eckit_grid.type == "regular_xy"
     assert eckit_grid.shape == (len(y), len(x))
@@ -3285,16 +3336,17 @@ def test_unstructured_grid_spec_swiss_crs_wkt(epsg, projection, x, y):
 def test_mesh_projection_grid_spec_swiss_crs_wkt(epsg, projection, x, y):
     # the same grid without the 2D lat/lon field: the plane axes and the mapping
     # are enough, the points being computed through the EPSG code of the CRS the
-    # crs_wkt names, and the spec is the named projection's regular_xy grid
+    # crs_wkt names, and the spec is a regular_xy grid of that plane
     grid = _mesh_projected_grid(x, y, mapping=_cf_mapping(epsg))
     spec = grid.grid_spec
 
     assert grid.grid_type == "regular_xy"
     assert spec == {
         "type": "regular_xy",
-        "x": [float(x[0]), float(x[-1]), 1000.0],
-        "y": [float(y[0]), float(y[-1]), 1000.0],
+        "grid": [1000.0, 1000.0],
+        "bounding_box_xy": [float(x[0]), float(y[0]), float(x[-1]) + 500.0, float(y[-1]) + 500.0],
         "projection": projection,
+        "order": "i+j+",
     }
     assert eckit_geo.Grid(spec).shape == (len(y), len(x))
 
@@ -3318,8 +3370,8 @@ def test_unstructured_grid_spec_non_swiss_crs_wkt_keeps_the_proj_reading():
     spec = grid.grid_spec
 
     assert isinstance(spec, dict)
-    assert spec["projection"]["type"] == "proj"
-    assert "+proj=laea" in spec["projection"]["source"]
+    # and pyproj reads the CF form back as the EPSG code it came from
+    assert spec["projection"] == {"type": "proj", "target": "EPSG:3035"}
     assert eckit_geo.Grid(spec).shape == (4, 6)
 
 
@@ -3338,7 +3390,7 @@ def test_swiss_grid_spec_of_a_pyproj_cf_mapping():
     with xr.open_dataset(path) as ds:
         (v,) = get_variables(ds)
         expected = v.xr_grid.grid_spec
-        assert expected["projection"] == "swisslv95"
+        assert expected["projection"] == {"type": "proj", "target": "EPSG:2056"}
 
         ds = ds.drop_vars("grid_mapping_1")
         ds = ds.assign_coords(crs=xr.DataArray(0.0, attrs=dict(_cf_mapping(2056))))
@@ -3374,16 +3426,18 @@ def test_swiss_grid_spec_of_a_pyproj_cf_mapping():
         },
         {
             "type": "regular_xy",
-            "x": [0.0, 10.0, 1.0],
-            "y": [0.0, 10.0, 1.0],
-            "projection": {"type": "proj", "source": LAEA_PROJ4},
+            "grid": [1.0, 1.0],
+            "bounding_box_xy": [0.0, 0.0, 10.5, 10.5],
+            "projection": {"type": "proj", "target": LAEA_PROJ4},
         },
     ],
 )
 def test_grid_spec_type_is_the_eckit_type(spec):
     from earthkit.geo.grids.xarray.grid import _grid_spec_type
 
-    assert _grid_spec_type(spec) == eckit_geo.Grid(spec).type
+    # the type src names is the one eckit gives the same spec; a dict spec with a
+    # nested PROJ target crosses to eckit as JSON, the way src hands it over
+    assert _grid_spec_type(spec) == eckit_grid_from_spec(spec).type
 
 
 @pytest.mark.parametrize("name", ["ORCA2_T", "ORCA1_U", "eORCA1_V", "ORCA025_T", "eORCA025_F", "ORCA12_T"])
@@ -3533,7 +3587,9 @@ def test_mesh_projection_grid_type_projected():
 
     assert grid.grid_spec is not None
     assert grid.grid_type == "regular_xy"
-    assert grid.grid_type == eckit_geo.Grid(grid.grid_spec).type
+    # the spec carries its projection as a nested PROJ string: it reaches eckit as
+    # JSON, the way src hands every candidate spec over
+    assert grid.grid_type == eckit_grid_from_spec(grid.grid_spec).type
 
 
 def test_mesh_projection_grid_type_orca_spec_builds_no_grid(monkeypatch):

@@ -65,14 +65,49 @@ def _rotated(order=None):
 
 
 def _xy(projection, x, y):
-    return {"type": "regular_xy", "projection": projection, "x": x, "y": y}
+    """A projected grid, from the ``(start, end, step)`` triples of its plane axes.
+
+    eckit's ``regular_xy`` takes the increments as positive and the bounding box
+    of the plane it scans: the corner the scan starts at is the axis's own end,
+    and the corner it ends at is half an increment the further way, so that the
+    lattice it counts from the box is the mesh of the axes (see
+    :func:`~earthkit.geo.grids.xarray.grid_spec.regular_xy_grid_spec`). The order
+    is named only when it is not eckit's own ``i+j-``.
+    """
+    (x0, x1, dx), (y0, y1, dy) = x, y
+    nx = int(round((x1 - x0) / dx)) + 1
+    ny = int(round((y1 - y0) / dy)) + 1
+
+    if dx > 0:
+        x_min, x_max = x0, x0 + (nx - 1 + 0.5) * dx
+    else:
+        x_max, x_min = x0, x0 + (nx - 1 + 0.5) * dx
+    if dy > 0:
+        y_min, y_max = y0, y0 + (ny - 1 + 0.5) * dy
+    else:
+        y_max, y_min = y0, y0 + (ny - 1 + 0.5) * dy
+
+    spec = {
+        "type": "regular_xy",
+        "projection": projection,
+        "grid": [abs(dx), abs(dy)],
+        "bounding_box_xy": [x_min, y_min, x_max, y_max],
+    }
+    order = f"i{'-' if dx < 0 else '+'}j{'+' if dy > 0 else '-'}"
+    if order != "i+j-":
+        spec["order"] = order
+    return spec
 
 
-SWISS = _xy("swisslv95", [2500000, 2800000, 2000], [1100000, 1160000, 2000])
-SWISS_SOUTH_NORTH = _xy("swisslv95", [2500000, 2800000, 2000], [1160000, 1100000, -2000])
-SWISS03 = _xy("swisslv03", [450000, 600000, 2000], [40000, 150000, 2000])
+# the Swiss planes as eckit knows them, by the code of their CRS
+LV95 = {"type": "proj", "target": "EPSG:2056"}
+LV03 = {"type": "proj", "target": "EPSG:21781"}
+
+SWISS = _xy(LV95, [2500000, 2800000, 2000], [1100000, 1160000, 2000])
+SWISS_SOUTH_NORTH = _xy(LV95, [2500000, 2800000, 2000], [1160000, 1100000, -2000])
+SWISS03 = _xy(LV03, [450000, 600000, 2000], [40000, 150000, 2000])
 LAEA = _xy(
-    {"type": "proj", "source": "+proj=laea +lat_0=52 +lon_0=10"},
+    {"type": "proj", "target": "+proj=laea +lat_0=52 +lon_0=10"},
     [-1000000, 1000000, 500000],
     [-1000000, 1000000, 500000],
 )
@@ -237,7 +272,7 @@ class TestTargets:
 
     def test_projected_axes_follow_scan_order(self):
         for y in ([1100000, 1160000, 2000], [1160000, 1100000, -2000]):
-            mapping = _mapping(_xy("swisslv95", [2500000, 2800000, 2000], y))
+            mapping = _mapping(_xy(LV95, [2500000, 2800000, 2000], y))
             axis = _axis(mapping, CF_PROJECTION_Y_NAME)
             start, step = y[0], y[2]
             assert axis.values[:2].tolist() == pytest.approx([start, start + step])
@@ -388,20 +423,24 @@ class TestRoundTrip:
         builder = XarrayOutputGeographyBuilder(SWISS)
         grid = _detected_spec(_written(builder))
         assert grid.grid_type == "regular_xy"
-        assert grid.grid_spec["projection"] == "swisslv95"
+        assert grid.grid_spec["projection"] == LV95
         assert _same_points(grid.grid_spec, builder.grid.spec)
 
     def test_swisslv95_south_north(self):
         builder = XarrayOutputGeographyBuilder(SWISS_SOUTH_NORTH)
         grid = _detected_spec(_written(builder))
-        assert grid.grid_spec["projection"] == "swisslv95"
-        assert grid.grid_spec["y"] == pytest.approx([1160000, 1100000, -2000])
+        assert grid.grid_spec["projection"] == LV95
+        # the scan still runs south: the increments are positive and the order of
+        # the axes is the box, from the northern corner the scan starts at
+        assert grid.grid_spec["grid"] == pytest.approx([2000.0, 2000.0])
+        assert grid.grid_spec["bounding_box_xy"] == pytest.approx([2500000.0, 1099000.0, 2801000.0, 1160000.0])
+        assert "order" not in grid.grid_spec
         assert _same_points(grid.grid_spec, builder.grid.spec)
 
     def test_swisslv03(self):
         builder = XarrayOutputGeographyBuilder(SWISS03)
         grid = _detected_spec(_written(builder))
-        assert grid.grid_spec["projection"] == "swisslv03"
+        assert grid.grid_spec["projection"] == LV03
         assert _same_points(grid.grid_spec, builder.grid.spec)
 
     def test_laea(self):
@@ -410,7 +449,7 @@ class TestRoundTrip:
         builder = XarrayOutputGeographyBuilder(LAEA)
         grid = _detected_spec(_written(builder))
         assert grid.grid_type == "regular_xy"
-        assert "+proj=laea" in grid.grid_spec["projection"]["source"]
+        assert "+proj=laea" in grid.grid_spec["projection"]["target"]
         assert _same_points(grid.grid_spec, builder.grid.spec)
 
     @pytest.mark.parametrize("spec,nested", [(HEALPIX, False), (HEALPIX_NESTED, True)])

@@ -1075,7 +1075,16 @@ def _target_crs(projection: Any) -> Any:
 
     spec = getattr(projection, "spec", projection)
     if isinstance(spec, dict):
-        for entry in (spec.get("source"), spec.get("projection")):
+        # eckit 2.5.1 spells a projection's definition "target"; "source" is
+        # the older key, kept so specs in that form still read
+        entries = []
+        for key in ("target", "source", "projection"):
+            entry = spec.get(key)
+            if isinstance(entry, dict):
+                entries += [entry.get("target"), entry.get("source")]
+            else:
+                entries.append(entry)
+        for entry in entries:
             if isinstance(entry, (str, dict)) and entry not in sources:
                 sources.append(entry)
     elif isinstance(spec, str):

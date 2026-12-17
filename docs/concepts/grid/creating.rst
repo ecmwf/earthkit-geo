@@ -83,8 +83,8 @@ When a spec is not understood
 -----------------------------
 
 A spec that cannot be interpreted raises a ``RuntimeError``. Error messages state what was expected as
-a spec fragment, for example ``RegularLL: {grid: [dlon, dlat]} expected`` or
-``Rotation: {south_pole: [lon, lat]} expected``.
+a spec fragment, for example ``['grid' = ['dlon', 'dlat'] expected`` for a ``regular_ll`` grid without
+increments, or ``Rotation: expected 'south_pole' as [lon, lat]`` for a malformed rotation.
 
 .. seealso::
 
