@@ -70,46 +70,18 @@ def mir_cached_matrix_to_file(path, target):
     save_npz(target, z)
 
 
-def mir_write_latlon_to_griddef(path, lats, lons):
-    count = len(lats)
-    if count != len(lons) or count == 0:
-        raise ValueError("Latitudes and longitudes must be non-empty and have the same length.")
+def _grid(grid, lat, lon, what):
+    if grid is not None and lat is None and lon is None:
+        return grid
 
-    version = 1
-    with open(path, "wb") as f:
-        s = Stream(f)
-        s.write_unsigned_long(version)
-        s.write_unsigned_long(count)
-        for lat, lon in zip(lats, lons):
-            s.write_double(lat)
-            s.write_double(lon)
+    if grid is None and lat is not None and lon is not None:
+        import mir
 
+        # mir identifies the grid by its points, there are no files to write or names to make up
+        return mir.Grid(latitudes=np.asarray(lat).ravel(), longitudes=np.asarray(lon).ravel())
 
-def _yaml_from_dict(d):
-    import yaml
+    raise ValueError(f"mir_make_matrix: {what} grid or lats/lons must be provided.")
 
-    return yaml.dump(d, default_flow_style=True).strip()
-
-def _get_lat_lon_hash(lat, lon):
-    import hashlib
-    import json
-    key = {
-        "latitudes": np.asarray(lat).ravel().tolist(),
-        "longitudes": np.asarray(lon).ravel().tolist(),
-    }
-    return hashlib.sha256(json.dumps(key, sort_keys=True).encode("utf-8")).hexdigest()
-
-def _griddef_from_latlon(lat, lon, dir=None):
-
-    hash = _get_lat_lon_hash(lat, lon)
-    filename = Path(hash + ".griddef")
-    if dir:
-        filename = dir / filename
-
-    if not filename.exists():
-        mir_write_latlon_to_griddef(filename, lat, lon)
-
-    return str(filename)
 
 def mir_make_matrix(
     in_grid: Optional[Dict] = None,
@@ -121,61 +93,31 @@ def mir_make_matrix(
     output=None,
     **kwargs,
 ):
-    import mir
+    """Interpolation matrix from the input to the output grid, each given either as a gridspec or as lats/lons.
 
-    job = mir.Job()
+    The matrix is returned (scipy.sparse.csr_array) if output is None, otherwise it is written to output (.mat or
+    .npz) and nothing is returned. Other arguments are mir options (e.g. interpolation="linear").
+    """
+    if output is not None:
+        output = Path(output)
+        if output.suffix not in (".mat", ".npz"):
+            raise ValueError("mir_make_matrix: output must have extension .mat or .npz")
 
-    return_matrix = False
-    if output is None:
-        import tempfile
-        temp_dir = tempfile.TemporaryDirectory()
-        output = temp_dir + "/tmp-interpolation-matrix.mat"
-        return_matrix = True
-    mat = Path(output)
-    ext = mat.suffix
+    from mir.weight_matrix import WeightMatrix
 
-    if ext not in (".mat", ".npz"):
-        raise ValueError("mir_make_matrix: output must have extension .mat or .npz")
-
-    if in_grid is not None and in_lat is None and in_lon is None:
-        input = mir.GridSpecInput(_yaml_from_dict(in_grid))
-    elif in_grid is None and in_lat is not None and in_lon is not None:
-        input = mir.GriddefInput(_griddef_from_latlon(in_lat, in_lon, mir.cache()))
-    else:
-        raise ValueError("mir_make_matrix: input grid or lats/lons must be provided.")
-
-    if out_grid is not None and out_lat is None and out_lon is None:
-        job.set("grid", _yaml_from_dict(out_grid))
-    elif out_grid is None and out_lat is not None and out_lon is not None:
-        job.set("griddef", _griddef_from_latlon(out_lat, out_lon, mir.cache()))
-    else:
-        raise ValueError("mir_make_matrix: output grid or lats/lons must be provided.")
-
-    if ext == ".mat":
-        job.set("interpolation-matrix", str(mat))
-    elif ext == ".npz":
-        mat = mat.with_name(mat.name + ".mat")  # later unlinked
-        job.set("interpolation-matrix", str(mat))
-
-    for key, val in kwargs.items():
-        job.set(key, val)
     try:
-        job.execute(input, mir.EmptyOutput())
-    except Exception as e:
-        raise RuntimeError(f"mir_make_matrix: error: {e}.") from e
+        matrix = WeightMatrix.from_regrid(
+            _grid(in_grid, in_lat, in_lon, "input"),
+            _grid(out_grid, out_lat, out_lon, "output"),
+            kwargs,
+        )
+    except RuntimeError as e:
+        raise RuntimeError(f"mir_make_matrix: error: {e}") from e
 
-    if not mat.exists():
-        raise FileNotFoundError(f"mir_make_matrix: matrix file '{mat}' not found.")
+    if output is None:
+        return matrix.to_csr()
 
-    if ext == ".npz":
-        mir_cached_matrix_to_file(str(mat), output)
-        mat.unlink()
-        assert Path(output).exists()
-
-    if return_matrix:
-        matrix = mir_cached_matrix_to_array(mat)
-        temp_dir.cleanup()
-        return matrix
+    matrix.to_file(output)
 
 
 if __name__ == "__main__":
