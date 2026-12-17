@@ -3,7 +3,7 @@
 Predefined projections
 ======================
 
-Named projections are registered from catalogues distributed with eckit. The table below is
+Named projections are registered from catalogues distributed with eckit. The listing below is
 generated from them when the docs are built; the ``uid`` and ``url`` of the entries are not shown.
 :ref:`grid-catalogues` explains how catalogues work.
 

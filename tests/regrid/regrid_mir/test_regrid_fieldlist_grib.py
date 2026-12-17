@@ -141,11 +141,15 @@ import numpy as np
 import pytest
 from regrid_common import (
     CACHE_ROOT,
+    GRIB_COMPARE_DRIFT_PREFIX,
     KWARG_ALIASES,
     REGRID_TEST_DATA_ENV,
+    GribCompareDrift,
     assert_nearest_ties,
     data_path,
+    expect_grib_compare_drift,
     get_interpolation,
+    grib_compare_drift_segments,
     legacy_values,
     load_values,
     requires_ekd,
@@ -700,11 +704,12 @@ def test_regrid_fieldlist_grib_table():
 
 @requires_ekd
 def test_regrid_fieldlist_grib_case_marks():
-    """``cases()`` walks the table in order and carries the xfail mark of every BROKEN and known-bug triple.
+    """``cases()`` walks the table in order and carries the xfail mark of every BROKEN, known-bug and L-K triple.
 
     Marked ``requires_ekd`` because ``cases()`` resolves the exception class each BROKEN "raises"
     entry names, and such a class may come from ``gribapi`` (earthkit-data's GRIB stack); the
-    BROKEN entries left today name builtins only. No other test looks at the ids and marks the
+    BROKEN entries left today name builtins only. It also reads ``regrid_common``, so the guard
+    class of the L-K marks is importable. No other test looks at the ids and marks the
     matrix is parametrised with.
     """
     params = list(cases())
@@ -728,6 +733,21 @@ def test_regrid_fieldlist_grib_case_marks():
             assert xfail[0].kwargs.get("strict") is True, f"{param.values[0]}: a known-bug xfail must be strict"
             assert "raises" not in xfail[0].kwargs, f"{param.values[0]}: a known-bug xfail must not name an exception"
             assert "run" not in xfail[0].kwargs, f"{param.values[0]}: a known-bug case must really run"
+        elif isinstance(entry, Expected) and entry.xfail:
+            assert len(xfail) == 1, f"{param.values[0]}: {len(xfail)} xfail marks, one expected"
+            assert xfail[0].kwargs.get("strict") is True, f"{param.values[0]}: an L-K xfail must be strict"
+            assert xfail[0].kwargs.get("raises") is GribCompareDrift, (
+                f"{param.values[0]}: an L-K xfail must name GribCompareDrift, the exception "
+                "regrid_common.expect_grib_compare_drift raises for the recorded comparison failure"
+            )
+            assert "run" not in xfail[0].kwargs, f"{param.values[0]}: an L-K case must really run"
+            reason = xfail[0].kwargs.get("reason", "")
+            assert reason.startswith(GRIB_COMPARE_DRIFT_PREFIX), (
+                f"{param.values[0]}: an L-K reason must start with {GRIB_COMPARE_DRIFT_PREFIX!r}, got {reason[:60]!r}"
+            )
+            assert grib_compare_drift_segments(reason), (
+                f"{param.values[0]}: an L-K reason carries no segments: {reason!r}"
+            )
         else:
             assert not xfail, f"{param.values[0]}: a triple the table marks neither BROKEN nor KnownBug is xfailed"
 
@@ -1155,11 +1175,17 @@ def test_regrid_fieldlist_grib_files():
 @pytest.mark.long_test
 @pytest.mark.timeout(300, method="thread")
 @pytest.mark.parametrize("key", _matrix_params())
-def test_regrid_fieldlist_grib_matrix(key):
+def test_regrid_fieldlist_grib_matrix(request, key):
     """Regrid one whole GRIB fieldlist onto one target and check it against the table and MIR.
 
     Parameters
     ----------
+    request : pytest.FixtureRequest
+        Passed to ``regrid_common.expect_grib_compare_drift`` around the comparison step:
+        an L-K-marked triple (finding L-K, a drifted reference npz) xfails only when that
+        very comparison fails with the recorded text; everything else the case does -- the
+        regridding, the reference load and every table check -- fails for real. An
+        unmarked case runs the comparison unguarded.
     key : tuple
         The (canonical interpolation, filename, target id) triple of the case, from
         ``regrid_grib_cases.cases()``. A BROKEN triple brings its xfail mark with it: a
@@ -1247,22 +1273,39 @@ def test_regrid_fieldlist_grib_matrix(key):
         ref = reference[index]
         assert ref.shape == shape, f"{where}: the reference has {ref.shape}, the result {shape}"
 
-        if interpolation == "nearest-neighbour":
-            try:
-                compare(values, ref)
-            except AssertionError:
-                # the only accepted reason for a difference is a tie: a source point as near to
-                # this target point as the nearest one. Both grids are the points themselves: the
-                # tie is a question about points and the coordinate mode asks nothing else, so it
-                # covers every grid of the matrix, the projected inputs among them.
-                assert_nearest_ties(
-                    values,
-                    ref,
-                    in_values[index],
-                    _field_points(in_fields[index], f"{where} input"),
-                    _field_points(field, where),
-                    context=where,
+        def compare_with_reference():
+            """The comparison rule of the interpolation, the guarded step of an L-K case."""
+            if interpolation == "nearest-neighbour":
+                try:
+                    compare(values, ref)
+                except AssertionError:
+                    # the only accepted reason for a difference is a tie: a source point as near to
+                    # this target point as the nearest one. Both grids are the points themselves: the
+                    # tie is a question about points and the coordinate mode asks nothing else, so it
+                    # covers every grid of the matrix, the projected inputs among them.
+                    assert_nearest_ties(
+                        values,
+                        ref,
+                        in_values[index],
+                        _field_points(in_fields[index], f"{where} input"),
+                        _field_points(field, where),
+                        context=where,
+                    )
+            else:
+                # the pole rows of a global regular lat-lon result are machine dependent, and only
+                # a result the table records as the whole unclipped 10x10 grid may skip them
+                skip = (
+                    target_id == "10x10" and shape == _GLOBAL_10X10_SHAPE and _is_global_10x10(entry.grid_specs[index])
                 )
+                compare(values, ref, skip_pole_rows=skip)
+
+        # the L-K guard (regrid_common.expect_grib_compare_drift): on a triple the table marks for
+        # a drifted reference only the RECORDED comparison failure becomes the GribCompareDrift its
+        # mark accepts -- a different AssertionError (some other check broke, the comparison failed
+        # another way) and any other error propagate and fail the case for real. Unmarked, unguarded.
+        expect_grib_compare_drift(request, compare_with_reference)
+
+        if interpolation == "nearest-neighbour":
             # independent of the reference: a nearest result only moves values around, and the
             # only deviation allowed for it is the one the two GRIB packings can explain -- not
             # checked for a spectral input (GRIB gridType "sh"): the field's array holds
@@ -1270,11 +1313,6 @@ def test_regrid_fieldlist_grib_matrix(key):
             # members of it
             if in_fields[index].metadata("gridType") != "sh":
                 _assert_values_from_input(values, in_values[index], where, _packing_allowance(field, in_fields[index]))
-        else:
-            # the pole rows of a global regular lat-lon result are machine dependent, and only
-            # a result the table records as the whole unclipped 10x10 grid may skip them
-            skip = target_id == "10x10" and shape == _GLOBAL_10X10_SHAPE and _is_global_10x10(entry.grid_specs[index])
-            compare(values, ref, skip_pole_rows=skip)
 
     assert out.metadata(METADATA_KEYS) == metadata_ref, f"{key}: the regridding changed param, level, date or time"
 

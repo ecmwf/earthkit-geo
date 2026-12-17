@@ -19,25 +19,35 @@ Words used below:
 
 ## What is in the folder
 
-Thirteen python files: six modules that are not tests (the two shared helper modules, the grid
+Nineteen python files: six modules that are not tests (the two shared helper modules, the grid
 table, the GRIB table and the two data generators), one table-driven test module for the numpy
-matrix, and six modules of older test cases — one of which, `test_regrid_fieldlist_grib.py`, now
+matrix, one dependency-free unit-test module for the two xfail guards, and eleven modules of
+test cases — one of which, `test_regrid_fieldlist_grib.py`, now
 also holds the table-driven GRIB matrix.
 
 - `regrid_common.py` — not a test: the interpolation registry (canonical name, aliases and how
   a result is compared with its reference, plus `assert_nearest_ties()`, the reference-free
   check of a nearest-neighbour tie), the `interpolation=` kwarg spellings, the `requires_mir` /
-  `requires_ekd` skip marks, and the one data access function `data_path()`.
+  `requires_ekd` skip marks, the upstream-bug registry `KNOWN_UPSTREAM_BUGS` with its mark
+  builder `known_upstream_xfail()`, the two xfail guards `expect_upstream_bug` and
+  `expect_grib_compare_drift` that decide which failure a strict xfail may swallow (§
+  [Upstream bug marks](#upstream-bug-marks-source_bug--unbuildable)), and the one data access
+  function `data_path()`.
 - `regrid_fieldlist_common.py` — not a test: what the two fieldlist test modules share,
   the fieldlist loader, the 10x10 reference check and the `..._to_ll` case table with its
   test body, so that each of them is only the GRIB or the array half of the same use
   cases. It has no side effects at import and imports without earthkit-data installed.
 - `regrid_cases.py` — not a test: the grid table (sources, targets, per-interpolation
-  selection, `MAX_POINTS`) plus the `BROKEN` and `CLIPPED` findings of the probe.
+  selection, `MAX_POINTS`), the `BROKEN` and `CLIPPED` findings of the probe, and the
+  upstream-bug maps `SOURCE_BUG` and `UNBUILDABLE` (§
+  [Upstream bug marks](#upstream-bug-marks-source_bug--unbuildable)).
 - `regrid_grib_cases.py` — not a test: the GRIB matrix table (`GRIB_FILES`, `GRIB_TARGETS`,
   `GRIB_COMBINATIONS`) and, per (interpolation, file, target) triple, what MIR produced
-  (`Expected`), why it cannot (`Broken`), or what it *should* produce where a verified MIR bug
-  answers wrong (`KnownBug`, §C), plus the negative set (`INVALID_GRIB_FILES`, `INVALID`,
+  (`Expected`), why it cannot (`Broken`), what it *should* produce where a verified MIR bug
+  answers wrong (`KnownBug`, §C), or — in the `xfail` field of an `Expected`, in the segmented
+  form `expect_grib_compare_drift` checks — the exact comparison failure it currently
+  produces because its stored reference has drifted upstream
+  (§L-K), plus the negative set (`INVALID_GRIB_FILES`, `INVALID`,
   `invalid_cases()`) — the 2 server files whose own grid metadata contradicts itself, kept out
   of the matrix and tested for the errors their regridding raises. See
   [The GRIB matrix](#the-grib-matrix).
@@ -65,6 +75,10 @@ also holds the table-driven GRIB matrix.
 - `test_regrid_fieldlist_array.py` — the same inputs as non-GRIB (array) fieldlists and
   single fields (16 tests).
 - `test_regrid_grib_message.py` — regridding a GRIB message (a buffer, not a fieldlist).
+- `test_regrid_common_guard.py` — pure-Python unit tests for the two xfail guards of
+  `regrid_common.py`, `expect_upstream_bug` and `expect_grib_compare_drift`: which error an
+  xfail mark may swallow and which one must stay a real failure, checked with fake requests
+  and fake errors — no mir, no earthkit-data, no data files.
 
 Three families:
 
@@ -93,29 +107,35 @@ for a plain one.
 `tests/conftest.py` adds the `-E` option: the default `-E short` skips every test marked
 `long_test` — as in `tests/grid/`, and in this folder that is the two matrices, their files
 checks and the negative GRIB set, and nothing else — while `-E long` runs it. The counts in
-the comments are from 2026-11-20, with MIR and
-earthkit-data installed, and are the **server/cache** numbers: the 115 GRIB matrix references
-are not on the download server yet, so a plain long run has 109 failures (the six `KnownBug`
-cases of the §C MIR bug xfail on their own checks without ever reading a reference), and the
-same run against the locally generated tree (`EARTHKIT_GEO_REGRID_TEST_DATA=_dev/test-data`,
-see [The GRIB matrix](#the-grib-matrix)) is green:
+the comments are from 2026-12-17, on the new MIR stack (mir-python 1.30.2.38 / eckit 2.5.1.38 /
+eccodes 2.48.0), with MIR and earthkit-data installed, read from a cache filled from the download
+server — the GRIB matrix references are on the server too (see
+[The GRIB matrix](#the-grib-matrix)), so a machine without the cache fetches them. Cases that cannot
+work on this stack are strict xfails quoting the exact upstream error — see
+[Upstream bug marks](#upstream-bug-marks-source_bug--unbuildable) and, for the full analysis,
+`.ecmwf-multi-agents/notes/upstream-bugs.md`:
 
 ```
-python -m pytest tests/regrid/regrid_mir --no-cov -q          # short: 204 passed, 548 skipped, 8 xfailed
-python -m pytest tests/regrid/regrid_mir -E long --no-cov -q  # everything: 628 passed, 109 failed, 5 skipped, 18 xfailed
-EARTHKIT_GEO_REGRID_TEST_DATA=_dev/test-data python -m pytest \
-    tests/regrid/regrid_mir -E long --no-cov -q               # the same, on the local tree: 737 passed, 5 skipped, 18 xfailed
+python -m pytest tests/regrid/regrid_mir --no-cov -q          # short: 311 passed, 604 skipped, 93 xfailed
+python -m pytest tests/regrid/regrid_mir -E long --no-cov -q  # everything: 812 passed, 5 skipped, 191 xfailed
 ```
 
-The 18 xfailed are the 7 BROKEN pairs of the numpy matrix plus the 5 BROKEN and the 6
-`KnownBug` (strict-xfail) triples of the GRIB matrix; the 6 negative cases pass — they assert
-their errors with `pytest.raises`. The short run counts the one GRIB triple that is never
-executed (`xfail(run=False)`) among its xfailed rather than its skipped; the six
-strict `xfail(strict=True)` marks of the `KnownBug` triples only speak in a long run, where
-their cases really execute.
+The 191 xfailed are 64 of the numpy matrix (4 `BROKEN` `run=False` pairs plus 60 pairs riding
+on a `SOURCE_BUG` source) plus the 20 of the GRIB matrix (10 BROKEN `raises` triples, 1 BROKEN
+slow one, 6 `KnownBug` and 3 compare-drift `xfail=` ones, §L-K — the other 14 drifted pairs of
+that family got their references re-recorded on 2026-12-17 and pass again), plus the
+upstream-bug marks in the xarray files — 61 in `test_regrid_xarray_cf_reduced_gg.py`, 33 in
+`test_regrid_xarray_output_mapping.py`, 7 in `test_regrid_xarray.py`, 5 in
+`test_regrid_xarray_dataarray_samples.py` and 1 in `test_regrid_xarray_cf_mappings.py`. The
+negative cases pass — they assert their errors with `pytest.raises`. The
+short run counts the GRIB and numpy triples that are never executed (`xfail(run=False)`)
+among its xfailed rather than its skipped; the strict `xfail(strict=True)` marks only speak
+in a long run, where their cases really execute. All of them are strict: the day upstream
+fixes one, the case XPASSes and the run fails with a message — that is the alert to remove
+the mark and, where it applies, re-record the references.
 
 The long run fetches the npz files it needs from the download server into the cache
-`tests/data/regrid/` (499 files, 74 MB for the numpy matrix, 115 more for the GRIB one — the
+`tests/data/regrid/` (499 files, 74 MB for the numpy matrix, 109 more for the GRIB one — the
 first run is slow, every later one reads from the cache, and deleting the folder is safe). The 5
 skipped in the long run have nothing to do with `-E`: they are older use cases that skip for
 their own reason, 3 in `test_regrid_numpy.py` (a reference that needs updating, one case marked
@@ -123,7 +143,7 @@ too slow) and 2 in `test_regrid_xarray.py` (currently failing). Without `-E long
 matrix module runs nothing at all:
 
 ```
-python -m pytest tests/regrid/regrid_mir/test_regrid_numpy_grids.py --no-cov -q  # 417 skipped, 7 xfailed
+python -m pytest tests/regrid/regrid_mir/test_regrid_numpy_grids.py --no-cov -q  # 421 skipped, 4 xfailed
 ```
 
 The matrix has one test per (interpolation, source, target) pair, with the id
@@ -131,10 +151,10 @@ The matrix has one test per (interpolation, source, target) pair, with the id
 
 ```
 python -m pytest tests/regrid/regrid_mir/test_regrid_numpy_grids.py -E long --no-cov -q -k "nearest-neighbour-O32-ll-10x10"
-# 1 passed, 420 deselected
+# 1 passed, 424 deselected
 
 python -m pytest tests/regrid/regrid_mir/test_regrid_numpy_grids.py -E long --no-cov -q -k O32
-# 121 passed, 2 xfailed
+# 100 passed, 23 xfailed
 ```
 
 ### Combinations MIR cannot do (BROKEN)
@@ -144,8 +164,11 @@ cannot produce — it raises, aborts or hangs — with the MIR error as its reas
 test parameter marked `pytest.mark.xfail(run=False, reason="BROKEN: ...")`, which means:
 **never executed**, listed in the report as `xfailed` with that reason. The run stays green
 while MIR still fails, and the failure is on the list instead of being silently skipped. There
-are 7 of them, the "7 xfailed" of the reports above (`-k O32` above shows the two that involve
-O32).
+are 4 of them, the "4 xfailed" of the reports above (`-k O32` above shows the two that involve
+O32). The three Swiss pairs that used to be in BROKEN are upstream-bug xfails now: on the
+current stack mir cannot ingest the `regular_xy` spec their grids echo (L-I, §
+[Upstream bug marks](#upstream-bug-marks-source_bug--unbuildable)), so their `Serious bug: KNearestNeighbours: failed to interpolate` is never reached; what remains in BROKEN are the
+four `grid-box-average` pairs on the unstructured meshes.
 
 **Because the test never runs, pytest can never notice that one of them works again**: an
 `xfail(run=False)` parameter cannot `xpass`, and the generator writes no reference file for it
@@ -159,7 +182,7 @@ python tests/regrid/regrid_mir/generate_regrid_data.py --include-broken --force 
     --interpolation nearest-neighbour --source swisslv95 --target ll-10x10
 ```
 
-Run it for each of the 7 entries and look at the status line: `ok` means MIR produced a result,
+Run it for each of the 4 entries and look at the status line: `ok` means MIR produced a result,
 so the reference file is there — delete that entry from `BROKEN`, and the pair comes back as a
 normal test parameter on the next run. A `failed`, `aborted` or `timeout` line quoting the same
 error means the entry stays. Two notes on the command: `--force` is only needed when an earlier
@@ -168,7 +191,7 @@ it), and it then also rewrites the **input** file of that source — the same de
 from the same coordinates, so the references computed from it stay valid (the warning about
 `--force` on inputs, in [Regenerating](#regenerating), is about changing `smooth_field`).
 Appending `--dry-run` to the command prints what would run and writes nothing; so does
-`--include-broken --dry-run` without filters, which then lists all 412 pairs, the 7 BROKEN ones
+`--include-broken --dry-run` without filters, which then lists all 412 pairs, the 4 BROKEN ones
 among them.
 
 The GRIB matrix marks its BROKEN triples the same way, with one difference worth knowing: a
@@ -179,6 +202,57 @@ so, instead of staying invisible. Only the one triple that is too slow to run
 §C MIR bug are marked in the same strict spirit — `xfail(strict=True)`, no `raises=`, and they
 really run and fail against the *correct* result their table entry records — see
 [The GRIB matrix](#the-grib-matrix).
+
+### Upstream bug marks (SOURCE_BUG / UNBUILDABLE)
+
+Some grids of the table cannot be used on the current stack at all: mir's `GridSpecParametrisation`
+refuses any spec that carries a projection or rotation (G4) or the canonical `regular_xy` echo of
+a projected grid (L-I), eckit and mir disagree on the point count of a reduced Gaussian grid with
+an area (G3), mir asserts on the wrap column eckit keeps for a reversed longitude scan (L-J), the
+bundled eckit has no grid builder for the projection-typed catalogue names anymore (G6). These are
+**not** BROKEN triples — they are not combinations of a method with a source and a target, the
+*source* itself is the problem, and the same is true on the xarray side of the folder. (The two
+retired spec grammars that used to be here, L-E and L-F, are gone: their four sources were
+rewritten into the current eckit grammar and now build and run.) They are recorded as strict
+xfails that quote the exact error:
+
+- `regrid_common.KNOWN_UPSTREAM_BUGS` is the registry: a short id (G4, G3-in, L-I, …) to the
+  exact error text plus one line of why, and `known_upstream_xfail(bug)` turns an entry into
+  `pytest.mark.xfail(raises=RuntimeError, strict=True)`, its reason for example
+  `KNOWN MIR BUG: RuntimeError: Not implemented -- mir's GridSpecParametrisation throws … [G4]`.
+  The mark alone would accept *any* `RuntimeError`, so every marked call goes through the guard
+  `expect_upstream_bug(request, fn, *args, **kwargs)` instead of calling `fn` bare: it runs the
+  call and, when it raises, checks the message against the texts registered in the `reason` of
+  every xfail mark on the node (which is also how it finds the ids of `xfail(run=False)`
+  parameter marks, never evaluated by the runner). On a registered text it re-raises the
+  `RuntimeError` unchanged — the mark accepts it, and a `--runxfail` run reports the exact
+  upstream message; any other `RuntimeError` becomes an `AssertionError` quoting what was
+  expected and what came, so a new upstream breakage can never hide under an old mark. With no
+  registry id on the node (unmarked tests, and the GRIB builder's own `raises=` marks) the guard
+  runs its call unguarded. Marked tests also call the backend **before** loading any reference,
+  so a missing reference stays a real failure, never an xfail. The full analysis, reproductions
+  and old-stack/new-stack status of every id are in `.ecmwf-multi-agents/notes/upstream-bugs.md`.
+- `regrid_cases.SOURCE_BUG` maps a source id to the registry id it hits; the matrix marks
+  every pair riding on such a source (15 covered sources × 4 targets = 60 pairs), and the
+  xarray files use `known_upstream_xfail` directly on the cases that read or target a broken
+  grid (the CF-reduced-GG matrix and its round trips: G3-in / G3-out; the rotated and
+  proj-derived xarray cases: G4, L-I).
+- `regrid_cases.UNBUILDABLE` is the subset whose spec must **not** be built: `check_table()`
+  expects those to raise, and the table check `test_regrid_numpy_grids_known_bugs` verifies
+  that every `SOURCE_BUG` names a real source and a registered bug, that `UNBUILDABLE` is a
+  subset of `SOURCE_BUG`, and that the build error of every `UNBUILDABLE` spec **equals** the
+  text its registry entry quotes — the marks cannot silently outlive the bug, and a stale
+  error text fails the check.
+
+The GRIB matrix's compare-drift marks (§L-K, [The GRIB matrix](#the-grib-matrix)) are marked
+in the same strict spirit but live in `regrid_grib_cases.Expected.xfail`, because there the
+regridding works and only the stored reference has drifted. There the mark is
+`xfail(raises=GribCompareDrift, strict=True)` and the guarded step is the matrix test's
+**comparison**: `expect_grib_compare_drift` turns an `AssertionError` into the
+`GribCompareDrift` the mark accepts only when its message (or exception chain) carries every
+segment the `xfail=` string records — reference loading, the regridding itself and every other
+check of the case stay outside the guard and fail for real, a missing reference npz included.
+`regrid_cases`-style registry ids do not apply here; the segments are the record.
 
 ## The grid table (`regrid_cases.py`)
 
@@ -208,8 +282,10 @@ change needed to cover it. 43 of the 149 sources are above the gate (the smalles
 grids it holds 8 `sh` grids (a spherical-harmonic truncation has no grid points), 3 Cartesian
 `regular_xy` grids without a projection (no lat/lon at all), and `HN10` (whose `to_latlons()`
 raises: "Nside must be a power of 2"). Not being a source is a statement about the coordinates,
-not about the grid: `check_table()` builds all of them and compares shape and size, so a spec
-that does not build is reported wherever it is in the table.
+not about the grid: `check_table()` builds all of them and compares shape and size — except the
+specs of `UNBUILDABLE` (§[Upstream bug marks](#upstream-bug-marks-source_bug--unbuildable)),
+which it demands to **fail** — so a spec that does not build, or builds when it should not, is
+reported wherever it is in the table.
 
 **`SELECTION`.** What runs against what, per interpolation:
 
@@ -219,12 +295,17 @@ that does not build is reported wherever it is in the table.
   global and regional lat-lon, regular and reduced Gaussian, HEALPix in both orders, ORCA and
   FESOM) against 2 global targets (`ll-10x10`, `O32`) — 18 pairs each.
 
-That is 412 pairs; 7 are BROKEN, so 405 have data files. `test_regrid_numpy_grids.py` collects
-424 tests: one per pair, four that check the table itself — that every spec builds with the
-shape and size it claims (`check_table()`, which builds **all** 149 sources including the
-non-covered ones, plus the 4 targets), that every non-covered source has a reason and that
-BROKEN and CLIPPED name real pairs of the matrix, that every BROKEN reason starts with
-`BROKEN: `, and that the npz files on disk match the table (the exact set for a local tree
+That is 412 pairs; 4 are BROKEN and 60 ride on a `SOURCE_BUG` source
+([Upstream bug marks](#upstream-bug-marks-source_bug--unbuildable)), so they xfail without
+being compared; the other 348 run against their data files. `test_regrid_numpy_grids.py`
+collects 425 tests: one per pair, five that check the table itself — that every spec builds
+with the shape and size it claims (`check_table()`, which builds **all** 149 sources including
+the non-covered ones, plus the 4 targets, except the `UNBUILDABLE` specs, which must raise),
+that every non-covered source has a reason and that BROKEN and CLIPPED name real pairs of the
+matrix, that every BROKEN reason starts with `BROKEN: `, that `SOURCE_BUG` and `UNBUILDABLE`
+are consistent and that their marks quote the real build error
+(`test_regrid_numpy_grids_known_bugs`), and that the npz files on disk match the table (the
+exact set for a local tree
 named by `EARTHKIT_GEO_REGRID_TEST_DATA`, no unexpected file in the download cache) — three
 that check how `data_path` finds and fetches the files (missing override file, failing
 download, fetched-once cache; all three fake the download function, no network), and five
@@ -408,7 +489,7 @@ section (shape and returned gridspec, and the values of a nearest result being i
   global regular lat-lon target — target `ll-10x10` and the pair not listed in `CLIPPED` — and
   then rows 0 and -1 are left out, nothing else ever is. Deriving the exemption from the shape
   instead, as an earlier version did, left every regional 2D result unchecked: a clipped
-  one-row result *is* its pole rows, so `xy-laea-grid-bbox-reverse` onto `ll-10x10` (1 x 1)
+  one-row result *is* its pole rows, so `xy-laea-grid-bbox` onto `ll-10x10` (1 x 1)
   accepted any value at all, and replacing the reference value with the input value of a source
   point on the other side of the map passed.
 - **A `BROKEN` pair is never compared**: it is an `xfail(run=False)` parameter, see
@@ -526,8 +607,8 @@ copied, because the re-packed differenced result message uses a coarser lattice 
 0.125 and 0.0625 half step its packing allows
 (`_assert_values_from_input`). There is no tolerance for "near
 enough": the distance between two input values is not a packing effect, and half of it would
-accept values MIR never copied. 62 of the 115 outcome-recording triples have more than one field
-(56 of the 109 `Expected` ones, and all 6 `KnownBug` ones), and one npz holds them all: `arr_0` is
+accept values MIR never copied. 60 of the 109 outcome-recording triples have more than one field
+(54 of the 103 `Expected` ones, and all 6 `KnownBug` ones), and one npz holds them all: `arr_0` is
 the field values stacked into an array of shape `(n_fields, *field shape)`.
 
 **Nothing of the input is read before the regridding.** The matrix test builds the fieldlist,
@@ -570,12 +651,18 @@ fallback that says a result's grid cannot be read back is a guard: no case of th
 Each of them is an `Expected` entry, commented with the section of the regrid-grib findings (§A–§H)
 that explains it.
 
-**5 BROKEN triples**, of 3 files, in two groups:
+**11 BROKEN triples**, of 7 files, in four groups:
 
 - the two **one-point** files (4): no stencil can be built from a single node and MIR asserts
   instead of reporting a degenerate grid, §B;
 - `linear-mercator.grib-10x10` (1): not a hang, just 233 s the first time, while MIR builds the
-  weights of 4.5 M scattered points (2.4 s with its weight cache) — too slow to be a test, §E.
+  weights of 4.5 M scattered points (2.4 s with its weight cache) — too slow to be a test, §E;
+- the three `alternate-scanning.grib` combinations (3): the regridding works but the result
+  message cannot be re-packed — ecCodes `Serious bug detected: grib_reorder: scanningMode=16 (0x10) not supported` while the message spec is rewritten (finding L-L, identical on both
+  stacks we run; the references of 2026-11-20 predate this refusal and were deleted);
+- `linear` onto `10x10` of the three **rotated sub-area** files (3): MIR asserts and raises
+  `Assertion failed: FiniteElement: non-empty interpolation (to at least one point)` — the
+  target has no point inside the clipped source (finding L-M; its references were deleted too).
 
 **The negative set** is what became of the first group the matrix used to have — the two
 **wrong-increment** files, all three combinations each (6): each contradicts its own grid
@@ -599,15 +686,15 @@ saw the message, which regrids spectral GRIB natively. **Fixed in earthkit-geo o
 the six triples are `Expected` entries with references now, plus two fast regression tests.
 (`latlons()` answers `(None, None)` for a grid with no coordinates now.)
 
-Four of the five BROKEN triples are marked `xfail(raises=<exception>, strict=True)` and **really
+Ten of the eleven BROKEN triples are marked `xfail(raises=<exception>, strict=True)` and **really
 run**, so a fix turns into an `XPASS` and a failure that says so — unlike the numpy matrix, where
 a BROKEN pair is `xfail(run=False)` and stays invisible
 ([Combinations MIR cannot do (BROKEN)](#combinations-mir-cannot-do-broken)). Only the slow
-mercator one is `run=False`; and unlike those 4 it does produce a result (19 x 36,
+mercator one is `run=False`; and unlike those 10 it does produce a result (19 x 36,
 `regular_ll`, spec `{"grid": [10, 10]}`, 595 NaN — in the comment above its entry),
 but no reference is kept for a triple that never runs: the files check counts exactly one npz per
-triple that runs — 115 files: 109 for the `Expected` entries plus the 6 stale ones the `KnownBug`
-triples keep (see next paragraph, and [The files](#the-grib-matrix); 847 KB). Every long case
+triple that runs — 109 files: 103 for the `Expected` entries plus the 6 stale ones the `KnownBug`
+triples keep (see next paragraph, and [The files](#the-grib-matrix); 1.1 MB). Every long case
 carries `pytest.mark.timeout(300, method="thread")`, so a MIR hang ends the run with a message
 instead of stalling it.
 
@@ -634,17 +721,48 @@ fix direction only, so **any unrelated breakage of these six cases hides behind 
 failure — read the xfail reasons in the report, not just the counts**; and since they fail before
 the reference is read, they xfail identically with and without the reference tree.
 
+**14 L-K references re-recorded, 3 COMPARE-ONLY strict xfails left** (finding L-K): 17
+`Expected` triples used to differ from their reference of 2026-11-20 — all 17 failed
+identically on both MIR stacks we test with, so this was drift behind the matrix, not a
+behaviour of this branch. In four families: six were sub-area clips that came back with a
+*different* shape (the `rotated_ll_subarea` and `reduced_rotated_gg_subarea` files — the table
+already held the new clip, the stored npz the old one); three were mercator-family NaN shifts
+(positions or counts moved); four were nearest comparisons where a couple of values were no
+longer the value of a source point as near as the nearest one; and four came back *wholly*
+different — both spectral inputs onto `O32` with all 5248 values differing and both
+`eORCA025_T` non-slow triples. The first three families have an explained cause (the clipped-
+by-source-area mechanism and nearest-tie choices recorded elsewhere), so their **references
+were re-recorded on 2026-12-17** (`generate_regrid_grib_data.py --force --output-dir tests/data`, from the cached GRIB inputs — 15 triples ok; the 14 marked ones plus the
+unmarked pair of one of those files) and their `xfail=` strings are gone. What remains are the
+**3 unexplained wholesale changes**: both spectral inputs onto `O32` (the sh→latlon mapping
+moved, 5248 of 5248 values) and `linear-eORCA025_T.grib-10x10` (602 of 612) — flagged for an
+upstream look together with the `GribToSpec: Ni*Nj!=numberOfDataPoints` errors the ecCodes side
+logs around the Gaussian fixtures; their npz files were deliberately **not** regenerated. Each
+carries its recorded comparison failure in the table entry's `xfail=` field, in the segmented
+form `L-K: AssertionError: <segment> | <segment> ... || <note>` (one segment per line of
+numpy's multi-line message, the numbers included), and `cases()` marks the triple
+`xfail(raises=GribCompareDrift, strict=True)`: the matrix test runs its comparison through
+`regrid_common.expect_grib_compare_drift`, which accepts **only** the recorded failure — a
+reference missing from the cache, a backend error or any other broken check fails the case for
+real, and the day the numbers move back into place the strict mark turns the pass into the
+XPASS failure that says so.
+
 **The files** are the `regrid/grib/` subtree of the same tree as the numpy data
 ([The data files](#the-data-files)): `<root>/regrid/grib/<interpolation>/<file>/<target>.npz`,
 cached in `tests/data/regrid/grib/`, while the GRIB **inputs** keep coming from `test-data/grib/`
 into `tests/data/grib/`. Each matrix checks its own half: `test_regrid_fieldlist_grib_files`
-looks at `regrid/grib/` alone, and `test_regrid_numpy_grids_files` ignores it. Those 115 references
-are **not on the download server yet**, so a plain long run currently fails on the 109 that are
-actually compared: `FileNotFoundError`s naming the generator, next to 628 passes
-([Running the tests](#running-the-tests)) — the six `KnownBug` references are not read and do not
-add failures, and they are stale by design until the §C bug is fixed. Until they are uploaded, a
-long GRIB run has to point
-at the generated tree instead — `EARTHKIT_GEO_REGRID_TEST_DATA=_dev/test-data`, which is green.
+looks at `regrid/grib/` alone, and `test_regrid_numpy_grids_files` ignores it. Those 109 references
+— 6 fewer than before the new MIR stack, the 6 whose triples became BROKEN (L-L and L-M above)
+keep no reference — are on the download server, so a machine without the cache fetches them. A
+missing reference is a `FileNotFoundError` naming the generator — for the 3 L-K xfails too, whose
+guarded mark accepts the recorded comparison failure only, never a missing reference
+([Running the tests](#running-the-tests)). Fourteen of those 109 references were regenerated on
+2026-12-17 for the L-K re-record (see below) and uploaded the same day; the server also still holds
+the references of the 6 BROKEN triples, which are never read. A fresh cache filled from the server
+passed the long folder on 2026-12-17.
+The six `KnownBug` references are not read and do not add failures, and they are stale by design
+until the §C bug is fixed. To test freshly generated files before they are uploaded, a long GRIB
+run can point at the generated tree instead — `EARTHKIT_GEO_REGRID_TEST_DATA=_dev/test-data`.
 
 ### Adding a GRIB file
 
@@ -745,16 +863,20 @@ From running every pair of the table once (`.ecmwf-multi-agents/notes/regrid-mat
   tolerated, see [How a result is compared](#how-a-result-is-compared).
 - **A clip that is too small for the target resolution gets a degenerate gridspec**:
   `ICON-CH2` onto `ll-10x10` returns 1 x 2 as `{"grid": [10, 0]}` and
-  `xy-laea-grid-bbox-reverse` returns 1 x 1 as `{"grid": [0, 0]}`. A spacing of 0 is not a
+  `xy-laea-grid-bbox` returns 1 x 1 as `{"grid": [0, 0]}`. A spacing of 0 is not a
   legal regular lat-lon resolution; the point counts are right, the spelling is not. Such a
   result is compared **whole**: the pole-row exemption of `linear` and `grid-box-average` is not
   derived from the shape, and a clipped pair never gets it — one row of values is exactly the
   result a regional source produced, and it is the values that matter.
 - **`nearest-neighbour` onto a coarse global target fails when no target point lies in the
-  source area**: the three Swiss sources onto `ll-10x10` raise
-  `Serious bug: KNearestNeighbours: failed to interpolate` (3 BROKEN pairs). It is the target
-  lattice missing the source entirely, not "regional onto global" and not the projection: the
-  same sources succeed onto `O32`, `H8-ring` and `ll-1x1-area`.
+  source area**: the three Swiss sources onto `ll-10x10` raised
+  `Serious bug: KNearestNeighbours: failed to interpolate` on the old stack (they were 3 of the
+  former 7 BROKEN pairs). It is the target lattice missing the source entirely, not "regional
+  onto global" and not the projection: the same sources succeed onto `O32`, `H8-ring` and
+  `ll-1x1-area`. On the current stack mir refuses the `regular_xy` echo of the Swiss grids
+  (L-I), so those
+  pairs never reach the interpolator and ride on the `SOURCE_BUG` xfail instead
+  ([Upstream bug marks](#upstream-bug-marks-source_bug--unbuildable)).
 - **`grid-box-average` needs grid boxes, which the unstructured meshes do not have**: `ORCA2_T`
   and `pi_C` raise `Representation::gridBoxes() not implemented` (4 BROKEN pairs). Expect the
   same of any ORCA, FESOM or ICON source if that selection grows; nearest-neighbour and linear

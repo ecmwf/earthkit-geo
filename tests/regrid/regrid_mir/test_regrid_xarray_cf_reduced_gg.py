@@ -46,7 +46,14 @@ other's test modules, so they are duplicated here on purpose).
 
 import numpy as np
 import pytest
-from regrid_common import data_path, requires_mir
+from regrid_common import (
+    MIR_ARRAY_OUTPUT_SIZE_ASSERT,
+    MIR_NO_ROTATION_SPEC,
+    MIR_RAW_INPUT_SIZE_ASSERT,
+    data_path,
+    expect_upstream_bug,
+    requires_mir,
+)
 
 from earthkit.geo import regrid
 from earthkit.geo.grids.array import regrid as aregrid
@@ -379,11 +386,41 @@ def _selective_inside(lat, lon) -> np.ndarray:
 CF_MATRIX_INPUTS = [
     pytest.param("O32", {}, "global", id="global-O32"),
     pytest.param("N32", {}, "global", id="global-N32"),
-    pytest.param("O32", {"area": [60, 10, 30, 40]}, "rect", id="area-east"),
-    pytest.param("O32", {"area": [60, -10, 30, 40]}, "rect", id="area-crossing"),
-    pytest.param("N32", {"area": [60, -10, 30, 40]}, "rect", id="area-crossing-normal"),
-    pytest.param("O32", {"area": [60, 80, 30, 438]}, "rect", id="area-wide"),
-    pytest.param("N32", {"index": _band_index("N32")}, "rect", id="band-N32"),
+    pytest.param(
+        "O32",
+        {"area": [60, 10, 30, 40]},
+        "rect",
+        id="area-east",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,  # G3-in on every target, whatever it is
+    ),
+    pytest.param(
+        "O32",
+        {"area": [60, -10, 30, 40]},
+        "rect",
+        id="area-crossing",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
+    ),
+    pytest.param(
+        "N32",
+        {"area": [60, -10, 30, 40]},
+        "rect",
+        id="area-crossing-normal",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
+    ),
+    pytest.param(
+        "O32",
+        {"area": [60, 80, 30, 438]},
+        "rect",
+        id="area-wide",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
+    ),
+    pytest.param(
+        "N32",
+        {"index": _band_index("N32")},
+        "rect",
+        id="band-N32",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
+    ),
     pytest.param("O32", {"index": _selective_index()}, "selective", id="selective-O32"),
 ]
 
@@ -395,15 +432,23 @@ CF_MATRIX_INPUTS = [
 CF_MATRIX_TARGETS = [
     pytest.param({"grid": [5, 5]}, id="ll-5x5"),
     pytest.param({"grid": "O16"}, id="o16"),
-    pytest.param({"grid": "O16", "area": [60, -10, 30, 40]}, id="o16-area"),
-    pytest.param({"grid": "N16", "area": [50, 0, 20, 30]}, id="n16-area"),
+    pytest.param(
+        {"grid": "O16", "area": [60, -10, 30, 40]},
+        id="o16-area",
+        marks=MIR_ARRAY_OUTPUT_SIZE_ASSERT,  # G3-out for the global and selective inputs
+    ),
+    pytest.param(
+        {"grid": "N16", "area": [50, 0, 20, 30]},
+        id="n16-area",
+        marks=MIR_ARRAY_OUTPUT_SIZE_ASSERT,
+    ),
 ]
 
 
 @requires_mir
 @pytest.mark.parametrize("out_grid", CF_MATRIX_TARGETS)
 @pytest.mark.parametrize("name,kwargs,kind", CF_MATRIX_INPUTS)
-def test_regrid_xarray_cf_reduced_gaussian_matrix(name, kwargs, kind, out_grid):
+def test_regrid_xarray_cf_reduced_gaussian_matrix(request, name, kwargs, kind, out_grid):
     """The end-to-end matrix: every CF input on every target equals the array API it is detected to.
 
     A structured input (global grid or rectangular sub-area) is regridded on
@@ -443,7 +488,7 @@ def test_regrid_xarray_cf_reduced_gaussian_matrix(name, kwargs, kind, out_grid):
 
     values = ds["air_temperature"].values
 
-    result = regrid(ds, out_grid=out_grid, interpolation="linear")
+    result = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")
     regridded = result["air_temperature"]
     assert regridded.dims[0] == "time"
 
@@ -474,7 +519,9 @@ def test_regrid_xarray_cf_reduced_gaussian_matrix(name, kwargs, kind, out_grid):
     returned = None
     for field in values:
         eckit_order = field if reorder is None else field[np.asarray(reorder)]
-        regridded_field, returned = aregrid(eckit_order, in_grid=in_grid, out_grid=out_grid, interpolation="linear")
+        regridded_field, returned = expect_upstream_bug(
+            request, aregrid, eckit_order, in_grid=in_grid, out_grid=out_grid, interpolation="linear"
+        )
         reference.append(regridded_field)
     # the result of a reduced Gaussian target holds its values in the CF order
     reference = _cf_gather(np.stack(reference).reshape(regridded.shape), returned)
@@ -509,7 +556,8 @@ def test_regrid_xarray_cf_reduced_gaussian_matrix(name, kwargs, kind, out_grid):
 
 
 @requires_mir
-def test_regrid_xarray_cf_reduced_gaussian_subarea_order_matters():
+@MIR_RAW_INPUT_SIZE_ASSERT  # G3-in
+def test_regrid_xarray_cf_reduced_gaussian_subarea_order_matters(request):
     """Without the reorder a crossing sub-area would be regridded onto the wrong points."""
     ds = _cf_reduced_gaussian_dataset("O32", area=[60, -10, 30, 40])
 
@@ -518,15 +566,15 @@ def test_regrid_xarray_cf_reduced_gaussian_subarea_order_matters():
     assert order is not None
 
     out_grid = {"grid": "O16"}
-    result = regrid(ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
+    result = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
 
     # the values as the file holds them, on the grid of the detected spec: the
     # result must NOT be that, and the reorder must move it
     wrong = []
     returned = None
     for field in ds["air_temperature"].values:
-        regridded, returned = aregrid(
-            field, in_grid=variable.xr_grid.grid_spec, out_grid=out_grid, interpolation="linear"
+        regridded, returned = expect_upstream_bug(
+            request, aregrid, field, in_grid=variable.xr_grid.grid_spec, out_grid=out_grid, interpolation="linear"
         )
         wrong.append(regridded)
 
@@ -543,13 +591,16 @@ def test_regrid_xarray_cf_reduced_gaussian_subarea_order_matters():
 @requires_mir
 @requires_dask
 @pytest.mark.parametrize("chunks", [{"time": 1}, {"reduced_gaussian_index": 50}], ids=["chunk-time", "chunk-index"])
-def test_regrid_xarray_cf_reduced_gaussian_dask(chunks, in_process_scheduler):
+@MIR_RAW_INPUT_SIZE_ASSERT  # G3-in, both chunkings
+def test_regrid_xarray_cf_reduced_gaussian_dask(request, chunks, in_process_scheduler):
     """A chunked input on a crossing sub-area regrids lazily, to the eager values."""
     ds = _cf_reduced_gaussian_dataset("O32", area=[60, -10, 30, 40])
 
     out_grid = {"grid": [5, 5]}
-    eager = regrid(ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
-    lazy = regrid(ds.chunk(chunks), out_grid=out_grid, interpolation="linear")["air_temperature"]
+    eager = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
+    lazy = expect_upstream_bug(request, regrid, ds.chunk(chunks), out_grid=out_grid, interpolation="linear")[
+        "air_temperature"
+    ]
 
     assert isinstance(lazy.data, dask.array.Array)
     assert dict(lazy.sizes) == dict(eager.sizes)
@@ -557,7 +608,8 @@ def test_regrid_xarray_cf_reduced_gaussian_dask(chunks, in_process_scheduler):
 
 
 @requires_mir
-def test_regrid_xarray_cf_reduced_gaussian_dask_matches_array_api(in_process_scheduler):
+@MIR_RAW_INPUT_SIZE_ASSERT  # G3-in
+def test_regrid_xarray_cf_reduced_gaussian_dask_matches_array_api(request, in_process_scheduler):
     """The lazy result of a crossing sub-area also equals the array API on the reordered values."""
     ds = _cf_reduced_gaussian_dataset("O32", area=[60, -10, 30, 40])
 
@@ -565,12 +617,19 @@ def test_regrid_xarray_cf_reduced_gaussian_dask_matches_array_api(in_process_sch
     order = np.asarray(variable.xr_grid.point_order)
     out_grid = {"grid": [5, 5]}
 
-    lazy = regrid(ds.chunk({"time": 1}), out_grid=out_grid, interpolation="linear")["air_temperature"]
+    lazy = expect_upstream_bug(request, regrid, ds.chunk({"time": 1}), out_grid=out_grid, interpolation="linear")[
+        "air_temperature"
+    ]
 
     reference = []
     for field in ds["air_temperature"].values:
-        regridded, _ = aregrid(
-            field[order], in_grid=variable.xr_grid.grid_spec, out_grid=out_grid, interpolation="linear"
+        regridded, _ = expect_upstream_bug(
+            request,
+            aregrid,
+            field[order],
+            in_grid=variable.xr_grid.grid_spec,
+            out_grid=out_grid,
+            interpolation="linear",
         )
         reference.append(regridded)
 
@@ -604,7 +663,8 @@ def test_regrid_xarray_cf_reduced_gaussian_in_grid_in_dims():
 
 
 @requires_mir
-def test_regrid_xarray_cf_reduced_gaussian_in_grid_no_reordering():
+@MIR_RAW_INPUT_SIZE_ASSERT  # G3-in
+def test_regrid_xarray_cf_reduced_gaussian_in_grid_no_reordering(request):
     """An explicit in_grid on a crossing sub-area takes the values as they stand (decision A8)."""
     ds = _cf_reduced_gaussian_dataset("O32", area=[60, -10, 30, 40])
 
@@ -614,23 +674,25 @@ def test_regrid_xarray_cf_reduced_gaussian_in_grid_no_reordering():
     assert order is not None
 
     out_grid = {"grid": "O16"}
-    result = regrid(ds, in_grid=spec, in_dims=["reduced_gaussian_index"], out_grid=out_grid, interpolation="linear")[
-        "air_temperature"
-    ]
+    result = expect_upstream_bug(
+        request, regrid, ds, in_grid=spec, in_dims=["reduced_gaussian_index"], out_grid=out_grid, interpolation="linear"
+    )["air_temperature"]
 
     # the user stated the grid: the values are regridded in the order the file
     # holds them, with no permutation, which the array API on the same data shows
     reference = []
     returned = None
     for field in ds["air_temperature"].values:
-        regridded, returned = aregrid(field, in_grid=spec, out_grid=out_grid, interpolation="linear")
+        regridded, returned = expect_upstream_bug(
+            request, aregrid, field, in_grid=spec, out_grid=out_grid, interpolation="linear"
+        )
         reference.append(regridded)
 
     assert result.dims == ("time", "reduced_gaussian_index")
     np.testing.assert_allclose(result.values, _cf_gather(np.stack(reference), returned))
 
     # and that is not what the detected grid gives: the detected path reorders
-    detected = regrid(ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
+    detected = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
     _assert_differ(result.values, detected.values)
 
 
@@ -703,9 +765,9 @@ def test_regrid_xarray_cf_reduced_gaussian_index_without_tables(mapping_name, pl
 GG_NUMBER_INPUTS = [
     pytest.param("O32", {}, id="global-O32"),
     pytest.param("N32", {}, id="global-N32"),
-    pytest.param("O32", {"area": [60, 10, 30, 40]}, id="area-east"),
-    pytest.param("O32", {"area": [60, -10, 30, 40]}, id="area-crossing"),
-    pytest.param("N32", {"index": _band_index("N32")}, id="band-N32"),
+    pytest.param("O32", {"area": [60, 10, 30, 40]}, id="area-east", marks=MIR_RAW_INPUT_SIZE_ASSERT),
+    pytest.param("O32", {"area": [60, -10, 30, 40]}, id="area-crossing", marks=MIR_RAW_INPUT_SIZE_ASSERT),
+    pytest.param("N32", {"index": _band_index("N32")}, id="band-N32", marks=MIR_RAW_INPUT_SIZE_ASSERT),
     pytest.param("O32", {"index": _selective_index()}, id="selective-O32"),
 ]
 
@@ -716,7 +778,7 @@ GG_NUMBER_INPUTS = [
     [pytest.param({"grid": [5, 5]}, id="ll-5x5"), pytest.param({"grid": "O16"}, id="o16")],
 )
 @pytest.mark.parametrize("name,kwargs", GG_NUMBER_INPUTS)
-def test_regrid_xarray_cf_reduced_gaussian_dataarray_number_matches_dataset(name, kwargs, out_grid):
+def test_regrid_xarray_cf_reduced_gaussian_dataarray_number_matches_dataset(request, name, kwargs, out_grid):
     """A variable selected from a CF dataset regrids on its gaussian_number, as the dataset does.
 
     The table of points per latitude runs along the latitudes of the grid and can
@@ -741,8 +803,8 @@ def test_regrid_xarray_cf_reduced_gaussian_dataarray_number_matches_dataset(name
     if order_whole is not None:
         np.testing.assert_array_equal(np.asarray(order_whole), np.asarray(order_selected))
 
-    result_ds = regrid(ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
-    result_da = regrid(da, out_grid=out_grid, interpolation="linear")
+    result_ds = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
+    result_da = expect_upstream_bug(request, regrid, da, out_grid=out_grid, interpolation="linear")
 
     assert result_da.name == "air_temperature"
     assert dict(result_da.sizes) == dict(result_ds.sizes)
@@ -958,7 +1020,13 @@ def test_regrid_xarray_cf_reduced_gaussian_subarea_with_points_without_in_grid()
 CF_OUT_CASES = [
     pytest.param("O32", None, "octahedral", id="o32"),
     pytest.param("N32", None, "normal", id="n32"),
-    pytest.param("O32", [60, -10, 30, 40], "octahedral", id="o32-crossing"),
+    pytest.param(
+        "O32",
+        [60, -10, 30, 40],
+        "octahedral",
+        id="o32-crossing",
+        marks=MIR_ARRAY_OUTPUT_SIZE_ASSERT,  # G3-out: the crossing area target
+    ),
 ]
 
 
@@ -1021,12 +1089,12 @@ def _global_encoding(name: str):
 
 @requires_mir
 @pytest.mark.parametrize("name,area,subtype", CF_OUT_CASES)
-def test_regrid_xarray_cf_output_dataset(name, area, subtype):
+def test_regrid_xarray_cf_output_dataset(request, name, area, subtype):
     """A Dataset regridded onto a plain reduced Gaussian target is written as a CF one (D2, D3, A3)."""
     ds = _ll_input()
     out_grid = _out_grid(name, area)
 
-    r = regrid(ds, out_grid=out_grid, interpolation="linear")
+    r = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")
 
     # the tables of the encoding sit beside the regridded variables, and the
     # per-point coordinates the old output wrote are gone (decision D3)
@@ -1067,7 +1135,9 @@ def test_regrid_xarray_cf_output_dataset(name, area, subtype):
 
     # the values number the index: the array API on the same grids, gathered into
     # the increasing index order of the grid the backend reported (decision A3)
-    reference, returned = aregrid(ds["f"].values, in_grid={"grid": [10, 10]}, out_grid=out_grid, interpolation="linear")
+    reference, returned = expect_upstream_bug(
+        request, aregrid, ds["f"].values, in_grid={"grid": [10, 10]}, out_grid=out_grid, interpolation="linear"
+    )
     reference = _cf_gather(reference, returned)
     np.testing.assert_allclose(r["f"].values, reference)
     np.testing.assert_allclose(r["g"].values, 2.0 * reference)
@@ -1075,10 +1145,10 @@ def test_regrid_xarray_cf_output_dataset(name, area, subtype):
 
 @requires_mir
 @pytest.mark.parametrize("name,area,subtype", CF_OUT_CASES)
-def test_regrid_xarray_cf_output_dataarray(name, area, subtype):
+def test_regrid_xarray_cf_output_dataarray(request, name, area, subtype):
     """A DataArray onto the same target holds the index and per-point coordinates, no tables (D4, A4)."""
     ds = _ll_input()
-    r = regrid(ds["f"], out_grid=_out_grid(name, area), interpolation="linear")
+    r = expect_upstream_bug(request, regrid, ds["f"], out_grid=_out_grid(name, area), interpolation="linear")
 
     assert r.dims == ("reduced_gaussian_index",)
     assert list(r.coords) == ["reduced_gaussian_index", "latitude", "longitude"]
@@ -1114,13 +1184,14 @@ def test_regrid_xarray_cf_output_user_out_dims():
 
 @requires_mir
 @requires_dask
-def test_regrid_xarray_cf_output_dask(in_process_scheduler):
+@MIR_ARRAY_OUTPUT_SIZE_ASSERT  # G3-out
+def test_regrid_xarray_cf_output_dask(request, in_process_scheduler):
     """A chunked input regridded onto a CF target stays lazy and computes to the eager result."""
     ds = _ll_input()
     out_grid = {"grid": "O32", "area": [60, -10, 30, 40]}
 
-    eager = regrid(ds, out_grid=out_grid, interpolation="linear")
-    lazy = regrid(ds.chunk({"latitude": 5}), out_grid=out_grid, interpolation="linear")
+    eager = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")
+    lazy = expect_upstream_bug(request, regrid, ds.chunk({"latitude": 5}), out_grid=out_grid, interpolation="linear")
 
     for name in ("f", "g"):
         assert isinstance(lazy[name].data, dask.array.Array), f"{name} was computed"
@@ -1131,7 +1202,7 @@ def test_regrid_xarray_cf_output_dask(in_process_scheduler):
 
 @requires_mir
 @pytest.mark.parametrize("name,area,subtype", CF_OUT_CASES)
-def test_regrid_xarray_cf_output_netcdf_round_trip(name, area, subtype, tmp_path):
+def test_regrid_xarray_cf_output_netcdf_round_trip(request, name, area, subtype, tmp_path):
     """The CF output written to NetCDF and read back is the same grid, detected and regridable.
 
     The tables and the index come back unchanged, the loader reads the file as
@@ -1141,7 +1212,7 @@ def test_regrid_xarray_cf_output_netcdf_round_trip(name, area, subtype, tmp_path
     """
     ds = _ll_input()
     out_grid = _out_grid(name, area)
-    r = regrid(ds, out_grid=out_grid, interpolation="linear")
+    r = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")
 
     path = tmp_path / "cf_output.nc"
     r.to_netcdf(path)
@@ -1174,8 +1245,8 @@ def test_regrid_xarray_cf_output_netcdf_round_trip(name, area, subtype, tmp_path
         assert _point_set(Grid(out_grid)) == _point_set(variables[0].ek_grid)
 
         # and the field it carries regrids on like the one in memory
-        again_back = regrid(back, out_grid={"grid": [5, 5]}, interpolation="linear")
-        again_direct = regrid(r, out_grid={"grid": [5, 5]}, interpolation="linear")
+        again_back = expect_upstream_bug(request, regrid, back, out_grid={"grid": [5, 5]}, interpolation="linear")
+        again_direct = expect_upstream_bug(request, regrid, r, out_grid={"grid": [5, 5]}, interpolation="linear")
         xr.testing.assert_allclose(again_back, again_direct)
     finally:
         back.close()
@@ -1200,12 +1271,13 @@ def test_regrid_xarray_cf_output_matches_reference_file():
 
 
 @requires_mir
-def test_regrid_xarray_cf_output_rotated_reduced_gg_keeps_points():
+@MIR_NO_ROTATION_SPEC  # G4: a rotated reduced Gaussian target spec reaches mir's GridSpecParametrisation
+def test_regrid_xarray_cf_output_rotated_reduced_gg_keeps_points(request):
     """A reduced Gaussian target the encoding does not cover keeps the old output form (A10)."""
     ds = _ll_input()
     out_grid = {"grid": "O32", "projection": {"type": "rotation", "south_pole": [18.0, -39.25]}}
 
-    r = regrid(ds, out_grid=out_grid, interpolation="linear")
+    r = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")
 
     assert r["f"].dims == ("values",)
     assert "latitude" in r.coords and "longitude" in r.coords
@@ -1294,17 +1366,41 @@ def test_regrid_xarray_cf_output_variable_named_like_the_point_dimension():
 # band of full rows on a classical grid given by its index, and the selective
 # subset of unstructured points.
 CF_ROUND_TRIP_INPUTS = [
-    pytest.param("O32", {"area": [60, 10, 30, 40]}, id="area-east"),
-    pytest.param("O32", {"area": [60, -10, 30, 40]}, id="area-crossing"),
-    pytest.param("O32", {"area": [60, 80, 30, 438]}, id="area-wide"),
-    pytest.param("N32", {"index": _band_index("N32")}, id="band-N32"),
+    pytest.param(
+        "O32",
+        {"area": [60, 10, 30, 40]},
+        id="area-east",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,  # RawInput on the first regrid here
+    ),
+    # the three index-subset inputs on a crossing/wide/band area die on the INPUT side (G3-in)
+    # in this test -- unlike the same targets of the matrix, whose global input only reaches
+    # the OUTPUT assert (G3-out); both ids are named because the output side is next in line
+    # the moment the counting of RawInput is fixed upstream
+    pytest.param(
+        "O32",
+        {"area": [60, -10, 30, 40]},
+        id="area-crossing",
+        marks=[MIR_RAW_INPUT_SIZE_ASSERT, MIR_ARRAY_OUTPUT_SIZE_ASSERT],
+    ),
+    pytest.param(
+        "O32",
+        {"area": [60, 80, 30, 438]},
+        id="area-wide",
+        marks=[MIR_RAW_INPUT_SIZE_ASSERT, MIR_ARRAY_OUTPUT_SIZE_ASSERT],
+    ),
+    pytest.param(
+        "N32",
+        {"index": _band_index("N32")},
+        id="band-N32",
+        marks=[MIR_RAW_INPUT_SIZE_ASSERT, MIR_ARRAY_OUTPUT_SIZE_ASSERT],
+    ),
     pytest.param("O32", {"index": _selective_index()}, id="selective-O32"),
 ]
 
 
 @requires_mir
 @pytest.mark.parametrize("name,kwargs", CF_ROUND_TRIP_INPUTS)
-def test_regrid_xarray_cf_reduced_gaussian_subarea_round_trip(name, kwargs, tmp_path):
+def test_regrid_xarray_cf_reduced_gaussian_subarea_round_trip(request, name, kwargs, tmp_path):
     """A regrid of every sub-area input survives NetCDF as a CF file and regrids on.
 
     MIR clips the global O16 target to the area of the input and reports the
@@ -1321,7 +1417,7 @@ def test_regrid_xarray_cf_reduced_gaussian_subarea_round_trip(name, kwargs, tmp_
     (variable,) = get_variables(ds)
 
     out_grid = {"grid": "O16"}
-    r = regrid(ds, out_grid=out_grid, interpolation="linear")
+    r = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")
     assert "reduced_gaussian" in r.data_vars  # the CF form of task T3
     assert np.all(np.diff(r["reduced_gaussian_index"].values) > 0)
 
@@ -1330,10 +1426,14 @@ def test_regrid_xarray_cf_reduced_gaussian_subarea_round_trip(name, kwargs, tmp_
     spec, order = variable.xr_grid.grid_spec, variable.xr_grid.point_order
     field = ds["air_temperature"].values[0]
     if spec is None:
-        _, returned = aregrid(field, in_grid=variable.ek_grid, out_grid=out_grid, interpolation="linear")
+        _, returned = expect_upstream_bug(
+            request, aregrid, field, in_grid=variable.ek_grid, out_grid=out_grid, interpolation="linear"
+        )
     else:
         eckit_order = field if order is None else field[np.asarray(order)]
-        _, returned = aregrid(eckit_order, in_grid=spec, out_grid=out_grid, interpolation="linear")
+        _, returned = expect_upstream_bug(
+            request, aregrid, eckit_order, in_grid=spec, out_grid=out_grid, interpolation="linear"
+        )
 
     path = tmp_path / "cf_subarea.nc"
     r.to_netcdf(path)
@@ -1352,17 +1452,20 @@ def test_regrid_xarray_cf_reduced_gaussian_subarea_round_trip(name, kwargs, tmp_
         assert _point_set(read.ek_grid) == _point_set(Grid(returned))
 
         # and it regrids on: the reopened file gives what the in-memory result gives
-        again_back = regrid(back, out_grid={"grid": [5, 5]}, interpolation="linear")
-        again_direct = regrid(r, out_grid={"grid": [5, 5]}, interpolation="linear")
+        again_back = expect_upstream_bug(request, regrid, back, out_grid={"grid": [5, 5]}, interpolation="linear")
+        again_direct = expect_upstream_bug(request, regrid, r, out_grid={"grid": [5, 5]}, interpolation="linear")
         xr.testing.assert_allclose(again_back, again_direct)
     finally:
         back.close()
 
 
 @requires_mir
-def test_regrid_xarray_cf_partial_dataarray_regrids_again():
+@MIR_ARRAY_OUTPUT_SIZE_ASSERT  # G3-out
+def test_regrid_xarray_cf_partial_dataarray_regrids_again(request):
     """The partial-CF DataArray output of a regrid is an input again, with no in_grid (D4, A7)."""
-    da = regrid(_ll_input()["f"], out_grid={"grid": "O16", "area": [60, -10, 30, 40]}, interpolation="linear")
+    da = expect_upstream_bug(
+        request, regrid, _ll_input()["f"], out_grid={"grid": "O16", "area": [60, -10, 30, 40]}, interpolation="linear"
+    )
 
     # the partial form: the increasing index and per-point coordinates, and no
     # mapping it could name (a DataArray holds no table for one)
@@ -1378,18 +1481,22 @@ def test_regrid_xarray_cf_partial_dataarray_regrids_again():
     assert variable.point_order is None
 
     # onto a regular target, equal to the array API on the very grid
-    again = regrid(da, out_grid={"grid": [5, 5]}, interpolation="linear")
-    reference, _ = aregrid(da.values, in_grid=variable.ek_grid, out_grid={"grid": [5, 5]}, interpolation="linear")
+    again = expect_upstream_bug(request, regrid, da, out_grid={"grid": [5, 5]}, interpolation="linear")
+    reference, _ = expect_upstream_bug(
+        request, aregrid, da.values, in_grid=variable.ek_grid, out_grid={"grid": [5, 5]}, interpolation="linear"
+    )
     assert again.dims == ("latitude", "longitude")
     np.testing.assert_allclose(again.values, reference)
 
     # and onto another reduced Gaussian target, where the index comes back CF-encoded
-    again_rg = regrid(da, out_grid={"grid": "N16"}, interpolation="linear")
+    again_rg = expect_upstream_bug(request, regrid, da, out_grid={"grid": "N16"}, interpolation="linear")
     assert again_rg.dims == ("reduced_gaussian_index",)
     index = again_rg["reduced_gaussian_index"].values
     assert np.all(np.diff(index) > 0)
     np.testing.assert_array_equal(index, _cf_indices_of({"grid": "N16"}))
-    reference, returned = aregrid(da.values, in_grid=variable.ek_grid, out_grid={"grid": "N16"}, interpolation="linear")
+    reference, returned = expect_upstream_bug(
+        request, aregrid, da.values, in_grid=variable.ek_grid, out_grid={"grid": "N16"}, interpolation="linear"
+    )
     np.testing.assert_allclose(again_rg.values, _cf_gather(reference, returned))
 
 
@@ -1397,7 +1504,8 @@ def test_regrid_xarray_cf_partial_dataarray_regrids_again():
 @pytest.mark.long_test
 @pytest.mark.download
 @pytest.mark.timeout(90)
-def test_regrid_xarray_cf_reduced_gaussian_t2m_O32_to_area():
+@MIR_ARRAY_OUTPUT_SIZE_ASSERT  # G3-out
+def test_regrid_xarray_cf_reduced_gaussian_t2m_O32_to_area(request):
     """The reference file ``t2m_O32.nc`` regrids onto an O16 sub-area, written back as a CF file."""
     path = get_test_data("t2m_O32.nc", subfolder="xr")
 
@@ -1406,14 +1514,19 @@ def test_regrid_xarray_cf_reduced_gaussian_t2m_O32_to_area():
         (variable,) = get_variables(ds)
         assert variable.xr_grid.grid_spec == {"grid": "O32"}  # the file is global
 
-        r = regrid(ds, out_grid=out_grid, interpolation="linear")
+        r = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")
 
         # the file holds its field with leading singletons: (time, height, index)
         leading = ds["air_temperature"].shape[:-1]
 
         # the array API on the same grid: the values the CF output must hold
-        reference, returned = aregrid(
-            ds["air_temperature"].values, in_grid={"grid": "O32"}, out_grid=out_grid, interpolation="linear"
+        reference, returned = expect_upstream_bug(
+            request,
+            aregrid,
+            ds["air_temperature"].values,
+            in_grid={"grid": "O32"},
+            out_grid=out_grid,
+            interpolation="linear",
         )
 
     values = r["air_temperature"].values
@@ -1455,48 +1568,88 @@ def test_regrid_xarray_cf_reduced_gaussian_t2m_O32_to_area():
 # and the O320 lines of it.
 CF_T2M_REGRID_INPUTS = [
     pytest.param(
-        "t2m_O1280_area_east.nc", {"grid": [1, 1]}, {"grid": "O32", "area": [60, -10, 30, 40]}, id="O1280-area-east"
+        "t2m_O1280_area_east.nc",
+        {"grid": [1, 1]},
+        {"grid": "O32", "area": [60, -10, 30, 40]},
+        id="O1280-area-east",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
     ),
     pytest.param(
         "t2m_O1280_area_cross0.nc",
         {"grid": [1, 1]},
         {"grid": "O32", "area": [60, -10, 30, 40]},
         id="O1280-area-cross0",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
     ),
     pytest.param(
-        "t2m_O1280_band.nc", {"grid": [0.1, 0.1]}, {"grid": "O320", "area": [46, 0, 44, 360]}, id="O1280-band"
+        "t2m_O1280_band.nc",
+        {"grid": [0.1, 0.1]},
+        {"grid": "O320", "area": [46, 0, 44, 360]},
+        id="O1280-band",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
     ),
     pytest.param(
         "t2m_O1280_selective.nc",
         {"grid": [1, 1]},
         {"grid": "O32", "area": [60, -10, 30, 40]},
         id="O1280-selective",
+        marks=MIR_ARRAY_OUTPUT_SIZE_ASSERT,
     ),
     pytest.param(
-        "t2m_O32_area_east.nc", {"grid": [1, 1]}, {"grid": "O16", "area": [65, -20, 25, 50]}, id="O32-area-east"
+        "t2m_O32_area_east.nc",
+        {"grid": [1, 1]},
+        {"grid": "O16", "area": [65, -20, 25, 50]},
+        id="O32-area-east",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
     ),
     pytest.param(
         "t2m_O32_area_cross0.nc",
         {"grid": [1, 1]},
         {"grid": "O16", "area": [65, -20, 25, 50]},
         id="O32-area-cross0",
-    ),
-    pytest.param("t2m_O32_band.nc", {"grid": [1, 1]}, {"grid": "O16", "area": [50, 0, 10, 360]}, id="O32-band"),
-    pytest.param(
-        "t2m_O32_selective.nc", {"grid": [1, 1]}, {"grid": "O16", "area": [65, -20, 25, 50]}, id="O32-selective"
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
     ),
     pytest.param(
-        "t2m_N80_area_east.nc", {"grid": [1, 1]}, {"grid": "N32", "area": [65, -20, 25, 50]}, id="N80-area-east"
+        "t2m_O32_band.nc",
+        {"grid": [1, 1]},
+        {"grid": "O16", "area": [50, 0, 10, 360]},
+        id="O32-band",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
+    ),
+    pytest.param(
+        "t2m_O32_selective.nc",
+        {"grid": [1, 1]},
+        {"grid": "O16", "area": [65, -20, 25, 50]},
+        id="O32-selective",
+        marks=MIR_ARRAY_OUTPUT_SIZE_ASSERT,
+    ),
+    pytest.param(
+        "t2m_N80_area_east.nc",
+        {"grid": [1, 1]},
+        {"grid": "N32", "area": [65, -20, 25, 50]},
+        id="N80-area-east",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
     ),
     pytest.param(
         "t2m_N80_area_cross0.nc",
         {"grid": [1, 1]},
         {"grid": "N32", "area": [65, -20, 25, 50]},
         id="N80-area-cross0",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
     ),
-    pytest.param("t2m_N80_band.nc", {"grid": [1, 1]}, {"grid": "N32", "area": [50, 0, 10, 360]}, id="N80-band"),
     pytest.param(
-        "t2m_N80_selective.nc", {"grid": [1, 1]}, {"grid": "N32", "area": [65, -20, 25, 50]}, id="N80-selective"
+        "t2m_N80_band.nc",
+        {"grid": [1, 1]},
+        {"grid": "N32", "area": [50, 0, 10, 360]},
+        id="N80-band",
+        marks=MIR_RAW_INPUT_SIZE_ASSERT,
+    ),
+    pytest.param(
+        "t2m_N80_selective.nc",
+        {"grid": [1, 1]},
+        {"grid": "N32", "area": [65, -20, 25, 50]},
+        id="N80-selective",
+        marks=MIR_ARRAY_OUTPUT_SIZE_ASSERT,
     ),
 ]
 
@@ -1506,7 +1659,7 @@ CF_T2M_REGRID_INPUTS = [
 @pytest.mark.download
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("filename,ll_target,rg_target", CF_T2M_REGRID_INPUTS)
-def test_regrid_xarray_cf_reduced_gaussian_t2m_subarea(filename, ll_target, rg_target):
+def test_regrid_xarray_cf_reduced_gaussian_t2m_subarea(request, filename, ll_target, rg_target):
     """Every sub-area file of the server regrids like the array API on the grid it is detected as.
 
     The files hold their temperatures as float32, under a ``time`` and a
@@ -1534,7 +1687,7 @@ def test_regrid_xarray_cf_reduced_gaussian_t2m_subarea(filename, ll_target, rg_t
         eckit_values = values if order is None else values[..., np.asarray(order)]
 
         for out_grid in (ll_target, rg_target):
-            result = regrid(ds, out_grid=out_grid, interpolation="linear")
+            result = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")
             regridded = result["air_temperature"]
             got = regridded.values
 
@@ -1543,7 +1696,9 @@ def test_regrid_xarray_cf_reduced_gaussian_t2m_subarea(filename, ll_target, rg_t
             # file holds before its points, which the xarray result keeps; a
             # reference for a reduced Gaussian target is then gathered into the CF
             # order the encoding writes it in
-            reference, returned = aregrid(eckit_values, in_grid=in_grid, out_grid=out_grid, interpolation="linear")
+            reference, returned = expect_upstream_bug(
+                request, aregrid, eckit_values, in_grid=in_grid, out_grid=out_grid, interpolation="linear"
+            )
             reference = _cf_gather(np.broadcast_to(reference, got.shape), returned)
 
             # an ulp of float32 at these temperatures is 3e-5: the two paths differ
@@ -1591,7 +1746,8 @@ def test_regrid_xarray_cf_reduced_gaussian_t2m_subarea(filename, ll_target, rg_t
 @pytest.mark.long_test
 @pytest.mark.download
 @pytest.mark.timeout(300)
-def test_regrid_xarray_cf_reduced_gaussian_O1280_subarea_gaussian_number():
+@MIR_RAW_INPUT_SIZE_ASSERT  # G3-in
+def test_regrid_xarray_cf_reduced_gaussian_O1280_subarea_gaussian_number(request):
     """The real O1280 cut with a ``gaussian_number`` regrids the same way whole and selected.
 
     The dataset is read on the grid its table of points per latitude names, the
@@ -1616,8 +1772,10 @@ def test_regrid_xarray_cf_reduced_gaussian_O1280_subarea_gaussian_number():
         assert selected.xr_grid.grid_spec["grid"] == "O1280"
 
         out_grid = {"grid": [5, 5]}
-        result_ds = regrid(ds, out_grid=out_grid, interpolation="linear")["air_temperature"]
-        result_da = regrid(da, out_grid=out_grid, interpolation="linear")
+        result_ds = expect_upstream_bug(request, regrid, ds, out_grid=out_grid, interpolation="linear")[
+            "air_temperature"
+        ]
+        result_da = expect_upstream_bug(request, regrid, da, out_grid=out_grid, interpolation="linear")
 
     # the 5 by 5 degree grid MIR clips to the area of the input: two longitudes of
     # the 33.301–44.945 E span, eight latitudes of the 33.076–73.497 N one, under the

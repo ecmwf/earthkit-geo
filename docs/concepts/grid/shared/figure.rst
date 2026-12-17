@@ -3,7 +3,7 @@
 Figure
 ======
 
-The *figure* is the shape and size of the reference surface: a sphere or an oblate spheroid (an ellipsoid of revolution). Geographic coordinates are geodetic latitude and longitude on the figure, and the figure determines everything that depends on the size and shape of the Earth: geocentric coordinates (``to_xyz()``), the ellipsoidal formulas of map projections, surface areas, and distances.
+The *figure* is the shape and size of the reference surface: a sphere or an oblate spheroid (an ellipsoid of revolution). Geographic coordinates are geodetic latitude and longitude on the figure, and the figure determines everything that depends on the size and shape of the Earth: geocentric coordinates, the ellipsoidal formulas of map projections, surface areas, and distances.
 
 A figure is given by name, or by its dimensions:
 

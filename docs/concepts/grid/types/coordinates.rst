@@ -91,31 +91,12 @@ name must not already belong to another grid:
     points.spec                         # {'grid': 'o32-points'}
     assert Grid("o32-points") == points
 
-Subsets
-~~~~~~~
-
-``grid.cropped_unstructured_ll(area)`` gives the points of a grid inside an area as
-an unstructured grid, in the grid's order. ``grid.cropped(area)`` does the same
-whenever the cropped grid cannot keep the original type, for example for a polygon
-(see :ref:`grid-area`):
-
-.. code-block:: python
-
-    from eckit.geo import Area
-
-    europe = grid.cropped_unstructured_ll(Area(area=[72, -25, 25, 45]))
-
 Using it as a grid
 ~~~~~~~~~~~~~~~~~~
 
 An unstructured grid offers everything that depends on the points alone:
 
-- geographic and geocentric coordinates (``to_latlons()``, ``to_xyz()``,
-  ``to_points()``);
-
-- cropping by any area, with unstructured results;
-
-- nearest-neighbour searches (``search()``);
+- geographic coordinates (``to_latlons()``);
 
 - its spec and uid, to exchange and identify the points;
 

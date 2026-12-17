@@ -322,9 +322,11 @@ def _build_grid(spec: Dict[str, Any]) -> Grid:
         If ``eckit.geo.Grid`` cannot be built from the spec.
     """
     from ._regrid.data.utils import normalise_grid_spec
+    from .utils.spec_form import eckit_grid_from_spec
 
     try:
-        return Grid(normalise_grid_spec(spec))
+        # a dict spec goes over as its own JSON: see eckit_grid_from_spec
+        return eckit_grid_from_spec(normalise_grid_spec(spec))
     except Exception as e:
         raise ValueError(f"eckit cannot build a Grid from the grid spec {_describe_spec(spec)}: {e}") from e
 

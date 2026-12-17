@@ -838,6 +838,26 @@ class TestEncodedSamples:
             grid_object(field)
 
 
+# A projected GRIB grid whose type is named after its projection (lambert, mercator,
+# polar_stereographic, lambert_azimuthal_equal_area) answers no gridspec on the installed
+# stack: ecCodes computes its ``gridSpec`` key through eckit's grid factory, and that
+# factory has no builder for those names, so ``metadata("gridSpec")`` raises
+# ``CodesInternalError: Problem with calculation of geographic attributes`` (eckit logs
+# ``Bad parameter: Factory(grid) has no builder for lambert``), ``geography.grid_spec()``
+# answers nothing, and :func:`grid_spec` can only refuse the field. Finding G6 in
+# ``.ecmwf-multi-agents/notes/triage-short.md``: identical on eckit 2.5.0.32 and 2.5.1.38,
+# and the same missing builders are why two names of grid.yaml do not build either
+# (finding L-D, test_grid_named.py). The cases below keep the spec the field is expected to
+# answer, so that the day ecCodes answers it they check it.
+NO_PROJECTED_GRIB_SPECS = (
+    "BROKEN: G6 a lambert GRIB field answers no gridspec: metadata('gridSpec') raises "
+    "CodesInternalError: Problem with calculation of geographic attributes, because the installed "
+    "eckit grid factory has no builder for the projection-typed grid names (lambert, mercator, "
+    "polar_stereographic, lambert_azimuthal_equal_area), so grid_spec() cannot know the grid and "
+    "refuses the field instead of reporting the lcc spec the message carries"
+)
+
+
 @pytest.mark.skipif(NO_EKD, reason="No access to earthkit-data")
 @pytest.mark.download
 class TestFields:
@@ -901,6 +921,7 @@ class TestFields:
         # the other field is not read at all
         assert calls == [0]
 
+    @pytest.mark.xfail(strict=True, reason=NO_PROJECTED_GRIB_SPECS)
     def test_projected_grib(self):
         """A Lambert field answers its native projection spec, not its latlons."""
         fields = self._fields("lambert_conformal.grib")
@@ -1033,7 +1054,10 @@ class TestGribMessages:
             "rotated_ll.grib1",
             "5x5_multi.grib2",
             "different_grid_resolutions.grib",
-            "lambert_conformal.grib",
+            pytest.param(
+                "lambert_conformal.grib",
+                marks=pytest.mark.xfail(strict=True, reason=NO_PROJECTED_GRIB_SPECS),
+            ),
             "sh_t63.grib",
         ],
     )

@@ -233,7 +233,8 @@ def test_promote_grid_mappings_swiss_lv95():
 
         (whole,) = get_variables(ds)
         expected = whole.xr_grid.grid_spec
-        assert expected["projection"] == "swisslv95"
+        # the fieldextra name resolves to the projection eckit knows it by
+        assert expected["projection"] == {"type": "proj", "target": "EPSG:2056"}
 
         promoted = promote_grid_mappings(ds)
         assert "grid_mapping_1" in promoted.coords

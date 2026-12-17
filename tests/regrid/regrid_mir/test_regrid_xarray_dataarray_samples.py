@@ -47,7 +47,10 @@ one — it holds an int8 land mask on the very grid of its float fields — and 
 only while the regrid of the whole Dataset still fails with exactly that error, the
 reference is taken from a Dataset reduced to the selected variable and its mappings (see
 :data:`SUBSET_REFERENCE` and :func:`_regridded_reference`). Every other sample compares
-against the regrid of its whole Dataset, with no fallback.
+against the regrid of its whole Dataset, with no fallback. Three cases are taken down by
+the upstream-bug registry of ``regrid_common`` instead: the two rotated samples cannot
+reach mir in a spec at all (G4, see :data:`KNOWN_BUGS`), and the Swiss ``regular_xy``
+target of the last test is a grid type mir has no branch for (L-I).
 """
 
 import importlib.util
@@ -57,7 +60,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from regrid_common import requires_mir
+from regrid_common import MIR_NO_REGULAR_XY, MIR_NO_ROTATION_SPEC, expect_upstream_bug, requires_mir
 
 from earthkit.geo import regrid
 from earthkit.geo.grids.xarray import promote_grid_mappings
@@ -107,12 +110,26 @@ SUBSET_REFERENCE = {
     "efas.nc": (RuntimeError, "ArrayInput: NumPy array must be float32 or float64."),
 }
 
+# The samples a known upstream bug of the registry in regrid_common blocks from regridding
+# at all: their input grid is rotated, and mir refuses any spec carrying a projection (G4).
+# The strict xfail(raises=RuntimeError) mark takes the case down, and the guard of
+# regrid_common.expect_upstream_bug lets ONLY the registered error do it; the day upstream
+# fixes the bug, the run XPASSes and says so (see .ecmwf-multi-agents/notes/upstream-bugs.md).
+KNOWN_BUGS = {
+    "cf_rotated_latitude_longitude.nc": MIR_NO_ROTATION_SPEC,  # G4: its rotated spec never reaches mir
+    "cordex.nc": MIR_NO_ROTATION_SPEC,  # G4: the same, on the CORDEX rotated grid
+}
 
-def _regridded_reference(ds, variable: str, names: list, target: dict, broken: tuple | None):
+
+def _regridded_reference(request, ds, variable: str, names: list, target: dict, broken: tuple | None):
     """The variable as the regrid of its Dataset gives it, of the whole or of a named subset.
 
     Parameters
     ----------
+    request : pytest.FixtureRequest
+        Passed to ``regrid_common.expect_upstream_bug``: a sample of :data:`KNOWN_BUGS` dies
+        on the registered error inside this first regridding; for every other sample the
+        guard has no registry mark to honour and runs the call unchanged.
     ds : xr.Dataset
         The dataset, opened the default way.
     variable : str
@@ -140,12 +157,12 @@ def _regridded_reference(ds, variable: str, names: list, target: dict, broken: t
         ``regrid(ds[[variable, *names]])[variable]``.
     """
     if broken is None:
-        return regrid(ds, out_grid=target, interpolation=NN)[variable]
+        return expect_upstream_bug(request, regrid, ds, out_grid=target, interpolation=NN)[variable]
 
     error, message = broken
     with pytest.raises(error, match=re.escape(message)):
         regrid(ds, out_grid=target, interpolation=NN)
-    return regrid(ds[[variable, *names]], out_grid=target, interpolation=NN)[variable]
+    return expect_upstream_bug(request, regrid, ds[[variable, *names]], out_grid=target, interpolation=NN)[variable]
 
 
 def _cases() -> list:
@@ -156,13 +173,17 @@ def _cases() -> list:
     List[pytest.param]
         One parameter, the name of the file, per entry of :data:`SAMPLES`, identified by it;
         a sample of :data:`UNREGRIDDABLE` carries a strict ``xfail`` for the exact error
-        :func:`~earthkit.geo.regrid` raises for its data.
+        :func:`~earthkit.geo.regrid` raises for its data, and a sample of :data:`KNOWN_BUGS`
+        the registry mark of the upstream bug that blocks it.
     """
     cases = []
     for name, _grid_type, _dims in SAMPLES:
         broken = UNREGRIDDABLE.get(name)
-        if broken is None:
+        bug = KNOWN_BUGS.get(name)
+        if broken is None and bug is None:
             cases.append(pytest.param(name, id=name))
+        elif broken is None:
+            cases.append(pytest.param(name, id=name, marks=bug))
         else:
             error, message = broken
             cases.append(
@@ -392,7 +413,7 @@ def _regular_ll_target(ds, variable: str) -> dict:
 @pytest.mark.download
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("name", _cases())
-def test_regridded_selection_matches_the_dataset(name):
+def test_regridded_selection_matches_the_dataset(request, name):
     """A regridded promoted or decoded selection is the regridded variable of the whole Dataset.
 
     Every sample of :data:`SAMPLES` is regridded three times onto one lat/lon target inside
@@ -414,26 +435,29 @@ def test_regridded_selection_matches_the_dataset(name):
         names = _mapping_names(ds, variable)
         target = _regular_ll_target(ds, variable)
 
-        reference = _regridded_reference(ds, variable, names, target, SUBSET_REFERENCE.get(name))
+        reference = _regridded_reference(request, ds, variable, names, target, SUBSET_REFERENCE.get(name))
         _assert_no_mapping_trace(reference, names, f"{name}: the Dataset reference")
 
-        promoted = regrid(promote_grid_mappings(ds)[variable], out_grid=target, interpolation=NN)
+        promoted = expect_upstream_bug(
+            request, regrid, promote_grid_mappings(ds)[variable], out_grid=target, interpolation=NN
+        )
         xr.testing.assert_identical(promoted, reference)
         _assert_no_mapping_trace(promoted, names, f"{name}: the promoted output")
 
     with xr.open_dataset(path, decode_coords="all") as decoded:
-        decoded_out = regrid(decoded[variable], out_grid=target, interpolation=NN)
+        decoded_out = expect_upstream_bug(request, regrid, decoded[variable], out_grid=target, interpolation=NN)
     _assert_identical_up_to_bounds(decoded_out, reference, f"{name}: the decoded output")
     _assert_no_mapping_trace(decoded_out, names, f"{name}: the decoded output")
 
 
 # The Swiss target of the last test: a 2 km grid in the plane of the same LV95 projection
-# the swiss sample is on, over most of the area of the sample.
+# the swiss sample is on, over most of the area of the sample. Its axes are the step and
+# the bounding box of the plane eckit 2.5.1 reads, and the projection names the CRS.
 SWISS_TARGET = {
     "type": "regular_xy",
-    "x": [2500000, 2800000, 2000],
-    "y": [1100000, 1280000, 2000],
-    "projection": "swisslv95",
+    "grid": [2000.0, 2000.0],
+    "bounding_box_xy": [2500000.0, 1100000.0, 2800000.0, 1280000.0],
+    "projection": {"type": "proj", "target": "EPSG:2056"},
 }
 
 
@@ -441,14 +465,15 @@ SWISS_TARGET = {
 @pytest.mark.long_test
 @pytest.mark.download
 @pytest.mark.timeout(300)
-def test_swiss_sample_on_a_swiss_target_carries_the_target_mapping():
+@MIR_NO_REGULAR_XY  # L-I: mir has no regular_xy branch; the swiss target never reaches it
+def test_swiss_sample_on_a_swiss_target_carries_the_target_mapping(request):
     """A variable regridded onto a projected target carries the CF mapping of that target back.
 
     The ``PS`` of the Swiss LV95 sample, kept as a coordinate of it by
     :func:`~earthkit.geo.grids.xarray.promote_grid_mappings`, is regridded onto a Swiss
     LV95 ``regular_xy`` grid. The result is indexed by the projected axes under the names
-    CF gives them, it refers to a mapping the reader resolves back to the ``swisslv95``
-    projection of the target with the axes of the target, and of the ``grid_mapping_1`` the
+    CF gives them, it refers to a mapping the reader resolves back to the CRS of the
+    target — EPSG:2056 — with the axes of the target, and of the ``grid_mapping_1`` the
     file carried nothing is left.
     """
     path = get_test_data("swiss_grid_lv95.nc", subfolder="xr")
@@ -456,7 +481,9 @@ def test_swiss_sample_on_a_swiss_target_carries_the_target_mapping():
     with xr.open_dataset(path) as ds:
         names = _mapping_names(ds, "PS")
         assert names == ["grid_mapping_1"], names
-        out = regrid(promote_grid_mappings(ds)["PS"], out_grid=SWISS_TARGET, interpolation=NN)
+        out = expect_upstream_bug(
+            request, regrid, promote_grid_mappings(ds)["PS"], out_grid=SWISS_TARGET, interpolation=NN
+        )
 
     assert isinstance(out, xr.DataArray)
     assert out.dims[-2:] == ("y", "x"), out.dims
@@ -485,6 +512,11 @@ def test_swiss_sample_on_a_swiss_target_carries_the_target_mapping():
     assert sorted(found) == ["PS"], sorted(found)
     spec = found["PS"].xr_grid.grid_spec
     assert found["PS"].xr_grid.grid_type == "regular_xy", spec
-    assert spec["projection"] == "swisslv95", spec
-    np.testing.assert_allclose(spec["x"], [2500000.0, 2800000.0, 2000.0])
-    np.testing.assert_allclose(spec["y"], [1100000.0, 1280000.0, 2000.0])
+    # the CRS the target named, read back out of the mapping the writer put on the
+    # result, and the lattice it wrote the axes with. The extent is not asserted here:
+    # the reader writes back the box the cells cover, half a step beyond the last
+    # centre of each axis, and it is the axes themselves which say where the grid is
+    assert spec["projection"] == {"type": "proj", "target": "EPSG:2056"}, spec
+    assert spec["grid"] == [2000.0, 2000.0], spec
+    np.testing.assert_allclose(out.coords["x"].to_numpy(), 2500000.0 + 2000.0 * np.arange(151))
+    np.testing.assert_allclose(out.coords["y"].to_numpy(), 1280000.0 - 2000.0 * np.arange(91))

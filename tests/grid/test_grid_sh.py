@@ -13,14 +13,23 @@
 truncation, i.e. the coefficients of a spherical harmonics expansion, and has no
 points (``docs/concepts/grid/types/spectral.rst``). Metadata still works, point
 operations do not; both are asserted here exactly as observed (probed in
-``.ecmwf-multi-agents/notes/grid-probe.md``, re-verified for these tests). The
-errors raised by the point operations are EXPECTED behaviour for a grid without
-points, not bugs.
+``.ecmwf-multi-agents/notes/grid-probe.md``, re-verified on eckit 2.5.1.38 and
+2.5.0.32 for the audit in ``.ecmwf-multi-agents/notes/triage-xfail-audit.md``). The
+errors raised by the point operations which ARE bound are EXPECTED behaviour for a
+grid without points, not bugs.
 
-The one real defect is :attr:`Grid.order`: reading it lets an uncaught C++
-``eckit::NotImplemented`` escape the bindings and aborts the interpreter (SIGABRT,
-uncatchable from Python). It can therefore never be read inside a test run; see
-:class:`TestSHOrder`.
+Two things are not. Seven of the operations this file used to assert error messages
+for (``to_points``, ``to_xyz``, ``point_coordinates``, ``search``, ``crop``,
+``cropped``, ``reorder``) are not members of the ``_eckit_geo.Grid`` binding at all,
+for any grid type: calling one is an ``AttributeError`` from Python, never an eckit
+message (finding L-N in ``.ecmwf-multi-agents/notes/triage-long.md``). And two reads
+abort the interpreter instead of raising: :attr:`Grid.order` (an uncaught
+``eckit::NotImplemented``) and ``to_latlons()`` (an uncaught
+``GridError: [SphericalHarmonics does not support gridded functionality]``). Both are
+SIGABRT, uncatchable from Python (findings F1 and L-O), so they can never be read
+inside a test run; :class:`TestSHOrder` and
+:meth:`TestSHUnsupportedPointOperations.test_to_latlons_abort_confined_to_a_child_process`
+document them from a child process which is allowed to die.
 """
 
 import re
@@ -51,6 +60,14 @@ NOT_GRIDDABLE = "GridError: [SphericalHarmonics does not support gridded functio
 NO_LAT = "Not implemented: Grid: lat() is not implemented for type 'sh'"
 NO_LON = "Not implemented: Grid: lon() is not implemented for type 'sh'"
 NO_BOXES = "Serious bug: Representation::gridBoxes() not implemented for SphericalHarmonics"
+
+# The operations the raw eckit binding does not expose at all (finding L-N): Python
+# answers the attribute lookup, so this is the message, whatever the grid type.
+NO_BINDING = "'_eckit_geo.Grid' object has no attribute '{name}'"
+
+# The eckit message a bound reorder() would give for a grid without points. It is not
+# asserted (reorder is not bound, see NO_BINDING); it is what the upstream report asks
+# for once the binding exists.
 NO_REORDER = "Not implemented: Grid: reorder() is not implemented for type 'sh'"
 
 # The ways of building the same T<T> grid, all equivalent.
@@ -79,6 +96,29 @@ def expected_size(truncation: int) -> int:
     ``(T + 1)(T + 2)`` of ``docs/concepts/grid/types/spectral.rst``.
     """
     return 2 * sum(n + 1 for n in range(truncation + 1))
+
+
+def _child_reading(truncation: int, member: str) -> subprocess.CompletedProcess:
+    """Read ``member`` of ``T<truncation>`` in a child process, which may die.
+
+    The two members which let a C++ exception escape the bindings (``order`` and
+    ``to_latlons()``) abort the interpreter, which no in-process test can survive;
+    the child brackets the read with two markers so that the caller can see how far
+    it got.
+    """
+    code = (
+        "from earthkit.geo.grids import Grid\n"
+        f"grid = Grid(grid='T{truncation}')\n"
+        "print('BEFORE-MEMBER', flush=True)\n"
+        f"print(grid.{member})\n"
+        "print('AFTER-MEMBER', flush=True)\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-u", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
 
 
 class TestSHSpec:
@@ -161,34 +201,31 @@ class TestSHUnsupportedPointOperations:
 
     Expected behaviour, not a bug: there is nothing to answer them with. Recorded
     here with the exact exception class (``RuntimeError`` carrying the eckit error
-    text) and message. Every member below works on a point grid such as
-    ``Grid(grid=[1, 1])`` (control-checked while these tests were written).
+    text) and message. Every member which IS bound works on a point grid such as
+    ``Grid(grid=[1, 1])`` (control-checked for these tests on eckit 2.5.1.38).
 
-    The probe notes cover ``to_latlons``, ``to_points``, ``lat``, ``lon``,
-    ``distinct_latitudes``, ``distinct_longitudes`` and ``grid_box_areas``; the rest
-    (``to_xyz``, ``point_coordinates``, ``to_unstructured_ll``, ``search``, ``crop``,
-    ``cropped``, ``x``, ``y``, ``reorder``) are recorded by these tests.
+    Seven operations are not bound at all (finding L-N): ``to_points``, ``to_xyz``,
+    ``point_coordinates``, ``search``, ``crop``, ``cropped`` and ``reorder`` are
+    missing from ``_eckit_geo.Grid`` for every grid type, so they cannot be asked of
+    ``sh`` or of anything else; :func:`test_operation_is_not_bound_to_the_grid` asserts
+    the ``AttributeError`` which that lookup really raises. The eckit message a bound
+    ``reorder`` would give is kept in :data:`NO_REORDER` for the upstream note.
+
+    ``to_latlons`` is bound but aborts the interpreter, see
+    :meth:`test_to_latlons_abort_confined_to_a_child_process`.
     """
 
     # fmt: off
     @pytest.mark.parametrize(
         "operation, message",
         [
-            pytest.param(lambda g: g.to_latlons(), NOT_GRIDDABLE, id="to_latlons"),
-            pytest.param(lambda g: g.to_points(), NOT_GRIDDABLE, id="to_points"),
-            pytest.param(lambda g: g.to_xyz(), NOT_GRIDDABLE, id="to_xyz"),
-            pytest.param(lambda g: g.point_coordinates, NOT_GRIDDABLE, id="point_coordinates"),
             pytest.param(lambda g: g.to_unstructured_ll(), NOT_GRIDDABLE, id="to_unstructured_ll"),
-            pytest.param(lambda g: g.search(), NOT_GRIDDABLE, id="search"),
-            pytest.param(lambda g: g.crop({"area": [70, -20, 30, 20]}), NOT_GRIDDABLE, id="crop"),
-            pytest.param(lambda g: g.cropped({"area": [70, -20, 30, 20]}), NOT_GRIDDABLE, id="cropped"),
             pytest.param(lambda g: g.lat(), NO_LAT, id="lat"),
             pytest.param(lambda g: g.distinct_latitudes(), NO_LAT, id="distinct_latitudes"),
             pytest.param(lambda g: g.y(), NO_LAT, id="y"),
             pytest.param(lambda g: g.lon(), NO_LON, id="lon"),
             pytest.param(lambda g: g.distinct_longitudes(), NO_LON, id="distinct_longitudes"),
             pytest.param(lambda g: g.x(), NO_LON, id="x"),
-            pytest.param(lambda g: g.reorder("i+j+"), NO_REORDER, id="reorder"),
             pytest.param(lambda g: g.grid_box_areas(), NO_BOXES, id="grid_box_areas"),
         ],
     )
@@ -200,6 +237,51 @@ class TestSHUnsupportedPointOperations:
         grid = Grid(grid=f"T{PROBED_TRUNCATION}")
         with pytest.raises(RuntimeError, match=re.escape(message)):
             operation(grid)
+
+    # The members the eckit Python bindings do not have: this is a property of the
+    # binding, not of sh, so the same AttributeError comes from a point grid too.
+    NOT_BOUND = ["to_points", "to_xyz", "point_coordinates", "search", "crop", "cropped", "reorder"]
+
+    @pytest.mark.parametrize("name", NOT_BOUND)
+    def test_operation_is_not_bound_to_the_grid(self, name):
+        message = re.escape(NO_BINDING.format(name=name))
+        grids = [Grid(grid=f"T{PROBED_TRUNCATION}"), Grid(grid=[1, 1])]
+        for grid in grids:
+            assert not hasattr(grid, name), f"{grid.type}: {name} unexpectedly exists"
+            with pytest.raises(AttributeError, match=message):
+                getattr(grid, name)
+
+    @pytest.mark.xfail(
+        run=False,
+        reason="BROKEN: (F1 crash family, finding L-O) to_latlons() on an sh grid lets the C++ "
+        "GridError '[SphericalHarmonics does not support gridded functionality]' "
+        "(SphericalHarmonics.cc:62 cbegin) escape the bindings UNCAUGHT: the interpreter aborts with SIGABRT "
+        "(rc -6, identical at eckit 2.5.0.32 and 2.5.1.38), so no Python exception is ever raised and the "
+        "text below cannot be asserted in process; "
+        "test_to_latlons_abort_confined_to_a_child_process documents the abort from a child",
+    )
+    def test_to_latlons_is_not_supported(self):
+        # What a catchable implementation would give (the message of NOT_GRIDDABLE, as
+        # to_unstructured_ll() still does above).
+        grid = Grid(grid=f"T{PROBED_TRUNCATION}")
+        with pytest.raises(RuntimeError, match=re.escape(NOT_GRIDDABLE)):
+            grid.to_latlons()
+
+    def test_to_latlons_abort_confined_to_a_child_process(self):
+        # to_latlons() is in the same family as .order (see TestSHOrder): a member which
+        # cannot answer kills the process instead of raising. Documented in a child that
+        # is allowed to die. If eckit starts reporting it as a catchable Python exception
+        # this test fails, which is the signal to turn the xfail above into a normal test.
+        result = _child_reading(PROBED_TRUNCATION, "to_latlons()")
+        reached = [line for line in result.stdout.splitlines() if line in ("BEFORE-MEMBER", "AFTER-MEMBER")]
+        assert reached == ["BEFORE-MEMBER"], (
+            f"expected the child to die while calling to_latlons(), it printed {reached} and exited with "
+            f"{result.returncode}; stderr: {result.stderr[-300:]}"
+        )
+        assert result.returncode == -signal.SIGABRT, (
+            f"expected the child to abort (SIGABRT), exit status was {result.returncode}; "
+            f"stderr: {result.stderr[-300:]}"
+        )
 
     def test_grid_box_areas_message_names_the_truncation(self):
         for truncation in (10, PROBED_TRUNCATION):
@@ -229,7 +311,7 @@ class TestSHSpecErrors:
 
 
 class TestSHOrder:
-    """:attr:`Grid.order` aborts the interpreter for ``sh`` (the one real defect)."""
+    """:attr:`Grid.order` aborts the interpreter for ``sh`` (finding F1)."""
 
     @pytest.mark.xfail(
         run=False,
@@ -245,21 +327,9 @@ class TestSHOrder:
         # Deliberately done in a child that is allowed to die. If eckit starts
         # reporting this as a catchable Python exception this test fails, which is the
         # signal to turn the xfail above into a normal test.
-        code = (
-            "from earthkit.geo.grids import Grid\n"
-            "grid = Grid(grid='T10')\n"
-            "print('BEFORE-ORDER', flush=True)\n"
-            "print(grid.order)\n"
-            "print('AFTER-ORDER', flush=True)\n"
-        )
-        result = subprocess.run(
-            [sys.executable, "-u", "-c", code],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        reached = [line for line in result.stdout.splitlines() if line in ("BEFORE-ORDER", "AFTER-ORDER")]
-        assert reached == ["BEFORE-ORDER"], (
+        result = _child_reading(10, "order")
+        reached = [line for line in result.stdout.splitlines() if line in ("BEFORE-MEMBER", "AFTER-MEMBER")]
+        assert reached == ["BEFORE-MEMBER"], (
             f"expected the child to die while reading .order, it printed {reached} and exited "
             f"with {result.returncode}; stderr: {result.stderr[-300:]}"
         )

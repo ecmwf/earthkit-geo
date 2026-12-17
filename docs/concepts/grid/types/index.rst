@@ -22,7 +22,7 @@ sense for a particular family of grids, and are more specialised concepts of
      - increments, reference point, staggering and ``arrangement``
    * - :ref:`grid-projected`
      - ``regular_xy``
-     - ``x`` and ``y`` ranges, the false origin
+     - ``bounding_box_xy``, projections in the plane
    * - :ref:`grid-healpix`
      - ``HEALPix``
      - ``Nside``, ring and nested ordering

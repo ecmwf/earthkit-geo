@@ -20,9 +20,9 @@ classifiers = [
 ]
 dependencies = [
   "earthkit-utils>=1.0.3,<2",
-  "eckit>=2.5.0.32",
+  "eckit>=2.5.1.38",
   "filelock",
-  "mir-python>=1.30.2.32",
+  "mir-python>=1.30.2.38",
   "multiurl",
   "numpy",
   "pyproj",

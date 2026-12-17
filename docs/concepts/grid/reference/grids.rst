@@ -39,7 +39,7 @@ Every grid understands these keys, whatever its type:
      - Type-specific
      - The numbering of the points (:ref:`grid-order`)
    * - ``projection``
-     - Projection spec, or projection name
+     - Projection spec (with its own ``type``)
      - Default projection
      - :ref:`grid-projection`
    * - ``rotation``
@@ -163,7 +163,7 @@ Alias ``reduced_rotated_gg``. Names ``O<N>`` (octahedral) and ``N<N>`` (classica
      -
      -
    * - ``order``
-     - ``i+j-``, ``i+j+``, ``i-j-`` or ``i-j+``
+     - ``i+j-`` (fixed; other orders are ignored)
      - ``i+j-``
 
 Canonical form: ``{grid: O<N>}`` or ``{grid: N<N>}``, with ``pl`` when neither octahedral nor classical.
@@ -199,7 +199,8 @@ Canonical form: ``{grid: H<Nside>}``, with ``order: nested`` when nested.
 
 See :ref:`grid-projected`.
 
-Implied by ``x`` and ``y``, or by a ``type`` that names a projection.
+Registered under names such as ``swisslv95`` and ``swisslv03``, which supply the projection;
+otherwise written explicitly with ``type: regular_xy``.
 
 .. list-table::
    :widths: 25 40 35
@@ -208,36 +209,31 @@ Implied by ``x`` and ``y``, or by a ``type`` that names a projection.
    * - Key
      - Value
      - Default
-   * - ``x``, ``y``
-     - ``[start, stop, step]``, stop included
-     - Required (or ``grid`` and ``bounding_box_xy``)
    * - ``grid``
      - ``[dx, dy]``, positive
-     - —
+     - Required
    * - ``bounding_box_xy``
      - ``[min_x, min_y, max_x, max_y]``
-     - —
-   * - ``false_xy``
-     - ``[x0, y0]``, false easting and northing
-     - ``[0, 0]``
-   * - ``false_lonlat``
-     - ``[lon, lat]`` of the grid origin
-     - —
+     - Required (with registered names, instead, ``x`` and ``y``: ``[start, stop, step]``, stop
+       included)
    * - ``projection``
-     - From ``(x, y)`` to ``(lon, lat)``
-     - None (plain Cartesian points)
+     - Maps ``(lon, lat)`` to ``(x, y)``; the grid applies it the other way round
+     - ``eqc`` (``x`` and ``y`` in degrees)
    * - ``order``
-     - Consistent with the directions of ``x`` and ``y``
-     - From the directions
+     - Any regular scanning mode; with ``x`` and ``y``, consistent with their directions
+     - ``i+j-``
 
-Canonical form: ``{x: [...], y: [...]}``, with ``false_xy``, ``projection`` and ``order`` when not the defaults. Catalogue examples: ``LAEA-EFAS-5km``, ``swisslv95``.
+Canonical form: ``{type: regular_xy, grid: [dx, dy], bounding_box_xy: [...], shape: [nx, ny]}``, with
+``projection``, ``figure``, ``area`` and ``order`` when not the defaults. The registered names give a
+full national grid, e.g. ``Grid("swisslv95")``.
 
 ``unstructured_ll`` — unstructured grid
 ---------------------------------------
 
 See :ref:`grid-unstructured`.
 
-Alias ``unstructured``. Shortcut ``latitudes`` and ``longitudes``. Also the result of ``to_unstructured_ll()`` and ``cropped_unstructured_ll()`` (:ref:`grid-as-unstructured`).
+Alias ``unstructured``. Shortcut ``latitudes`` and ``longitudes``. Also the result of
+``to_unstructured_ll()`` (:ref:`grid-as-unstructured`).
 
 .. list-table::
    :widths: 25 40 35

@@ -84,6 +84,8 @@ EARTHS = {
     "sphere of the message": ({"GRIB_radiusOfTheEarth": 6378000.0}, "+R=6378000.0"),
 }
 
+SCANNING_MODES = [(False, True), (True, True), (False, False), (True, False)]
+
 
 def projected_dataset(grid, nx=13, ny=9, dx=2e5, dy=2e5, scans=(False, True), earth=None):
     """A variable with the GRIB keys of a projected grid and its own latitudes and longitudes.
@@ -225,13 +227,14 @@ def test_projected_grib_keys(grid):
     candidates = grib_gridspec_candidates(ds["t"].attrs)
     assert candidates, f"the keys of a {grid} grid make no gridspec"
     assert candidates[0]["type"] == "regular_xy"
-    assert PROJECTED_GRIDS[grid]["proj"].split()[0] in candidates[0]["projection"]["source"]
+    # the projection is the target of the eckit spec, which reads it as the PROJ
+    # definition the keys make, EPSG code when it has one of those
+    assert PROJECTED_GRIDS[grid]["proj"].split()[0] in candidates[0]["projection"]["target"]
 
     # the axes are those of the plane, from the first point of the scan, and the
     # message names no Earth so the sphere of the default is the one tried first
-    assert candidates[0]["x"][2] == pytest.approx(2e5)
-    assert candidates[0]["y"][2] == pytest.approx(2e5)
-    assert "+R=6371229" in candidates[0]["projection"]["source"]
+    assert candidates[0]["grid"] == [pytest.approx(2e5), pytest.approx(2e5)]
+    assert "+R=6371229" in candidates[0]["projection"]["target"]
 
     (variable,) = get_variables(ds)
     assert variable.ek_grid.type == "regular_xy"
@@ -239,8 +242,10 @@ def test_projected_grib_keys(grid):
     assert latlon_error(ds["t"], variable.ek_grid) < 1e-3
 
 
-@pytest.mark.parametrize("grid", sorted(PROJECTED_GRIDS))
-@pytest.mark.parametrize("scans", [(False, True), (True, True), (False, False), (True, False)])
+@pytest.mark.parametrize(
+    "grid, scans",
+    [(grid, scans) for scans in SCANNING_MODES for grid in sorted(PROJECTED_GRIDS)],
+)
 def test_projected_grib_keys_scanning(grid, scans):
     """The scanning mode of the keys puts the axes of the grid the way the values run."""
     ds, _ = projected_dataset(grid, scans=scans)
@@ -249,8 +254,12 @@ def test_projected_grib_keys_scanning(grid, scans):
     assert variable.ek_grid.type == "regular_xy"
 
     spec = variable.xr_grid.grid_spec
-    assert bool(spec["x"][2] < 0) == scans[0]
-    assert bool(spec["y"][2] > 0) == scans[1]
+    # the new eckit regular_xy states the increments and the box it scans: the
+    # way the axes run across the plane is the order of the grid, named for the
+    # inner (x) axis first, and omitted when it is eckit's own i+j- default
+    order = spec.get("order", "i+j-")
+    assert (order[1] == "-") == scans[0]
+    assert (order[3] == "+") == scans[1]
     assert latlon_error(ds["t"], variable.ek_grid) < 1e-3
 
 
@@ -293,7 +302,7 @@ def test_earth_of_the_keys_does_not_veto_the_ones_a_file_might_be_on():
     assert variable.ek_grid.type == "regular_xy"
     # the ellipsoid of those keys is not the one of the grid: the sphere of the
     # file which names no Earth is
-    assert "+R=6371229" in variable.xr_grid.grid_spec["projection"]["source"]
+    assert "+R=6371229" in variable.xr_grid.grid_spec["projection"]["target"]
 
 
 def test_grid_mapping_of_the_variable_wins_over_the_keys():
@@ -546,7 +555,7 @@ def test_variables_fall_back_on_malformed_keys_and_raise_nothing():
 
 
 def test_axis_of_the_keys_starts_at_the_first_point_and_runs_with_the_scan():
-    """The range of an axis starts at the first grid point of the message."""
+    """The box of an axis starts at the first grid point of the message."""
     case = PROJECTED_GRIDS["lambert"]
     attrs = dict(
         GRIB_gridType="lambert", GRIB_Nx=5, GRIB_Ny=3, GRIB_DxInMetres=1000.0, GRIB_DyInMetres=1000.0, **case["keys"]
@@ -558,29 +567,34 @@ def test_axis_of_the_keys_starts_at_the_first_point_and_runs_with_the_scan():
         GRIB_jScansPositively=1,
     )
 
+    # the new eckit regular_xy states the increments of the plane and the box it
+    # scans: the corner the scan starts from is the first grid point, stated
+    # exactly, and the one it ends at lies half an increment past its last one
     (spec,) = grib_gridspec_candidates(attrs)[:1]
-    assert spec["x"][2] == pytest.approx(1000)
-    assert spec["y"][2] == pytest.approx(1000)
-    assert spec["x"][1] - spec["x"][0] == pytest.approx(4 * 1000)
-    assert spec["y"][1] - spec["y"][0] == pytest.approx(2 * 1000)
+    assert spec["grid"] == [pytest.approx(1000), pytest.approx(1000)]
+    west_start, south_start, east_end, north_end = spec["bounding_box_xy"]
+    assert east_end - west_start == pytest.approx(4.5 * 1000)
+    assert north_end - south_start == pytest.approx(2.5 * 1000)
+    assert spec.get("order", "i+j-") == "i+j+"
 
     # the message scans the other way, and the axes follow it from the same point
     west = grib_gridspec_candidates(dict(attrs, GRIB_iScansNegatively=1))[0]
-    assert west["x"][0] == pytest.approx(spec["x"][0])
-    assert west["x"][2] == pytest.approx(-1000)
-    assert west["x"][1] - spec["x"][0] == pytest.approx(-4 * 1000)
+    assert west["bounding_box_xy"][2] == pytest.approx(west_start)
+    assert west["bounding_box_xy"][0] == pytest.approx(west_start - 4.5 * 1000)
+    assert west.get("order", "i+j-") == "i-j+"
 
     south = grib_gridspec_candidates(dict(attrs, GRIB_jScansPositively=0))[0]
-    assert south["y"][0] == pytest.approx(spec["y"][0])
-    assert south["y"][2] == pytest.approx(-1000)
+    assert south["bounding_box_xy"][3] == pytest.approx(south_start)
+    assert south["bounding_box_xy"][1] == pytest.approx(south_start - 2.5 * 1000)
+    assert south.get("order", "i+j-") == "i+j-"
 
     # a message which does not say how it scans offers both ways of both axes
     unsaid = grib_gridspec_candidates({k: v for k, v in attrs.items() if "Scans" not in k})
     assert len(unsaid) > 1
-    assert {round(value["x"][2]) for value in unsaid} == {1000.0, -1000.0}
-    assert {round(value["y"][2]) for value in unsaid} == {1000.0, -1000.0}
+    # the order names the inner (x) axis first, and eckit's own i+j- default is left out
+    assert {value.get("order", "i+j-") for value in unsaid[:4]} == {"i+j+", "i+j-", "i-j+", "i-j-"}
     # the four first of them are the four ways of the first Earth of the list
-    assert len({value["projection"]["source"] for value in unsaid[:4]}) == 1
+    assert len({value["projection"]["target"] for value in unsaid[:4]}) == 1
 
 
 def test_grid_type_and_values_of_the_keys():
@@ -623,7 +637,7 @@ def test_cerra_lambert_gridspec():
     assert not [key for key in variable.attrs if key.endswith(("OfTheEarth", "earthMajorAxisInMetres", "radius"))]
 
     candidates = grib_gridspec_candidates(variable.attrs)
-    assert candidates[0]["projection"]["source"].startswith("+proj=lcc")
+    assert candidates[0]["projection"]["target"].startswith("+proj=lcc")
 
     (detected,) = [v for v in get_variables(ds) if v.name == "t"]
     assert detected.ek_grid.type == "regular_xy"
@@ -631,10 +645,10 @@ def test_cerra_lambert_gridspec():
 
     spec = detected.xr_grid.grid_spec
     assert spec["type"] == "regular_xy"
-    assert "lcc" in spec["projection"]["source"]
+    assert "lcc" in spec["projection"]["target"]
     # the message scans its points eastwards and northwards from its first one,
     # and the spacing of the axes is the one of the message
-    assert spec["x"][2] == pytest.approx(5500.0)
-    assert spec["y"][2] == pytest.approx(5500.0)
+    assert spec["order"] == "i+j+"
+    assert spec["grid"] == [pytest.approx(5500.0), pytest.approx(5500.0)]
 
     assert latlon_error(variable, detected.ek_grid) < 1e-3

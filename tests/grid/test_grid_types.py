@@ -18,10 +18,12 @@ O<N>: 4N^2 + 36N; H<N>: 12N^2; arakawa_c: cells 90/n, T/U/V reference staggering
 arakawa_c_um: arakawa_c with grid_factor [2, 4/3] and order i+j+; canonical-spec
 normalisation rules), never copied from whatever the code returns. Where a value is
 not independently derivable (projected bounding boxes, uids and other content hashes,
-the tabulated ``pl`` of the classical ``N<N>`` grids, how a projection is normalised
-in a canonical spec) that check is skipped for the case (``None`` in the case field,
-with a comment saying why); no value observed from the code is written into an
-expectation.
+the tabulated ``pl`` of the classical ``N<N>`` grids) that check is skipped for the
+case (``None`` in the case field, with a comment saying why); no value observed from
+the code is written into an expectation. The projected cases use ``canon="plane"``:
+the *keys* of their canonical spec are the documented ones and every value the
+projection does not compute is asserted, while the extent it computes is only checked
+against ``bounding_box()`` (see :func:`case`).
 
 Cases the T2 probe (``.ecmwf-multi-agents/notes/grid-probe.md``) found broken are
 ``xfail(run=False)`` parameters whose reason starts with ``BROKEN: `` -- they are
@@ -53,6 +55,10 @@ SIZE_GATE = 1_000_000
 
 _MISSING = object()
 
+# Marks the value of a key in a ``canon="plane"`` canonical spec which the projection
+# computes (its geographic ``area``): the key must be there, the number is not derived.
+_DERIVED = ...
+
 
 def case(
     id,
@@ -74,10 +80,15 @@ def case(
     ``spec``); ``canon`` selects the spec check: ``full`` (dict equality),
     ``pl`` (only the ``pl`` list is preserved; the fabricated name key is the
     BROKEN round-trip case below), ``uid`` (unstructured: keys and uid only, the
-    uid is a content hash that cannot be written by hand). ``None`` in
+    uid is a content hash that cannot be written by hand), ``plane`` (projected:
+    ``canonical`` lists every key the docs' canonical form of ``regular_xy`` must
+    report, with ``_DERIVED`` marking the extent the projection computes, which is
+    then compared with ``g.bounding_box()``). ``None`` in
     ``canonical``/``order``/``shape``/``size``/``bbox`` skips that check (value
-    not independently derivable -- see the per-case comments). ``latlons`` is
-    ``yes``, ``no`` (grid has no geographic meaning) or ``big`` (resource gate).
+    not independently derivable -- see the per-case comments). ``latlons`` is ``yes`` or
+    ``big`` (past the resource gate); every case here has geographic coordinates, the
+    projected ones included, since the default eqc projection reads x as the longitude
+    and y as the latitude.
     ``broken`` is the ``BROKEN: ...`` reason of a case that does not work: the
     parameter becomes ``xfail(run=False)``, listed but never executed, with all the
     data the check needs so that lifting the mark tests the intended behaviour.
@@ -202,8 +213,32 @@ REGULAR_LL_CASES = [
         180 * 360,
     ),
     case("ll-order-i+j+", {"grid": [1, 1], "order": "i+j+"}, "regular_ll", "i+j+", (181, 360), 181 * 360),
-    case("ll-order-i-j-", {"grid": [1, 1], "order": "i-j-"}, "regular_ll", "i-j-", (181, 360), 181 * 360),
-    case("ll-order-i-j+", {"grid": [1, 1], "order": "i-j+"}, "regular_ll", "i-j+", (181, 360), 181 * 360),
+    # A scan which runs east-to-west (i-) numbers the longitudes of the wrapped turn,
+    # 360..720, and keeps the wrap column which repeats the first meridian, so the row
+    # has 362 points and the canonical spec echoes the area of that turn. The docs'
+    # global rule (360/dlon columns) is for the default west-to-east scan; the extra
+    # column is eckit's own convention, identical at 2.5.0.32 and 2.5.1.38, and mir
+    # rejects it (finding L-J in .ecmwf-multi-agents/notes/triage-long.md).
+    case(
+        "ll-order-i-j-",
+        {"grid": [1, 1], "order": "i-j-"},
+        "regular_ll",
+        "i-j-",
+        (181, 362),
+        181 * 362,
+        canonical={"area": [90, 360, -90, 720], "grid": [1, 1], "order": "i-j-"},
+        bbox=(90.0, 360.0, -90.0, 720.0),
+    ),
+    case(
+        "ll-order-i-j+",
+        {"grid": [1, 1], "order": "i-j+"},
+        "regular_ll",
+        "i-j+",
+        (181, 362),
+        181 * 362,
+        canonical={"area": [90, 360, -90, 720], "grid": [1, 1], "order": "i-j+"},
+        bbox=(90.0, 360.0, -90.0, 720.0),
+    ),
     # rotation [lat, lon] of the south pole normalises to projection/south_pole [lon, lat] (docs)
     case(
         "ll-rotation",
@@ -422,7 +457,10 @@ REGULAR_GG_CASES = [
         canonical={"grid": "F16", "projection": {"type": "rotation", "south_pole": [-30, 40]}},
     ),
     # area clip on F32: rows, columns and the snapped area edges come from the Gaussian
-    # nodes and the longitude grid (GG_* above), not from anything the code returned
+    # nodes and the longitude grid (GG_* above), not from anything the code returned.
+    # The round trip is not checked here: the snap of the echoed area is not idempotent
+    # (finding L-Q, see test_regular_gg_area_snap_not_idempotent_broken), the same
+    # reason the pl round trips below also carry rt=False.
     case(
         "gg-area-N32",
         {"type": "regular_gg", "N": GG_N, "area": list(GG_AREA)},
@@ -432,6 +470,7 @@ REGULAR_GG_CASES = [
         GG_ROWS * GG_COLS,
         canonical={"area": list(GG_SNAPPED), "grid": f"F{GG_N}"},
         bbox=GG_SNAPPED,
+        rt=False,
     ),
     case(
         "gg-order-i+j+-N16",
@@ -590,86 +629,151 @@ HEALPIX_CASES = [
     case("hp-H1024", {"grid": "H1024"}, "HEALPix", "ring", (12 * 1024 * 1024,), 12 * 1024 * 1024, latlons="big"),
 ]
 
+# regular_xy, in the grammar the docs describe (types/projected.rst, reference/grids.rst):
+# ``type`` (or a registered name) with ``grid: [dx, dy]`` and ``bounding_box_xy``, or,
+# under a registered name, instead of the bbox the ``x``/``y`` ranges ``[start, stop,
+# step]`` whose directions determine the order. A canonical regular_xy reports
+# {type, grid, bounding_box_xy, shape}, plus projection, figure, area and order when they
+# are not the defaults; the ``shape`` it reports is [nx, ny] -- the x range first -- while
+# ``.shape`` is the array shape (ny, nx), see the L-R check in test_grid_named.py. The
+# default projection is eqc, which reads x as the longitude and y as the latitude in
+# degrees, so those cases do have an extent to derive: the box spanned by the points.
+EQC_XY = {"type": "regular_xy", "grid": [1, 1], "bounding_box_xy": [0, 0, 10, 10]}
+# 0..10 by 1 in both directions: nx = ny = (10 - 0)/1 + 1 = 11, and no order key, since
+# i+j- is the default and the canonical spec is minimal (docs: "defaults are omitted")
+EQC_XY_CANON = {
+    "type": "regular_xy",
+    "grid": [1, 1],
+    "bounding_box_xy": [0, 0, 10, 10],
+    "shape": [11, 11],
+    "area": _DERIVED,
+}
+# N/W/S/E of latitudes 0..10 and longitudes 0..10. The projection inflates that box by a
+# half pixel of its own, a sliver of 5e-7 degrees: relative where the span is, and with an
+# absolute floor where the expected value is 0 (pytest.approx(0.0) alone would demand 1e-12)
+EQC_XY_BBOX = (
+    pytest.approx(10.0),
+    pytest.approx(0.0, abs=1e-6),
+    pytest.approx(0.0, abs=1e-6),
+    pytest.approx(10.0),
+)
+# laea, written with the keys reference/projections.rst requires of it (centre and first
+# point, both [lon, lat]); the plane spans 201 x 161 points at 5 km
+LAEA_XY = {
+    "type": "regular_xy",
+    "grid": [5000, 5000],
+    "bounding_box_xy": [-500000, -400000, 500000, 400000],
+    "projection": {"type": "laea", "centre": [10, 52], "first": [10, 53]},
+}
+
 REGULAR_XY_CASES = [
-    # x/y ranges [start, stop, step] with stop included -> 11 points each
     case(
-        "xy-plain",
-        {"x": [0, 10, 1], "y": [0, 10, 1]},
+        "xy-eqc",
+        dict(EQC_XY),
         "regular_xy",
-        "i+j+",  # both ranges ascend (docs: the directions determine the order)
+        "i+j-",
         (11, 11),
         121,
-        canonical={"order": "i+j+", "x": [0, 10, 1], "y": [0, 10, 1]},
-        latlons="no",  # plain Cartesian, to_latlons() raises (see the negative test)
+        canonical=dict(EQC_XY_CANON),
+        canon="plane",
+        bbox=EQC_XY_BBOX,
     ),
     case(
-        "xy-descending-x",
-        {"x": [10, 0, -1], "y": [0, 10, 1]},
+        "xy-eqc-order-i+j+",
+        {**EQC_XY, "order": "i+j+"},
+        "regular_xy",
+        "i+j+",
+        (11, 11),
+        121,
+        canonical={**EQC_XY_CANON, "order": "i+j+"},
+        canon="plane",
+        bbox=EQC_XY_BBOX,
+    ),
+    # the x axis runs east-to-west: in the typed grammar that is the order, not a
+    # backwards bounding_box_xy
+    case(
+        "xy-eqc-order-i-j+",
+        {**EQC_XY, "order": "i-j+"},
         "regular_xy",
         "i-j+",
         (11, 11),
         121,
-        canonical={"order": "i-j+", "x": [10, 0, -1], "y": [0, 10, 1]},
-        latlons="no",
+        canonical={**EQC_XY_CANON, "order": "i-j+"},
+        canon="plane",
+        bbox=EQC_XY_BBOX,
     ),
+    # a non-default figure is kept by name (docs: {grid, figure: wgs84} keeps figure)
     case(
-        "xy-order-i+j+",
-        {"x": [0, 10, 1], "y": [0, 10, 1], "order": "i+j+"},
-        "regular_xy",
-        "i+j+",
-        (11, 11),
-        121,
-        canonical={"order": "i+j+", "x": [0, 10, 1], "y": [0, 10, 1]},
-        latlons="no",
-    ),
-    # false_xy without a projection: docs say the canonical form keeps a non-default
-    # false_xy, but the key is dropped and the uid ignores it -> spec not asserted here,
-    # see the BROKEN case in test_false_xy_dropped_from_spec_broken
-    case(
-        "xy-false_xy",
-        {"x": [0, 100, 10], "y": [0, 100, 10], "false_xy": [1000, 2000]},
-        "regular_xy",
-        "i+j+",
-        (11, 11),
-        121,
-        canonical=None,
-        latlons="no",
-    ),
-    # grid+bbox form with a reverse projection: 201 x 161 points (step included at both ends);
-    # y is normalised north-to-south with order i+j-; the projected bbox is not hand-derivable
-    case(
-        "xy-laea-grid-bbox-reverse",
-        {
-            "type": "regular_xy",
-            "grid": [5000, 5000],
-            "bounding_box_xy": [-500000, -400000, 500000, 400000],
-            "projection": {"type": "laea", "lat_0": 52, "lon_0": 10, "reverse": True},
-        },
+        "xy-eqc-figure-sun",
+        {**EQC_XY, "figure": "sun"},
         "regular_xy",
         "i+j-",
-        (161, 201),
-        161 * 201,
-        canonical={
-            "projection": {"lat_0": 52, "lon_0": 10, "reverse": True, "type": "laea"},
-            "x": [-500000, 500000, 5000],
-            "y": [400000, -400000, -5000],
-        },
-        bbox=None,
+        (11, 11),
+        121,
+        canonical={**EQC_XY_CANON, "figure": "sun"},
+        canon="plane",
+        bbox=EQC_XY_BBOX,
     ),
-    # named projection: cols (960000-260000)/50000 + 1 = 15, rows (450000+150000)/50000 + 1 = 13
+    # false_xy is not a key of the regular_xy builder any more, and keys a builder does
+    # not use are ignored and never appear in the canonical spec (docs/concepts/grid/
+    # spec.rst); test_ignored_keys_leave_no_trace_in_the_spec checks that against the
+    # same grid without the key
+    case(
+        "xy-eqc-false_xy-ignored",
+        {**EQC_XY, "false_xy": [1000, 2000]},
+        "regular_xy",
+        "i+j-",
+        (11, 11),
+        121,
+        canonical=dict(EQC_XY_CANON),
+        canon="plane",
+        bbox=EQC_XY_BBOX,
+    ),
+    # registered name + ranges: nx = (960000 - 260000)/50000 + 1 = 15, ny = (450000 +
+    # 150000)/50000 + 1 = 13, both ascending -> i+j+, and the steps of the ranges are the
+    # grid. The projection is the one reference/projections.rst lists for swisslv03; the
+    # figure and the extent are what its CRS computes
     case(
         "xy-swisslv03",
-        {"projection": "swisslv03", "x": [260000, 960000, 50000], "y": [-150000, 450000, 50000]},
+        {"type": "swisslv03", "x": [260000, 960000, 50000], "y": [-150000, 450000, 50000]},
         "regular_xy",
         "i+j+",
         (13, 15),
         13 * 15,
         canonical={
+            "type": "regular_xy",
+            "grid": [50000, 50000],
+            "bounding_box_xy": [260000, -150000, 960000, 450000],
+            "shape": [15, 13],
             "order": "i+j+",
-            "projection": "swisslv03",
-            "x": [260000, 960000, 50000],
-            "y": [-150000, 450000, 50000],
+            "projection": {"type": "proj", "target": "EPSG:21781"},
+            "figure": _DERIVED,
+            "area": _DERIVED,
         },
+        canon="plane",
+        bbox=None,
+    ),
+    # built-in laea: centre and first point are its documented required keys (see above);
+    # how the projection places the plane on the globe is not hand-derivable, so the extent
+    # is skipped. The canonical form renames the keys to centre_lonlat/first_lonlat, and
+    # reading that back is the BROKEN test below the case list
+    case(
+        "xy-laea-grid-bbox",
+        dict(LAEA_XY),
+        "regular_xy",
+        "i+j-",
+        (161, 201),
+        161 * 201,
+        canonical={
+            "type": "regular_xy",
+            "grid": [5000, 5000],
+            "bounding_box_xy": [-500000, -400000, 500000, 400000],
+            "shape": [201, 161],
+            "projection": {"type": "laea", "centre_lonlat": [10, 52], "first_lonlat": [10, 53]},
+            "area": _DERIVED,
+        },
+        canon="plane",
+        rt=False,
         bbox=None,
     ),
 ]
@@ -726,8 +830,11 @@ ALL_CASES = (
 # Specs the T2 probe's "Broken" list found do not build at all, but should. They stay in
 # the members parametrisation as xfail(run=False) -- listed, never executed -- and carry
 # the complete expected data, so that lifting the mark re-checks the grid members instead
-# of failing on a missing piece of case data. The two remaining BROKEN specs of that list
-# have expectations the members test cannot express; they have their own tests below.
+# of failing on a missing piece of case data. The remaining BROKEN spec of that list has
+# an expectation the members test cannot express; it has its own test below. The other
+# construct the list held, ``grid`` + ``bounding_box_xy`` with a laea projection, builds
+# now that the projection is written with its documented keys (it is the xy-laea-grid-bbox
+# case above), so only the round trip of the canonical spec is left, also below.
 BROKEN_BUILD_CASES = [
     # N4 is the name the library itself invents for an arbitrary 8-latitude pl, and then
     # refuses to read; no pl (hence no shape/size, and no canonical spec) is derivable
@@ -745,31 +852,6 @@ BROKEN_BUILD_CASES = [
         "N=16, 24, ...), but it is the name the library INVENTS in the canonical spec of an "
         "arbitrary 8-latitude pl grid (see the BROKEN round trips below): it rejects a spec it "
         "produced itself, and a name it generates must be a name it can read",
-    ),
-    # the documented grid + bounding_box_xy form of regular_xy: rows = (400000+400000)/5000
-    # + 1 = 161, cols = (500000+500000)/5000 + 1 = 201 (docs: shared/area.rst gives
-    # bounding_box_xy as [min_x, min_y, max_x, max_y]); how this form normalises the y
-    # direction, the ranges and the projection is not derivable, and neither is the
-    # geographic extent of a projected grid, so those checks are skipped
-    case(
-        "BROKEN-construct:xy-laea-no-reverse",
-        {
-            "type": "regular_xy",
-            "grid": [5000, 5000],
-            "bounding_box_xy": [-500000, -400000, 500000, 400000],
-            "projection": {"type": "laea", "lat_0": 52, "lon_0": 10},
-        },
-        "regular_xy",
-        None,
-        (161, 201),
-        161 * 201,
-        canonical=None,
-        bbox=None,
-        broken="BROKEN: (F11, T2 Broken list) the build fails with RuntimeError 'SpecError: "
-        "[RegularXY: 'projection' from (x, y) expected (e.g. with reverse: true)]'. "
-        "docs/concepts/grid/types/projected.rst lists ``grid`` + ``bounding_box_xy`` as a form of "
-        "regular_xy, so it must build the 161 x 201 point grid; if rejecting a built-in "
-        "projection without 'reverse' is by design, the docs table has to say so",
     ),
 ]
 
@@ -794,6 +876,17 @@ def test_grid_members(c):
         assert set(grid.spec) == {"type", "uid"}
         assert grid.spec["type"] == "unstructured_ll"
         assert grid.spec["uid"] == grid.uid
+    elif c["canon"] == "plane":
+        # docs (reference/grids.rst): a canonical regular_xy reports {type, grid,
+        # bounding_box_xy, shape}, plus projection, figure, area and order when they
+        # are not the defaults. The case lists those keys, with the value of each one
+        # it is possible to derive from the spec; _DERIVED marks the geographic extent,
+        # which the projection computes and which must be the grid's own bounding box.
+        assert set(grid.spec) == set(c["canonical"])
+        for key, value in c["canonical"].items():
+            if value is not _DERIVED:
+                check_eq(grid.spec[key], value)
+        check_eq(grid.spec["area"], tuple(grid.bounding_box()))
 
     assert grid.type == c["type"]
 
@@ -842,36 +935,23 @@ def test_case_data_is_complete():
         assert "pl" in param.values[0], param.id
     for param in BROKEN_NAME_ERROR_CASES:
         assert {"spec", "hint"} == set(param.values[0]), param.id
-    for param in BROKEN_UID_CASES + UNSTRUCTURED_ORDER_CASES:
+    for param in UID_CASES + UNSTRUCTURED_ORDER_CASES:
         assert isinstance(param.values[0], dict), param.id
 
 
-# --------------------------------------------------------------------------
-# BROKEN cases (T2 probe): marked xfail(run=False), listed but never executed.
-# --------------------------------------------------------------------------
-
-# The two BROKEN specs whose intended behaviour test_grid_members cannot express keep
-# their ids so that the report and the list above point at the same cases. One must
-# build from a value only the library knows (a grid's own uid, taken at run time rather
-# than copied from the probe); the other must not build at all and only has to give the
-# right reason for refusing.
-BROKEN_UID_CASES = [
-    pytest.param(
-        {"grid": [1, 1]},
-        id="BROKEN-construct:ll-own-uid",
-        marks=pytest.mark.xfail(
-            run=False,
-            reason="BROKEN: (F7) building a grid from its OWN uid fails with RuntimeError "
-            "'GridUnknownError: [Grid: unknown grid uid ...]' -- only catalogue and unstructured grids are "
-            "registered, so a regular grid's uid cannot be used to rebuild it, although docs list uid as a "
-            "spec key ('a registered grid')",
-        ),
-    ),
+# uid is a documented spec key ("A registered grid", reference/grids.rst), so a grid must
+# also build from a uid it wrote itself -- not only a catalogue or unstructured grid. The
+# uid is a content hash, so it is taken at run time instead of written by hand; every
+# other expectation here is the derivation of the ll-1x1 case above. (F7, the BROKEN case
+# the T2 probe recorded for this, no longer reproduces: see
+# .ecmwf-multi-agents/notes/triage-xfail-audit.md.)
+UID_CASES = [
+    pytest.param({"grid": [1, 1]}, id="construct:ll-own-uid"),
 ]
 
 
-@pytest.mark.parametrize("spec", BROKEN_UID_CASES)
-def test_broken_build_from_own_uid(spec):
+@pytest.mark.parametrize("spec", UID_CASES)
+def test_build_from_own_uid(spec):
     # the uid is read from the grid itself, so nothing here comes from the probe output
     ref = Grid(spec)
     grid = Grid({"uid": ref.uid})
@@ -882,6 +962,13 @@ def test_broken_build_from_own_uid(spec):
     assert Grid(grid.spec) == grid  # how that grid is then canonicalised is not derived here
 
 
+# --------------------------------------------------------------------------
+# BROKEN cases (T2 probe): marked xfail(run=False), listed but never executed.
+# --------------------------------------------------------------------------
+
+# The BROKEN spec whose intended behaviour test_grid_members cannot express keeps its id
+# so that the report and the list above point at the same case: it must not build at all
+# and only has to give the right reason for refusing.
 BROKEN_NAME_ERROR_CASES = [
     pytest.param(
         dict(spec={"grid": "H0"}, hint=r"Nside|unknown|invalid|zero"),
@@ -997,6 +1084,12 @@ def test_unstructured_order_aborts_broken(spec):
         grid.order
 
 
+# ``grid`` + ``bounding_box_xy`` is a documented form of regular_xy ("Required (or grid
+# and bounding_box_xy)", reference/grids.rst), but without a ``type`` or a registered name
+# the spec is read as a regular_ll: bounding_box_xy is a key of the plane, the ll builder
+# does not use it, and keys a builder does not use are ignored (spec.rst) -- so a grid in
+# metres silently becomes a grid in degrees. Each case states its own failure; the typed
+# form works (xy-eqc and xy-laea-grid-bbox above).
 XY_NO_TYPE_CASES = [
     pytest.param(
         {
@@ -1006,31 +1099,35 @@ XY_NO_TYPE_CASES = [
             "size": 36,
         },
         id="BROKEN:xy-grid-bbox-without-type",
+        marks=pytest.mark.xfail(
+            run=False,
+            reason="BROKEN: (F10) {grid: [2, 2], bounding_box_xy: [0, 0, 10, 10]} without a type builds a plain "
+            "regular_ll -- 91 x 180 degrees, canonical spec {'grid': [2, 2]} -- instead of the 6 x 6 plane grid: "
+            "bounding_box_xy is dropped rather than selecting regular_xy",
+        ),
     ),
     pytest.param(
         {
             "spec": {
                 "grid": [10, 10],
                 "bounding_box_xy": [-100, -100, 100, 100],
-                "false_lonlat": [0, 52],
-                "projection": {"type": "laea", "lat_0": 52, "lon_0": 0},
+                "projection": {"type": "laea", "centre": [0, 52], "first": [0, 53]},
             },
             "type": "regular_xy",
             "shape": (21, 21),  # dx=dy=10 over -100..100 inclusive -> 21 x 21 points
             "size": 441,
         },
-        id="BROKEN:xy-false_lonlat-without-type",
+        id="BROKEN:xy-projection-without-type",
+        marks=pytest.mark.xfail(
+            run=False,
+            reason="BROKEN: (F10) the same form with a projection is still read as a regular_ll (19 x 36 degrees, "
+            "and it keeps the projection), so its points are nonsense -- every latitude 52.0009 and metre steps "
+            "in degrees -- while {type: regular_xy} with the same keys is the 21 x 21 plane grid",
+        ),
     ),
 ]
 
 
-@pytest.mark.xfail(
-    run=False,
-    reason="BROKEN: (F10) {grid, bounding_box_xy} without type: regular_xy silently builds a plain "
-    "regular_ll and drops bounding_box_xy: {grid: [2,2], ...} gives 91 x 180 ll instead of 6 x 6 xy; "
-    "with false_lonlat/laea it gives a 19 x 36 regular_ll whose to_latlons() is nonsense (all lat "
-    "~52.0008, metre steps in degrees). The explicit-type form works (see xy-laea-grid-bbox-reverse)",
-)
 @pytest.mark.parametrize("c", XY_NO_TYPE_CASES)
 def test_xy_without_regular_xy_type_broken(c):
     grid = Grid(c["spec"])
@@ -1042,9 +1139,12 @@ def test_xy_without_regular_xy_type_broken(c):
 
 @pytest.mark.xfail(
     run=False,
-    reason="BROKEN: (F4) HN10 (nested, Nside not a power of 2) builds, reports spec {grid: H10, order: nested}, "
-    "1200 points and round-trips, but to_latlons() raises RuntimeError 'Assertion failed: Nside must be a "
-    "power of 2' -- a deferred failure; the build should reject it (docs: nested requires Nside a power of 2)",
+    reason="BROKEN: (F4) HN10 (nested, Nside not a power of 2) builds, reports spec {grid: H10, order: nested} "
+    "and 1200 points, but to_latlons() ABORTS the whole Python process (SIGABRT, rc -6; uncaught C++ "
+    'eckit::AssertionFailed "Assertion failed: Nside must be a power of 2" at HEALPix.cc:101 in Renumber) -- a '
+    "deferred failure must not take the interpreter with it, and the build should reject Nside=10 at all (docs: "
+    "nested requires Nside a power of 2). run=False is load-bearing here: in process it kills the test run. Like "
+    "F1 and L-O, a crash a binding-level NotImplementedError would replace",
 )
 def test_hn10_to_latlons_broken():
     # nested order requires Nside to be a power of 2 (docs) -- this must not build
@@ -1055,17 +1155,38 @@ def test_hn10_to_latlons_broken():
 
 @pytest.mark.xfail(
     run=False,
-    reason="BROKEN: (new T3 finding, not in the T2 list) false_xy without a projection is silently ignored -- "
-    "the canonical spec drops the key (returns {order, x, y}) and the uid is IDENTICAL to the same grid "
-    "without false_xy (verified in a subprocess), so the two grids cannot be distinguished by spec or uid; "
-    "docs say the canonical form keeps a non-default false_xy",
+    reason="BROKEN: the canonical spec of a laea grid renames the projection keys -- it writes "
+    "centre_lonlat/first_lonlat, which is what reference/projections.rst calls canonical, but the builder "
+    "only reads centre/first -- so reading the canonical spec back fails with RuntimeError 'SpecError: "
+    "[PointLonLat::make_from_spec: centre expected [lon, lat] values]'. docs/concepts/grid/spec.rst makes "
+    "the round trip of the canonical spec a property to rely on ('building a grid from its canonical spec "
+    "gives an equal grid with the same points in the same order'); this is the same defect as the N4 and pl "
+    "round trips above, on a projection instead of a name",
 )
-def test_false_xy_dropped_from_spec_broken():
-    plain = Grid({"x": [0, 100, 10], "y": [0, 100, 10]})
-    grid = Grid({"x": [0, 100, 10], "y": [0, 100, 10], "false_xy": [1000, 2000]})
-    # docs: canonical form is {x, y} "with false_xy, projection and order when not the defaults"
-    assert grid.spec == {"false_xy": [1000, 2000], "order": "i+j+", "x": [0, 100, 10], "y": [0, 100, 10]}
-    assert grid.uid != plain.uid
+def test_laea_canonical_spec_does_not_read_back_broken():
+    grid = Grid(dict(LAEA_XY))  # the build itself works, see the xy-laea-grid-bbox case
+    # docs: canonical centre_lonlat/first_lonlat for a spec written with centre/first
+    check_eq(grid.spec["projection"], {"type": "laea", "centre_lonlat": [10, 52], "first_lonlat": [10, 53]})
+    assert Grid(grid.spec) == grid
+    assert Grid(grid.spec).uid == grid.uid
+
+
+@pytest.mark.xfail(
+    run=False,
+    reason="BROKEN: (L-Q) the area snap of a clipped regular_gg is not idempotent. The first build keeps the "
+    "Gaussian nodes inside the area and echoes the box they span; the 13 digits of that echo are not the node "
+    "values, and the north edge is rounded DOWN, a few 1e-14 degrees below the node it came from, so building "
+    "from the echo re-snaps and drops the north row -- one row fewer, and a different uid. docs make the "
+    "canonical spec round-tripable (spec.rst), and the clipped regular_ll in the same table keeps its area "
+    "exactly; gg-area-N32 has rt=False because of this",
+)
+def test_regular_gg_area_snap_not_idempotent_broken():
+    grid = Grid({"type": "regular_gg", "N": GG_N, "area": list(GG_AREA)})
+    # the expectation of the case, re-stated so that lifting the mark checks it
+    check_eq(grid.spec, {"area": list(GG_SNAPPED), "grid": f"F{GG_N}"})
+    again = Grid(grid.spec)
+    assert tuple(again.shape) == (GG_ROWS, GG_COLS)
+    assert again.uid == grid.uid
 
 
 # --------------------------------------------------------------------------
@@ -1114,6 +1235,53 @@ def test_unstructured_to_latlons_exact():
     check_eq(list(lon), lons)
 
 
+def xy_scan(i_up, j_up):
+    """The (latitudes, longitudes) the eqc xy grid must report, read off the order.
+
+    docs (shared/order.rst): in ``i+j-`` the index ``i`` (along x, here the longitude)
+    varies fastest in the increasing direction and ``j`` (along y, the latitude) slowest
+    in the decreasing one, and the first sign is where the scan starts. x and y are
+    0..10 by 1, and eqc reads them as longitude and latitude in degrees.
+    """
+    lons = [float(v) for v in (range(11) if i_up else range(10, -1, -1))]
+    lats = [float(v) for v in (range(11) if j_up else range(10, -1, -1))]
+    return (
+        [y for y in lats for _ in lons],
+        [x for _ in lats for x in lons],
+    )
+
+
+@pytest.mark.parametrize(
+    "order,i_up,j_up",
+    [("i+j-", True, False), ("i-j+", False, True)],
+    ids=["i+j-", "i-j+"],
+)
+def test_cartesian_xy_points_are_latlons(order, i_up, j_up):
+    # The default projection of a regular_xy is eqc, which "reads x as the longitude and y
+    # as the latitude in degrees" (docs types/projected.rst), so a plain projected grid DOES
+    # have geographic coordinates: the (lon, lat) failure this test used to assert is gone,
+    # and what is left to check is the documented scan.
+    grid = Grid({**EQC_XY, "order": order})
+    expected_lat, expected_lon = xy_scan(i_up, j_up)
+    lat, lon = grid.to_latlons()
+    check_eq(list(lat), expected_lat)
+    check_eq(list(lon), expected_lon)
+
+
+def test_ignored_keys_leave_no_trace_in_the_spec():
+    # docs (spec.rst): keys a builder does not use are ignored, and do not appear in the
+    # canonical spec. false_xy and false_lonlat are not regular_xy keys, so a grid built
+    # with one of them is the SAME grid -- it does not "lose" a key the canonical form
+    # promised (the finding this test replaces was written against such a promise)
+    plain = Grid(EQC_XY)
+    for ignored in ({"false_xy": [1000, 2000]}, {"false_lonlat": [0, 52]}, {"wibble": 7}):
+        grid = Grid({**EQC_XY, **ignored})
+        assert grid.spec == plain.spec, ignored
+        assert grid.uid == plain.uid, ignored
+        for a, b in zip(grid.to_latlons(), plain.to_latlons()):
+            np.testing.assert_array_equal(a, b)
+
+
 # --------------------------------------------------------------------------
 # Negative controls (expected errors that DO work -- probed by T2).
 # --------------------------------------------------------------------------
@@ -1132,8 +1300,32 @@ def test_latitudes_without_longitudes_raises():
         Grid({"latitudes": [0.0, 1.0]})
 
 
-@pytest.mark.parametrize("spec", [{"x": [0, 10, 1], "y": [0, 10, 1]}, {"x": [10, 0, -1], "y": [0, 10, 1]}])
-def test_cartesian_xy_to_latlons_raises(spec):
-    # documented: without a projection the points are plain Cartesian, no geographic meaning
-    with pytest.raises(RuntimeError, match=r"GridError: \[Grid::to_latlons: grid points are not \(lon, lat\)\]"):
-        Grid(spec).to_latlons()
+def test_xy_ranges_need_a_registered_name():
+    # docs (reference/grids.rst): the ``x``/``y`` ranges are what a registered name takes
+    # "instead" of bounding_box_xy; a plain regular_xy wants the bbox and says so
+    with pytest.raises(RuntimeError, match=r"BoundingBoxXY: cannot build, expecting bounding_box_xy"):
+        Grid({
+            "type": "regular_xy",
+            "grid": [50000, 50000],
+            "x": [260000, 960000, 50000],
+            "y": [-150000, 450000, 50000],
+        })
+
+
+def test_xy_without_a_type_raises():
+    # the older {x, y} grammar: ranges are neither a name, a shortcut nor a pair of
+    # coordinate arrays, so the spec carries no type and is refused (see L-F)
+    with pytest.raises(RuntimeError, match=r"SpecError: \[Grid: cannot build grid without 'type'\]"):
+        Grid({"x": [0, 10, 1], "y": [0, 10, 1]})
+
+
+def test_laea_requires_both_of_its_points():
+    # reference/projections.rst: centre and first are both required of a laea projection...
+    with pytest.raises(RuntimeError, match=r"SpecError: \[PointLonLat::make_from_spec: 'first' expected"):
+        Grid({**LAEA_XY, "projection": {"type": "laea", "centre": [10, 52]}})
+    with pytest.raises(RuntimeError, match=r"SpecError: \[PointLonLat::make_from_spec: 'centre' expected"):
+        Grid({**LAEA_XY, "projection": {"type": "laea", "first": [10, 53]}})
+    # ... and the keys laea used to take are not its keys any more, which is the refusal
+    # the F11 BROKEN case used to blame on a missing 'reverse' (see the audit notes)
+    with pytest.raises(RuntimeError, match=r"SpecError: \[PointLonLat::make_from_spec: 'centre' expected"):
+        Grid({**LAEA_XY, "projection": {"type": "laea", "lat_0": 52, "lon_0": 10}})

@@ -9,13 +9,12 @@ A grid is made of points in a given order (determined by its type), on a surface
 
     grid spec
     ├── type                     the grid type, often implied
-    ├── type-specific keys       grid, pl, Nside, x, y, …
+    ├── type-specific keys       grid, pl, Nside, bounding_box_xy, …
     ├── order                    the numbering of the points
     ├── area                     a bounding box
     ├── projection               a projection spec
     │   ├── type                 the projection type
     │   ├── type-specific keys   lat_0, lat_1, south_pole, source, …
-    │   ├── reverse
     │   └── figure               a figure spec
     └── figure                   shorthand, when the projection is the default
 

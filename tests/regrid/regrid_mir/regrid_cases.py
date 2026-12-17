@@ -170,8 +170,8 @@ REGULAR_LL_SOURCES = (
     _source("ll-reference", {"grid": [1, 1], "reference": [0.5, 0.5]}, (180, 360)),
     # scan orders: "+" and "-" of the order name are "p" and "m" in the ids (file system safe)
     _source("ll-order-ipp", {"grid": [1, 1], "order": "i+j+"}, (181, 360)),
-    _source("ll-order-mmm", {"grid": [1, 1], "order": "i-j-"}, (181, 360)),
-    _source("ll-order-mpp", {"grid": [1, 1], "order": "i-j+"}, (181, 360)),
+    _source("ll-order-mmm", {"grid": [1, 1], "order": "i-j-"}, (181, 362)),
+    _source("ll-order-mpp", {"grid": [1, 1], "order": "i-j+"}, (181, 362)),
     _source("ll-rotation", {"grid": [1, 1], "rotation": [40, -30]}, (181, 360)),
     _source("ll-rotated_ll-alias", {"type": "rotated_ll", "grid": [1, 1], "rotation": [30, 90]}, (181, 360)),
     _source(
@@ -186,19 +186,10 @@ REGULAR_LL_SOURCES = (
         region=REGIONAL,
     ),
     _source("ll-figure-sun", {"grid": [2, 2], "figure": "sun"}, (91, 180)),
-    # XY_NO_TYPE_CASES of test_grid_types.py (finding F10): these regular_xy specs silently
-    # build a regular_ll. {"grid": [2, 2], "bounding_box_xy": ...} is then the grid of ll-2x2
-    # (same uid, checked), so it is not listed again; the laea one is a grid of its own.
-    _source(
-        "xy-no-type-laea",
-        {
-            "grid": [10, 10],
-            "bounding_box_xy": [-100, -100, 100, 100],
-            "false_lonlat": [0, 52],
-            "projection": {"type": "laea", "lat_0": 52, "lon_0": 0},
-        },
-        (19, 36),
-    ),
+    # the XY_NO_TYPE_CASES of test_grid_types.py are not regular_ll sources: finding F10 is about
+    # the type-less spelling, whose intended plane grids are regular_xy sources of the section
+    # below ({"grid": [2, 2], "bounding_box_xy": ...} silently builds the grid of ll-2x2 above,
+    # same uid, so it adds nothing here).
 )
 
 # test_grid_types.py ARAKAWA_C_CASES. ac-T-n90 is the grid of ll-reference above.
@@ -281,19 +272,51 @@ HEALPIX_SOURCES = (
 # xy-plain (same uid) and the plain {"x": [0, 100, 10], "y": [0, 100, 10]} of the false_xy
 # BROKEN test is xy-false_xy: a dropped false_xy does not change the grid (a T3 finding).
 # Only grids WITHOUT a projection are out: their points are Cartesian, not (lon, lat).
+# EVERY spec here is spelled in the typed regular_xy grammar. eckit 2.5.1 hard-rejects the
+# retired spellings the first triage carried as "L-E"/"L-F" marks: the type-less x/y lists
+# ("Grid: cannot build grid without 'type'") and the lat_0/lon_0 projection ("'centre' expected
+# [lon, lat] values"). The typed grammar spells a descending x axis as the order "i-j+" (the
+# negative step of xy-descending-x, as the types test does), and the (x, y) to (lon, lat)
+# direction the retired "reverse" key chose is what a typed laea spec does by default -- the
+# xy-laea-grid-bbox of the types test is the grid the -reverse spelling described. The id
+# xy-no-type-laea names the 21 x 21 plane grid the type-less F10 case intends, typed.
 REGULAR_XY_SOURCES = (
-    _source("xy-plain", {"x": [0, 10, 1], "y": [0, 10, 1]}, (11, 11), reason=NO_LATLONS),
-    _source("xy-descending-x", {"x": [10, 0, -1], "y": [0, 10, 1]}, (11, 11), reason=NO_LATLONS),
     _source(
-        "xy-false_xy", {"x": [0, 100, 10], "y": [0, 100, 10], "false_xy": [1000, 2000]}, (11, 11), reason=NO_LATLONS
+        "xy-plain",
+        {"type": "regular_xy", "grid": [1, 1], "bounding_box_xy": [0, 0, 10, 10]},
+        (11, 11),
+        reason=NO_LATLONS,
     ),
     _source(
-        "xy-laea-grid-bbox-reverse",
+        "xy-descending-x",
+        {"type": "regular_xy", "grid": [1, 1], "bounding_box_xy": [0, 0, 10, 10], "order": "i-j+"},
+        (11, 11),
+        reason=NO_LATLONS,
+    ),
+    _source(
+        "xy-false_xy",
+        {"type": "regular_xy", "grid": [10, 10], "bounding_box_xy": [0, 0, 100, 100], "false_xy": [1000, 2000]},
+        (11, 11),
+        reason=NO_LATLONS,
+    ),
+    _source(
+        "xy-no-type-laea",
+        {
+            "type": "regular_xy",
+            "grid": [10, 10],
+            "bounding_box_xy": [-100, -100, 100, 100],
+            "projection": {"type": "laea", "centre": [0, 52], "first": [0, 53]},
+        },
+        (21, 21),
+        region=REGIONAL,
+    ),
+    _source(
+        "xy-laea-grid-bbox",
         {
             "type": "regular_xy",
             "grid": [5000, 5000],
             "bounding_box_xy": [-500000, -400000, 500000, 400000],
-            "projection": {"type": "laea", "lat_0": 52, "lon_0": 10, "reverse": True},
+            "projection": {"type": "laea", "centre": [10, 52], "first": [10, 53]},
         },
         (161, 201),
         region=REGIONAL,
@@ -302,7 +325,7 @@ REGULAR_XY_SOURCES = (
     # swisslv03 below is the same area at 1 km: a different, finer grid
     _source(
         "xy-swisslv03",
-        {"projection": "swisslv03", "x": [260000, 960000, 50000], "y": [-150000, 450000, 50000]},
+        {"type": "swisslv03", "x": [260000, 960000, 50000], "y": [-150000, 450000, 50000]},
         (13, 15),
         region=REGIONAL,
     ),
@@ -485,6 +508,49 @@ SELECTION = {
 # Source id -> why it is not a source of the matrix, derived from the table.
 NOT_COVERED = {s.id: s.reason for s in SOURCES if not s.covered}
 
+# Source id -> the KNOWN_UPSTREAM_BUGS id of the bug which takes that source's matrix pairs
+# down (see regrid_common.KNOWN_UPSTREAM_BUGS). A covered source named here has every pair of
+# the nearest-neighbour matrix marked xfail(raises=RuntimeError, strict=True) by
+# test_regrid_numpy_grids.py; the test runs the regridding through regrid_common.
+# expect_upstream_bug BEFORE loading the reference npz, so the pair dies on the bug's recorded
+# error even where the probe never generated a file (the three Swiss pairs onto ll-10x10).
+# The mapping is standard-library-only on purpose; the tests assert every id here is a key of
+# KNOWN_UPSTREAM_BUGS.
+SOURCE_BUG: dict[str, str] = {
+    # G4: mir's GridSpecParametrisation refuses any spec carrying a projection/rotation
+    "ll-rotation": "G4",
+    "ll-rotated_ll-alias": "G4",
+    "ll-rotated-area": "G4",
+    "ac-rotation-n90": "G4",
+    "gg-rotated-N16": "G4",
+    "O32-rotated": "G4",
+    # L-J: mir asserts on the wrap column eckit keeps for a reversed longitude scan
+    "ll-order-mmm": "L-J",
+    "ll-order-mpp": "L-J",
+    # L-I: mir has no regular_xy branch; the named Swiss grids and the typed plane grids echo a
+    # regular_xy spec at the backend, whichever grammar their centre spells it in
+    "swisslv03": "L-I",
+    "swisslv95": "L-I",
+    "xy-no-type-laea": "L-I",
+    "xy-laea-grid-bbox": "L-I",
+    "xy-swisslv03": "L-I",
+    # G3-in: eckit and mir count an O32-with-area differently; RawInput asserts
+    "O32-area": "G3-in",
+    # G6: the bundled eckit has no grid builder for these catalogue names anymore
+    "LAEA-EFAS-5km": "G6",
+    "SMUFF-OPERA-2km": "G6",
+}
+
+# Source ids whose SPEC eckit 2.5.1 refuses to build at all (the dropped catalogue builders of
+# G6 -- the retired grammars of the former L-E/L-F entries all have typed spellings now and are
+# NOT here). check_table expects these to RAISE and the rest to build; a grid which stops being
+# buildable without being listed here is a problem, and one which becomes buildable again is a
+# problem too -- the mark's bug may be fixed.
+UNBUILDABLE: frozenset[str] = frozenset({
+    "LAEA-EFAS-5km",
+    "SMUFF-OPERA-2km",
+})
+
 # ---------------------------------------------------------------------------
 # the findings per combination, filled in from the probe of the matrix
 # ---------------------------------------------------------------------------
@@ -493,21 +559,10 @@ NOT_COVERED = {s.id: s.reason for s in SOURCES if not s.covered}
 # produced at all: MIR raises, aborts the process or hangs. The tests turn these into
 # pytest.param(..., marks=pytest.mark.xfail(run=False, reason=...)), so they are listed and
 # never silently skipped. Every reason starts with "BROKEN: " and says what happens.
-# The 7 reasons are the verbatim MIR errors of the probe (_dev/probe/broken.json).
+# The 4 reasons are the verbatim MIR errors of the probe (_dev/probe/broken.json). The three
+# Swiss KNearestNeighbours pairs which used to be here now die on the L-I bug marks of
+# SOURCE_BUG instead: on the new stack every target of those sources fails, not just this one.
 BROKEN = {
-    # Finding F1 of .ecmwf-multi-agents/notes/regrid-matrix-probe.md: the three Swiss grids fail
-    # only against the global ll-10x10 target, whose 10 degree lattice misses their source box
-    # entirely; they succeed against O32 (clipped to 1-4 points), H8-ring (NaN-filled, see the
-    # note under CLIPPED) and ll-1x1-area (clipped).
-    ("nearest-neighbour", "swisslv03", "ll-10x10"): (
-        "BROKEN: RuntimeError: Serious bug: KNearestNeighbours: failed to interpolate"
-    ),
-    ("nearest-neighbour", "swisslv95", "ll-10x10"): (
-        "BROKEN: RuntimeError: Serious bug: KNearestNeighbours: failed to interpolate"
-    ),
-    ("nearest-neighbour", "xy-swisslv03", "ll-10x10"): (
-        "BROKEN: RuntimeError: Serious bug: KNearestNeighbours: failed to interpolate"
-    ),
     # Finding F2: grid-box-average needs grid boxes the unstructured meshes do not have. ORCA2_T
     # and pi_C are the only unstructured sources of its selection and both fail on both global
     # targets; the same sources are fine with nearest-neighbour and linear. Expect this for every
@@ -538,6 +593,26 @@ BROKEN = {
 # The last entry is not a clip in the "sub-area" sense: it keeps the target shape but carries the
 # source's rotation into the returned spec (finding F3); it lives here because its values are
 # valid and the odd spec should stay visible as a regression test, not as an xfail.
+#
+# Re-recorded on eckit 2.5.1.38 / mir 1.30.2.38 (2026-12-17): NOT ONE value below changed. 17
+# of the 35 pairs ran to their end and returned the gridspec and the values recorded here; the
+# other 18 never reach the gridspec assertion, so nothing about their clip could be observed,
+# let alone re-recorded. The 18, by the reason they die for (all of them upstream findings, or
+# source specs of SOURCES -- none is a value of this table):
+#   - ll-rotated-area x3 and O32-rotated x1: mir answers "RuntimeError: Not implemented" for a
+#     grid spec which carries a rotation (G4), however that rotation is spelled.
+#   - swisslv03 x2, swisslv95 x2, xy-laea-grid-bbox x3 and xy-swisslv03 x2: mir answers
+#     "GridSpecParametrisation: unsupported grid type: 'regular_xy'" (L-I) -- it reads no
+#     regular_xy spec on either side of a job, and a regular_xy spec is what eckit 2.5.1 echoes
+#     for the named Swiss grids and for every typed plane grid alike. The two xy entries were
+#     recorded from the retired spellings of those sources (the lat_0/lon_0 "reverse" grammar
+#     and the type-less x/y lists) and stay in the table UNREACHABLE: no marked pair can verify
+#     a clip while the backend refuses the grid, and the point sets the typed specs build must
+#     be re-checked against them once L-I is fixed.
+#   - O32-area x3: mir asserts "RawInput: values size equals iterator size" (G3): eckit and mir
+#     count the points of a reduced Gaussian grid with an area differently.
+#   - LAEA-EFAS-5km x2: the named catalogue grid no longer builds at all -- "Factory(grid) has no
+#     builder for lambert_azimuthal_equal_area" (G6/L-D), an upstream question, not a spelling.
 CLIPPED = {
     # 32 hand-verified clips (probe section 4): for each of these, keeping the target points whose
     # (lat, lon) lie inside the source Grid.bounding_box() reproduces the returned gridspec
@@ -591,11 +666,11 @@ CLIPPED = {
     ("nearest-neighbour", "swisslv03", "ll-1x1-area"): {"grid": [1, 1], "area": [49, 3, 44, 12]},
     ("nearest-neighbour", "swisslv95", "O32"): {"grid": "O32", "area": [46.0447266311017, 9, 46.0447266311017, 9]},
     ("nearest-neighbour", "swisslv95", "ll-1x1-area"): {"grid": [1, 1], "area": [48, 6, 46, 11]},
-    ("nearest-neighbour", "xy-laea-grid-bbox-reverse", "O32"): {
+    ("nearest-neighbour", "xy-laea-grid-bbox", "O32"): {
         "grid": "O32",
         "area": [54.4161995260862, 4.73684210526316, 48.8352409662506, 15.8823529411765],
     },
-    ("nearest-neighbour", "xy-laea-grid-bbox-reverse", "ll-1x1-area"): {"grid": [1, 1], "area": [55, 3, 49, 17]},
+    ("nearest-neighbour", "xy-laea-grid-bbox", "ll-1x1-area"): {"grid": [1, 1], "area": [55, 3, 49, 17]},
     ("nearest-neighbour", "xy-swisslv03", "O32"): {
         "grid": "O32",
         "area": [48.8352409662506, 4.5, 46.0447266311017, 9.47368421052632],
@@ -604,11 +679,11 @@ CLIPPED = {
     # Finding F4 (3 of the 32 above): a clip too small for the target resolution produces a
     # degenerate gridspec -- a spacing of 0 is not a legal regular-ll resolution (probable MIR
     # bug). The point counts are exactly the target points inside the source box (1x2 = 2 points
-    # for ICON-CH2 and ll-rotated-area, 1x1 = 1 point for xy-laea-grid-bbox-reverse) and the
-    # values are valid, so the odd spelling stays visible as a regression test.
+    # for ICON-CH2 and ll-rotated-area, 1x1 = 1 point for xy-laea-grid-bbox) and the values are
+    # valid, so the odd spelling stays visible as a regression test.
     ("nearest-neighbour", "ICON-CH2", "ll-10x10"): {"grid": [10, 0], "area": [50, 0, 50, 10]},
     ("nearest-neighbour", "ll-rotated-area", "ll-10x10"): {"grid": [10, 0], "area": [50, 0, 50, 10]},
-    ("nearest-neighbour", "xy-laea-grid-bbox-reverse", "ll-10x10"): {"grid": [0, 0], "area": [50, 10, 50, 10]},
+    ("nearest-neighbour", "xy-laea-grid-bbox", "ll-10x10"): {"grid": [0, 0], "area": [50, 10, 50, 10]},
     # Finding F6 (2 of the 34, the exceptions of the hand check): for a reduced-Gaussian target
     # the clip is not exactly target ∩ source box -- O32-area and gg-area-N32 onto O32 return
     # 274 and 267 points while only 250 and 243 O32 points lie inside the source boxes; the
@@ -640,7 +715,10 @@ CLIPPED = {
 # only consequence is that the nearest reference comparison in regrid_common must require the
 # NaN positions of result and reference to be identical and compare the finite values only.
 # The 12 sources: ICON-CH2, LAEA-EFAS-5km, O32-area, ac-area-n600, gg-area-N32, ll-area-0.1,
-# ll-area-string, ll-rotated-area, swisslv03, swisslv95, xy-laea-grid-bbox-reverse, xy-swisslv03.
+# ll-area-string, ll-rotated-area, swisslv03, swisslv95, xy-laea-grid-bbox, xy-swisslv03 --
+# the last two observed under their retired spellings. xy-no-type-laea joined the regional
+# sources with the typed grammar and has never run: if its L-I mark ever comes off, its
+# H8-ring pair will want looking at in this family too.
 
 _SOURCES_BY_ID = {s.id: s for s in SOURCES}
 _TARGETS_BY_ID = {t.id: t for t in TARGETS}
@@ -673,7 +751,8 @@ def check_table() -> list[str]:
     Run by hand or from a test, never at import: this is the only function here which touches
     ``earthkit.geo``. Builds ``Grid(spec)`` for EVERY source, covered or not, and for every
     target, and compares ``shape`` and ``size()`` with the table; a grid which does not build is
-    a problem. Only metadata is read, so even the grids above :data:`MAX_POINTS` are cheap here.
+    a problem, except one of :data:`UNBUILDABLE`, which must not build. Only metadata is read, so
+    even the grids above :data:`MAX_POINTS` are cheap here.
     The rest of the checks are pure table walking: unique ids,
     file-system-safe ids, a reason for every uncovered source and none for a covered one, and a
     selection of ids which exist and are covered. Never call ``to_latlons()`` or read
@@ -691,15 +770,26 @@ def check_table() -> list[str]:
         if grid.size() != size:
             problems.append(f"{id}: size() {grid.size()}, the table says {size}")
 
+    def expect_no_build(id, spec):
+        """A source of :data:`UNBUILDABLE`: eckit must REFUSE the spec, or the table is stale."""
+        try:
+            Grid(spec)
+        except Exception:
+            return  # the expected refusal; its text is asserted in test_regrid_numpy_grids.py
+        problems.append(f"{id}: builds, but the table lists it UNBUILDABLE")
+
     for source in SOURCES:
         if source.size != math.prod(source.shape):
             problems.append(f"{source.id}: size {source.size} is not the product of shape {source.shape}")
 
         if source.covered:
-            try:
-                check(source.id, source.spec, source.shape, source.size)
-            except Exception as error:  # every grid of the table must build: report, do not crash
-                problems.append(f"{source.id}: does not build: {error}")
+            if source.id in UNBUILDABLE:
+                expect_no_build(source.id, source.spec)
+            else:
+                try:
+                    check(source.id, source.spec, source.shape, source.size)
+                except Exception as error:  # every grid of the table must build: report, do not crash
+                    problems.append(f"{source.id}: does not build: {error}")
 
     for target in TARGETS:
         try:
@@ -715,6 +805,9 @@ def check_table() -> list[str]:
         # whatever reason the table gives for not covering it -- that is how a typo in a spec or
         # a grid a catalogue dropped stops being invisible.
         if source.covered:
+            continue
+        if source.id in UNBUILDABLE:
+            expect_no_build(source.id, source.spec)
             continue
         try:
             check(source.id, source.spec, source.shape, source.size)
@@ -748,6 +841,15 @@ def _check_table_itself() -> list[str]:
 
     if NOT_COVERED != {s.id: s.reason for s in SOURCES if not s.covered}:
         problems.append("NOT_COVERED does not match the uncovered entries of SOURCES")
+
+    for id in SOURCE_BUG:
+        if id not in _SOURCES_BY_ID:
+            problems.append(f"SOURCE_BUG names unknown source {id!r}")
+    for id in UNBUILDABLE:
+        if id not in _SOURCES_BY_ID:
+            problems.append(f"UNBUILDABLE names unknown source {id!r}")
+        elif id not in SOURCE_BUG:
+            problems.append(f"UNBUILDABLE source {id}: not in SOURCE_BUG")
 
     for interpolation, (source_ids, target_ids) in SELECTION.items():
         for id in source_ids:

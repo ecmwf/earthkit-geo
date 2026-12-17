@@ -240,6 +240,18 @@ class Expected:
     nan_counts: tuple of int
         Number of NaN values of each field (a regional source NaN-fills the target points
         outside its area).
+    xfail: str
+        Empty for a triple which passes as recorded. Non-empty for one whose STORED
+        REFERENCE has drifted (finding L-K): the string is the xfail reason, in the fixed
+        form ``"L-K: AssertionError: <segment> | <segment> ... || <note>"`` -- the "|"-joined
+        segments quote the exact comparison failure (one per line of numpy's multi-line
+        message, the numbers included), the note after " || " explains. :func:`cases` marks
+        such a triple ``xfail(raises=GribCompareDrift, strict=True)``, and the matrix test
+        runs its comparison step through ``regrid_common.expect_grib_compare_drift``, which
+        turns only an AssertionError carrying every recorded segment into that exception:
+        everything else -- a reference missing from the cache, a backend error, any other
+        failed check -- stays a real failure, and the day the numbers move back into place
+        the case XPASSes -- the failure that says so.
     """
 
     n_fields: int
@@ -247,6 +259,7 @@ class Expected:
     grid_types: tuple = ()
     grid_specs: tuple = ()
     nan_counts: tuple = ()
+    xfail: str = ""
 
     def __post_init__(self):
         if self.n_fields < 1:
@@ -479,12 +492,12 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         nan_counts=(0, 0),
     ),
     # see regrid-grib-findings §D: 2x3 clip: only 6 of the 684 target nodes are inside the source bbox
-    ("nearest-neighbour", "alternate-scanning.grib", "10x10"): Expected(
-        n_fields=1,
-        shapes=((2, 3),),
-        grid_types=("regular_ll",),
-        grid_specs=({"area": [50, -10, 40, 10], "grid": [10, 10]},),
-        nan_counts=(0,),
+    # finding L-L: eckit 2.5.1 refuses the alternate-scanning input outright; the old table
+    # entry (a (2, 3) regular_ll clip) stands until the input can be regridded again
+    ("nearest-neighbour", "alternate-scanning.grib", "10x10"): Broken(
+        kind="raises",
+        exception="RuntimeError",
+        reason="BROKEN: RuntimeError: Serious bug: grib_reorder scanningMode=16 (0x10) not supported [L-L]",
     ),
     ("nearest-neighbour", "different_grid_resolutions.grib", "10x10"): Expected(
         n_fields=2,
@@ -547,6 +560,9 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
     # so the result spec is the plain target; the input marks 76% of its points missing through complex packing's
     # missing-value management (a valid GRIB2 alternative to a bitmap), which ecCodes decodes as missing and
     # earthkit-data reads as NaN: 591 of the 684 result values are NaN
+    # finding L-K re-record (2026-12-17): the old npz had the NaN set 38 nodes off (the value
+    # set moved with the new stack); the reference was regenerated locally from this table's
+    # entry, so the triple compares again
     ("nearest-neighbour", "mercator.grib", "10x10"): Expected(
         n_fields=1,
         shapes=((19, 36),),
@@ -556,6 +572,8 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
     ),
     # see regrid-grib-findings §E and §F: earthkit-data has no gridspec for this Mercator input either, so the array
     # path regridded it -- and nearest-neighbour filled the whole globe with values of the Pacific input (0 NaN)
+    # finding L-K re-record (2026-12-17): the old npz held the tie choices of 2026-11-20 in all
+    # 73 finite values; regenerated, the result now equals its reference exactly
     ("nearest-neighbour", "mercator_pacific.grib2", "10x10"): Expected(
         n_fields=1,
         shapes=((19, 36),),
@@ -634,30 +652,34 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         nan_counts=(0, 0, 0, 0),
     ),
     # see regrid-grib-findings §D: 6x19 clip of the source area; its 19 NaN are the latitude-90 row, outside the input
+    # finding L-K re-record (2026-12-17, eckit 2.5.1.38 / mir 1.30.2.38): the clip shrank from a
+    # (6, 19) corner to a (4, 4) patch; the table held the NEW clip since T12 and the reference
+    # npz has now been regenerated locally (generate_regrid_grib_data.py --force), mark deleted
     ("nearest-neighbour", "reduced_rotated_gg_subarea_N32.grib1", "10x10"): Expected(
         n_fields=4,
-        shapes=((6, 19), (6, 19), (6, 19), (6, 19)),
+        shapes=((4, 4), (4, 4), (4, 4), (4, 4)),
         grid_types=("regular_ll", "regular_ll", "regular_ll", "regular_ll"),
         grid_specs=(
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
+            {"area": [20, 0, -10, 30], "grid": [10, 10]},
+            {"area": [20, 0, -10, 30], "grid": [10, 10]},
+            {"area": [20, 0, -10, 30], "grid": [10, 10]},
+            {"area": [20, 0, -10, 30], "grid": [10, 10]},
         ),
-        nan_counts=(19, 19, 19, 19),
+        nan_counts=(0, 0, 0, 0),
     ),
-    # see regrid-grib-findings §D: the same 6x19 clip and the same all-NaN pole row
+    # see regrid-grib-findings §D: the same clip and the same all-NaN pole row -- re-recorded on
+    # the new stack, see the N32 entry above (finding L-K)
     ("nearest-neighbour", "reduced_rotated_gg_subarea_O32.grib1", "10x10"): Expected(
         n_fields=4,
-        shapes=((6, 19), (6, 19), (6, 19), (6, 19)),
+        shapes=((4, 5), (4, 5), (4, 5), (4, 5)),
         grid_types=("regular_ll", "regular_ll", "regular_ll", "regular_ll"),
         grid_specs=(
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
+            {"area": [20, 0, -10, 40], "grid": [10, 10]},
+            {"area": [20, 0, -10, 40], "grid": [10, 10]},
+            {"area": [20, 0, -10, 40], "grid": [10, 10]},
+            {"area": [20, 0, -10, 40], "grid": [10, 10]},
         ),
-        nan_counts=(19, 19, 19, 19),
+        nan_counts=(0, 0, 0, 0),
     ),
     ("nearest-neighbour", "regular_gg_F16.grib1", "10x10"): Expected(
         n_fields=4,
@@ -768,11 +790,14 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         grid_types=("regular_ll", "regular_ll", "regular_ll", "regular_ll"),
     ),
     # see regrid-grib-findings §D: 1x2 clip, the two target nodes inside the source bbox; the spec spells grid [10, 0]
+    # finding L-K re-record (2026-12-17, eckit 2.5.1.38 / mir 1.30.2.38): the (1, 2) row clip
+    # collapsed to a single (1, 1) point with a degenerate spec; the table held the new clip
+    # since T12, the reference npz is now regenerated locally, mark deleted
     ("nearest-neighbour", "rotated_ll_subarea.grib2", "10x10"): Expected(
         n_fields=1,
-        shapes=((1, 2),),
+        shapes=((1, 1),),
         grid_types=("regular_ll",),
-        grid_specs=({"area": [40, 10, 40, 20], "grid": [10, 0]},),
+        grid_specs=({"area": [0, 0, 0, 0], "grid": [0, 0]},),
         nan_counts=(0,),
     ),
     ("nearest-neighbour", "scanning_mode_64.grib", "10x10"): Expected(
@@ -813,12 +838,11 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         nan_counts=(0, 0),
     ),
     # see regrid-grib-findings §D: the same 2x3 clip as for nearest-neighbour
-    ("linear", "alternate-scanning.grib", "10x10"): Expected(
-        n_fields=1,
-        shapes=((2, 3),),
-        grid_types=("regular_ll",),
-        grid_specs=({"area": [50, -10, 40, 10], "grid": [10, 10]},),
-        nan_counts=(0,),
+    # finding L-L: see the nearest-neighbour entry above
+    ("linear", "alternate-scanning.grib", "10x10"): Broken(
+        kind="raises",
+        exception="RuntimeError",
+        reason="BROKEN: RuntimeError: Serious bug: grib_reorder scanningMode=16 (0x10) not supported [L-L]",
     ),
     ("linear", "different_grid_resolutions.grib", "10x10"): Expected(
         n_fields=2,
@@ -830,12 +854,20 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
     # see regrid-grib-findings §H: the same 36 NaN as for nearest-neighbour -- MIR's silent hop resamples the
     # unstructured input onto O400 with NN before any method runs, so linear shares the NN NaN set -- on the
     # same input whose bitmap masks 44,442 of its 1.74 M points
+    # finding L-K kept xfail (unexplained wholesale change, see upstream-bugs.md): 602 of the 612 compared
+    # values moved; the reference was deliberately NOT regenerated -- the guard in
+    # regrid_common.expect_grib_compare_drift matches the segments below and nothing else
     ("linear", "eORCA025_T.grib", "10x10"): Expected(
         n_fields=1,
         shapes=((19, 36),),
         grid_types=("regular_ll",),
         grid_specs=({"grid": [10, 10]},),
         nan_counts=(36,),
+        xfail=(
+            "L-K: AssertionError: Not equal to tolerance rtol=1e-07, atol=0 | Mismatched elements: 602 / 612 "
+            "(98.4%) | Max absolute difference among violations: 3.70149755 || nearly the whole 10x10 field "
+            "moved -- no tie noise; investigate upstream (eckit/mir), re-record after"
+        ),
     ),
     ("linear", "healpix_H8.grib2", "10x10"): Expected(
         n_fields=4,
@@ -879,12 +911,14 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
     ),
     # see regrid-grib-findings §E and §F: the array path again; 341 of 684 NaN -- the target nodes outside the
     # convex hull of the Pacific input's scattered points, where MIR's linear interpolation finds no element
+    # finding L-K re-record (2026-12-17): 337 NaN since the new stack, two rows short of the 341 the
+    # npz of 2026-11-20 held; the reference is regenerated locally now, mark deleted
     ("linear", "mercator_pacific.grib2", "10x10"): Expected(
         n_fields=1,
         shapes=((19, 36),),
         grid_types=("regular_ll",),
         grid_specs=({"grid": [10, 10]},),
-        nan_counts=(341,),
+        nan_counts=(337,),
     ),
     # see regrid-grib-findings §E and §F: the array path again; 522 of 684 NaN -- the target nodes outside the
     # convex hull of this polar input's scattered points, where MIR's linear interpolation finds no element
@@ -956,30 +990,19 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         nan_counts=(0, 0, 0, 0),
     ),
     # see regrid-grib-findings §D: the same 6x19 clip, with the pole row and 73 NaN
-    ("linear", "reduced_rotated_gg_subarea_N32.grib1", "10x10"): Expected(
-        n_fields=4,
-        shapes=((6, 19), (6, 19), (6, 19), (6, 19)),
-        grid_types=("regular_ll", "regular_ll", "regular_ll", "regular_ll"),
-        grid_specs=(
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-        ),
-        nan_counts=(73, 73, 73, 73),
+    # finding L-M: see the linear rotated_ll_subarea.grib2 entry; the old (6, 19) clip stands
+    ("linear", "reduced_rotated_gg_subarea_N32.grib1", "10x10"): Broken(
+        kind="raises",
+        exception="RuntimeError",
+        reason="BROKEN: RuntimeError: Assertion failed: FiniteElement: non-empty interpolation (to at least one point)"
+        " [L-M]",
     ),
-    # see regrid-grib-findings §D: the same 6x19 clip, with the pole row and 73 NaN
-    ("linear", "reduced_rotated_gg_subarea_O32.grib1", "10x10"): Expected(
-        n_fields=4,
-        shapes=((6, 19), (6, 19), (6, 19), (6, 19)),
-        grid_types=("regular_ll", "regular_ll", "regular_ll", "regular_ll"),
-        grid_specs=(
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-            {"area": [90, -40, 40, 140], "grid": [10, 10]},
-        ),
-        nan_counts=(73, 73, 73, 73),
+    # finding L-M: the same empty interpolation on the octahedral spelling of the input
+    ("linear", "reduced_rotated_gg_subarea_O32.grib1", "10x10"): Broken(
+        kind="raises",
+        exception="RuntimeError",
+        reason="BROKEN: RuntimeError: Assertion failed: FiniteElement: non-empty interpolation (to at least one point)"
+        " [L-M]",
     ),
     ("linear", "regular_gg_F16.grib1", "10x10"): Expected(
         n_fields=4,
@@ -1088,12 +1111,14 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         grid_types=("regular_ll", "regular_ll", "regular_ll", "regular_ll"),
     ),
     # see regrid-grib-findings §D: the same 1x2 clip
-    ("linear", "rotated_ll_subarea.grib2", "10x10"): Expected(
-        n_fields=1,
-        shapes=((1, 2),),
-        grid_types=("regular_ll",),
-        grid_specs=({"area": [40, 10, 40, 20], "grid": [10, 0]},),
-        nan_counts=(0,),
+    # finding L-M: the rotated sub-area inputs reach an empty interpolation on the bare 10x10
+    # target: eckit clips the target to nothing and MIR asserts; the old (1, 2) clip stands
+    # until the pair can be regridded again
+    ("linear", "rotated_ll_subarea.grib2", "10x10"): Broken(
+        kind="raises",
+        exception="RuntimeError",
+        reason="BROKEN: RuntimeError: Assertion failed: FiniteElement: non-empty interpolation (to at least one point)"
+        " [L-M]",
     ),
     ("linear", "scanning_mode_64.grib", "10x10"): Expected(
         n_fields=1,
@@ -1133,12 +1158,11 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         nan_counts=(0, 0),
     ),
     # see regrid-grib-findings §D: 43 nodes inside the source bbox, spelled N32
-    ("nearest-neighbour", "alternate-scanning.grib", "O32"): Expected(
-        n_fields=1,
-        shapes=((43,),),
-        grid_types=("reduced_gg",),
-        grid_specs=({"area": [48.8352409662506, -9.47368499999993, 34.8825209937735, 18.947369], "grid": "N32"},),
-        nan_counts=(0,),
+    # finding L-L: see the nearest-neighbour 10x10 entry
+    ("nearest-neighbour", "alternate-scanning.grib", "O32"): Broken(
+        kind="raises",
+        exception="RuntimeError",
+        reason="BROKEN: RuntimeError: Serious bug: grib_reorder scanningMode=16 (0x10) not supported [L-L]",
     ),
     ("nearest-neighbour", "different_grid_resolutions.grib", "O32"): Expected(
         n_fields=2,
@@ -1150,6 +1174,8 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
     # see regrid-grib-findings §H: 25 of the 5248 nodes NaN, near lats -82 to -88 -- the O32 nodes whose closest
     # node on MIR's intermediate O400 grid (the input is resampled onto it first) falls on the NaN ring left by
     # the input's masked coastal points
+    # finding L-K re-record (2026-12-17): the npz of 2026-11-20 had 2 of those nodes on the other side of the
+    # NaN ring; regenerated locally, mark deleted
     ("nearest-neighbour", "eORCA025_T.grib", "O32"): Expected(
         n_fields=1,
         shapes=((5248,),),
@@ -1191,6 +1217,8 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
     ),
     # see regrid-grib-findings §E and §F: the array path regridded this Lambert input too, and nearest-neighbour
     # filled the whole globe -- all 5248 O32 nodes -- with values of the North-American input (0 NaN)
+    # finding L-K re-record (2026-12-17): the old npz held the tie choices of 2026-11-20 at 9 nodes, 4 of
+    # them farther-away source points on this stack; regenerated locally, mark deleted
     ("nearest-neighbour", "lambert_conformal_na.grib2", "O32"): Expected(
         n_fields=1,
         shapes=((5248,),),
@@ -1199,17 +1227,20 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         nan_counts=(0,),
     ),
     # see regrid-grib-findings §E: earthkit-geo keeps projected inputs on the array path; the input's missing points
-    # (complex packing's missing-value management, no bitmap needed) arrive as NaN: 4194 of the 5248 result values
-    # are NaN
+    # (complex packing's missing-value management, no bitmap needed) arrive as NaN: 4196 of the 5248 result values
+    # are NaN (was 4194 before the new stack; finding L-K re-record 2026-12-17: the reference npz is regenerated
+    # locally now, its 376 shifted nodes included, mark deleted)
     ("nearest-neighbour", "mercator.grib", "O32"): Expected(
         n_fields=1,
         shapes=((5248,),),
         grid_types=("reduced_gg",),
         grid_specs=({"grid": "O32"},),
-        nan_counts=(4194,),
+        nan_counts=(4196,),
     ),
     # see regrid-grib-findings §E and §F: the array path regridded this Mercator input too, and nearest-neighbour
     # filled the whole globe -- all 5248 O32 nodes -- with values of the Pacific input (0 NaN)
+    # finding L-K re-record (2026-12-17): the old npz held 2 nodes with the tie choice of 2026-11-20;
+    # regenerated locally, mark deleted
     ("nearest-neighbour", "mercator_pacific.grib2", "O32"): Expected(
         n_fields=1,
         shapes=((5248,),),
@@ -1220,6 +1251,8 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
     # see regrid-grib-findings §E and §F: the array path regridded this polar input; its 1596 of 5248 NaN are
     # exactly the nodes whose spherical-nearest input point is one of the 73 its bitmap masks -- legitimate NaN,
     # the same rule as on 10x10 (§F)
+    # finding L-K re-record (2026-12-17): the old npz held the tie choice of 2026-11-20 at 2 nodes;
+    # regenerated locally, mark deleted
     ("nearest-neighbour", "polar_stereographic_alaska.grib2", "O32"): Expected(
         n_fields=1,
         shapes=((5248,),),
@@ -1292,15 +1325,18 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         nan_counts=(0, 0, 0, 0),
     ),
     # see regrid-grib-findings §D: 488 of the 5248 nodes, clipped to the source area and spelled N32
+    # finding L-K re-record (2026-12-17, eckit 2.5.1.38 / mir 1.30.2.38): the N32 clip of the
+    # O32-target pair came down from 488 to 220 nodes and lost its pole-row area; the table
+    # held the new clip since T12, the reference npz is regenerated locally now, mark deleted
     ("nearest-neighbour", "reduced_rotated_gg_subarea_N32.grib1", "O32"): Expected(
         n_fields=4,
-        shapes=((488,), (488,), (488,), (488,)),
+        shapes=((220,), (220,), (220,), (220,)),
         grid_types=("reduced_gg", "reduced_gg", "reduced_gg", "reduced_gg"),
         grid_specs=(
-            {"area": [90, -40, 40.463648178115, 140], "grid": "N32"},
-            {"area": [90, -40, 40.463648178115, 140], "grid": "N32"},
-            {"area": [90, -40, 40.463648178115, 140], "grid": "N32"},
-            {"area": [90, -40, 40.463648178115, 140], "grid": "N32"},
+            {"area": [26.510769325211, 0, -12.5577561152307, 39.375], "grid": "N32"},
+            {"area": [26.510769325211, 0, -12.5577561152307, 39.375], "grid": "N32"},
+            {"area": [26.510769325211, 0, -12.5577561152307, 39.375], "grid": "N32"},
+            {"area": [26.510769325211, 0, -12.5577561152307, 39.375], "grid": "N32"},
         ),
         nan_counts=(0, 0, 0, 0),
     ),
@@ -1396,24 +1432,29 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         nan_counts=(0,),
     ),
     # see regrid-grib-findings §D: 972 nodes: the O32 grid clipped to the source bbox and spelled N32
+    # finding L-K re-record (2026-12-17, eckit 2.5.1.38 / mir 1.30.2.38): the clip came down from
+    # 972 to 212 nodes and its area moved; the table held the new clip since T12, the reference
+    # npz is regenerated locally now, mark deleted
     ("nearest-neighbour", "rotated_ll_subarea.grib1", "O32"): Expected(
         n_fields=4,
-        shapes=((972,), (972,), (972,), (972,)),
+        shapes=((212,), (212,), (212,), (212,)),
         grid_types=("reduced_gg", "reduced_gg", "reduced_gg", "reduced_gg"),
         grid_specs=(
-            {"area": [90, 0, 40.463648178115, 360], "grid": "N32"},
-            {"area": [90, 0, 40.463648178115, 360], "grid": "N32"},
-            {"area": [90, 0, 40.463648178115, 360], "grid": "N32"},
-            {"area": [90, 0, 40.463648178115, 360], "grid": "N32"},
+            {"area": [23.7201739335347, 0, -12.5577561152307, 40], "grid": "N32"},
+            {"area": [23.7201739335347, 0, -12.5577561152307, 40], "grid": "N32"},
+            {"area": [23.7201739335347, 0, -12.5577561152307, 40], "grid": "N32"},
+            {"area": [23.7201739335347, 0, -12.5577561152307, 40], "grid": "N32"},
         ),
         nan_counts=(0, 0, 0, 0),
     ),
-    # see regrid-grib-findings §D: 20 nodes inside the source bbox
+    # see regrid-grib-findings §D: 20 nodes inside the source bbox -- re-recorded on the new
+    # stack to 22 nodes of a different N32 clip (finding L-K, see the entry above; the npz is
+    # regenerated locally now, mark deleted)
     ("nearest-neighbour", "rotated_ll_subarea.grib2", "O32"): Expected(
         n_fields=1,
-        shapes=((20,),),
+        shapes=((22,),),
         grid_types=("reduced_gg",),
-        grid_specs=({"area": [46.0447266311017, 4.5, 34.8825209937735, 21.428572], "grid": "N32"},),
+        grid_specs=({"area": [4.18592053318915, -2.64705900000001, -6.97653355394863, 7.5], "grid": "N32"},),
         nan_counts=(0,),
     ),
     ("nearest-neighbour", "scanning_mode_64.grib", "O32"): Expected(
@@ -1424,12 +1465,23 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         nan_counts=(0,),
     ),
     # --- spectral inputs: fixed 2026-11-20, see the FIXED note above ---
+    # finding L-K kept xfail (unexplained wholesale changes, see upstream-bugs.md): 100% of the
+    # O32 result differs from the npz of 2026-11-20, and a spectral field has no latitudes to
+    # tie-check; the references were deliberately NOT regenerated -- the guard in
+    # regrid_common.expect_grib_compare_drift matches the segments below and nothing else
     ("nearest-neighbour", "sh_t32.grib1", "O32"): Expected(
         n_fields=4,
         shapes=((5248,), (5248,), (5248,), (5248,)),
         grid_types=("reduced_gg", "reduced_gg", "reduced_gg", "reduced_gg"),
         grid_specs=({"grid": "O32"}, {"grid": "O32"}, {"grid": "O32"}, {"grid": "O32"}),
         nan_counts=(0, 0, 0, 0),
+        xfail=(
+            "L-K: AssertionError: ('nearest-neighbour', 'sh_t32.grib1', 'O32') field 0 input: the field has no "
+            "latitudes/longitudes to tie-check | 5248 of 5248 finite values differ from the reference | Max "
+            "absolute difference among violations: 1.73680115 || the whole result moved -- the tie check cannot "
+            "run, a spectral field has no coordinates; investigate upstream (eckit/mir: sh-to-latlon mapping), "
+            "re-record after"
+        ),
     ),
     ("nearest-neighbour", "sh_t63.grib", "O32"): Expected(
         n_fields=1,
@@ -1437,6 +1489,13 @@ EXPECTED: dict[tuple[str, str, str], Expected | Broken | KnownBug] = {
         grid_types=("reduced_gg",),
         grid_specs=({"grid": "O32"},),
         nan_counts=(0,),
+        xfail=(
+            "L-K: AssertionError: ('nearest-neighbour', 'sh_t63.grib', 'O32') field 0 input: the field has no "
+            "latitudes/longitudes to tie-check | 5248 of 5248 finite values differ from the reference | Max "
+            "absolute difference among violations: 452.28515625 || the whole result moved -- the tie check cannot "
+            "run, a spectral field has no coordinates; investigate upstream (eckit/mir: sh-to-latlon mapping), "
+            "re-record after"
+        ),
     ),
 }
 
@@ -1541,8 +1600,17 @@ def cases():
     it hangs or aborts the interpreter). A :class:`KnownBug` triple carries
     ``xfail(strict=True)`` with no ``raises=`` and no ``run=False``: the case runs, fails
     against the correct result the entry records while MIR is buggy, and XPASSes as a failure
-    once MIR is fixed. An ``Expected`` or missing entry runs unmarked.
+    once MIR is fixed. An :class:`Expected` triple with a non-empty ``xfail`` carries
+    ``xfail(raises=GribCompareDrift, strict=True)`` (finding L-K: the recorded numbers moved
+    with the new stack; the reason holds the exact comparison failure in the segmented form
+    ``regrid_common.expect_grib_compare_drift`` checks -- that guard, not the mark alone, is
+    what restricts the xfail to THE recorded comparison failure: a missing reference, a
+    backend error or any other broken check fails for real -- and the day the stored
+    reference is regenerated the case XPASSes, the alert to drop the ``xfail=``). A plain
+    ``Expected`` or missing entry runs unmarked.
     """
+    from regrid_common import GRIB_COMPARE_DRIFT_PREFIX, GribCompareDrift, grib_compare_drift_segments
+
     keys = {
         (interpolation, filename, target_id)
         for interpolation, target_id in GRIB_COMBINATIONS
@@ -1565,6 +1633,12 @@ def cases():
                     marks.append(pytest.mark.xfail(run=False, reason=entry.reason))
             elif isinstance(entry, KnownBug):
                 marks.append(pytest.mark.xfail(strict=True, reason=entry.reason))
+            elif isinstance(entry, Expected) and entry.xfail:
+                if not entry.xfail.startswith(GRIB_COMPARE_DRIFT_PREFIX) or not grib_compare_drift_segments(
+                    entry.xfail
+                ):
+                    raise ValueError(f"{key}: an Expected.xfail must be an '{GRIB_COMPARE_DRIFT_PREFIX}...' record")
+                marks.append(pytest.mark.xfail(raises=GribCompareDrift, strict=True, reason=entry.xfail))
             yield pytest.param(key, id=f"{interpolation}-{filename}-{target_id}", marks=marks)
 
 

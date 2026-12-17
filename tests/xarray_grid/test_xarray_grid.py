@@ -642,7 +642,7 @@ def test_xarray_grid_laea():
     # the CF lambert_azimuthal_equal_area grid mapping and the regular 1D x/y
     # axes, in metres, are recognised, so the grid is detected as a regular grid
     # in the plane of that projection rather than treated as "unstructured_ll"
-    projection_source = ds["lambert_azimuthal_equal_area"].attrs["proj4_params"]
+    assert ds["lambert_azimuthal_equal_area"].attrs["proj4_params"].startswith("+proj=laea")
 
     for variable in variables:
         assert variable.ek_grid.type == "regular_xy"
@@ -650,10 +650,13 @@ def test_xarray_grid_laea():
 
         spec = variable.xr_grid.grid_spec
         assert spec["type"] == "regular_xy"
-        # the ranges are the file's own axes, [start, stop, step], y descending
-        assert spec["x"] == [2502500.0, 7497500.0, 5000.0]
-        assert spec["y"] == [5497500.0, 752500.0, -5000.0]
-        assert spec["projection"] == {"type": "proj", "source": projection_source}
+        # the file's own axes, in the form eckit scans them: positive increments,
+        # the box from the corner the scan starts at to half an increment past the
+        # one it ends at, and the order only when it is not eckit's own i+j-
+        assert spec["grid"] == [5000.0, 5000.0]
+        assert spec["bounding_box_xy"] == [2502500.0, 750000.0, 7500000.0, 5497500.0]
+        assert "order" not in spec
+        assert spec["projection"] == {"type": "proj", "target": "EPSG:3035"}
 
     xr_grid = v.xr_grid
     assert xr_grid.variable_dims == variable_grid_dims
@@ -699,16 +702,19 @@ def test_xarray_grid_polar_stereo_north():
 
     spec = v.xr_grid.grid_spec
     assert spec["type"] == "regular_xy"
-    # the ranges are the file's own axes, [start, stop, step]. Its y axis runs
-    # north, so the spec's does too and the rows of the data keep their order
-    assert spec["x"] == [-3846875.0, 3746875.0, 6250.0]
-    assert spec["y"] == [-5346875.0, 5846875.0, 6250.0]
+    # the new eckit regular_xy states the increments of the plane and the box it
+    # scans, from the file's own axes: x runs east and y north, the way the axis
+    # values do, and the scan order the data keeps is named for it
+    assert spec["grid"] == [6250.0, 6250.0]
+    assert spec["bounding_box_xy"] == [-3846875.0, -5346875.0, 3750000.0, 5850000.0]
+    assert spec["order"] == "i+j+"
 
     from earthkit.geo.grids.xarray.grid_spec import proj_projection
 
     projection = proj_projection(dict(ds["polar_stereographic"].attrs))
     assert projection["type"] == "proj"
-    assert "+proj=stere" in projection["source"]
+    # pyproj recognises the mapping's CRS as the EPSG code of the polar stereographic
+    assert projection["target"] == "EPSG:3413"
     assert spec["projection"] == projection
 
     xr_grid = v.xr_grid
@@ -753,10 +759,12 @@ def test_xarray_grid_swiss_lv95():
         assert xr_grid.grid_type == "regular_xy"
         assert xr_grid.grid_spec == {
             "type": "regular_xy",
-            # the ranges are the file's own axes, [start, stop, step]
-            "x": [2480000.0, 2840000.0, 1000.0],
-            "y": [1070000.0, 1300000.0, 1000.0],
-            "projection": "swisslv95",
+            # the increments and the box of the file's own axes, y and x ascending;
+            # the ending corners lie half a grid step past the last axis value
+            "grid": [1000.0, 1000.0],
+            "bounding_box_xy": [2480000.0, 1070000.0, 2840500.0, 1300500.0],
+            "projection": {"type": "proj", "target": "EPSG:2056"},
+            "order": "i+j+",
         }
 
         lat = np.asarray(ds["lat_1"].values, dtype=np.float64).reshape(-1)
@@ -792,7 +800,7 @@ def test_xarray_grid_swiss_lv95_grid_mapping_decoded_into_a_coordinate():
     with xr.open_dataset(path) as ds:
         (v,) = get_variables(ds)
         expected = v.xr_grid.grid_spec
-        assert expected["projection"] == "swisslv95"
+        assert expected["projection"] == {"type": "proj", "target": "EPSG:2056"}
 
     with xr.open_dataset(path, decode_coords="all") as ds:
         assert "grid_mapping_1" in ds.coords
@@ -1191,9 +1199,14 @@ def test_xarray_grid_projected_xy():
     assert ek_grid.shape == (4, 6)
 
     spec = v.xr_grid.grid_spec
-    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
-    assert spec["y"] == pytest.approx([3210000.0, 3195000.0, -5000.0])
-    assert spec["projection"] == {"type": "proj", "source": LAEA_PROJ4}
+    # the increments of the plane and the box its axes scan: x runs east and y
+    # south from the first point, which is eckit's own order and goes unnamed, and
+    # the ending corners lie half a step past the last axis value
+    assert spec["grid"] == pytest.approx([5000.0, 5000.0])
+    assert spec["bounding_box_xy"] == pytest.approx([4321000.0, 3192500.0, 4348500.0, 3210000.0])
+    assert "order" not in spec
+    # pyproj recognises the projection of the mapping as the EPSG code of that LAEA
+    assert spec["projection"] == {"type": "proj", "target": "EPSG:3035"}
 
     assert v.xr_grid.variable_dims == ("y", "x")
 
@@ -1267,7 +1280,7 @@ def test_xarray_grid_projected_grid_mapping_per_variable(mapping_first):
     assert sorted(variables) == ["mapped", "unmapped"]
 
     assert variables["mapped"].ek_grid.type == "regular_xy"
-    assert variables["mapped"].xr_grid.grid_spec["projection"] == {"type": "proj", "source": LAEA_PROJ4}
+    assert variables["mapped"].xr_grid.grid_spec["projection"] == {"type": "proj", "target": "EPSG:3035"}
 
     assert variables["unmapped"].ek_grid.type == "unstructured_ll"
     assert variables["unmapped"].ek_grid.shape == (24,)
@@ -1384,11 +1397,18 @@ def test_xarray_grid_projected_axes_only(ascending_y):
 
     spec = v.xr_grid.grid_spec
     assert spec["type"] == "regular_xy"
-    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
-    # the y range runs in the direction of the axis, so the data keeps its rows
+    # the box starts at the first point of each axis and reaches half a step past
+    # its last one; the y axis runs the way the data's rows do, and the order is
+    # named only when y ascends, away from eckit's own i+j- default
+    assert spec["grid"] == pytest.approx([5000.0, 5000.0])
     y_low, y_high = 3195000.0, 3210000.0
-    assert spec["y"] == pytest.approx([y_low, y_high, 5000.0] if ascending_y else [y_high, y_low, -5000.0])
-    assert spec["projection"] == {"type": "proj", "source": LAEA_PROJ4}
+    if ascending_y:
+        assert spec["bounding_box_xy"] == pytest.approx([4321000.0, y_low, 4348500.0, y_high + 2500.0])
+        assert spec["order"] == "i+j+"
+    else:
+        assert spec["bounding_box_xy"] == pytest.approx([4321000.0, y_low - 2500.0, 4348500.0, y_high])
+        assert "order" not in spec
+    assert spec["projection"] == {"type": "proj", "target": "EPSG:3035"}
 
     assert v.xr_grid.variable_dims == ("y", "x")
     assert v.xr_grid.grid_type == "regular_xy"
@@ -1500,11 +1520,12 @@ def test_xarray_grid_projected_axes_only_without_proj_string():
 
     spec = v.xr_grid.grid_spec
     assert spec["type"] == "regular_xy"
-    assert spec["x"] == pytest.approx([4321000.0, 4346000.0, 5000.0])
-    assert spec["y"] == pytest.approx([3210000.0, 3195000.0, -5000.0])
-    # the source is the PROJ description pyproj made of the CF parameters, whose
+    assert spec["grid"] == pytest.approx([5000.0, 5000.0])
+    assert spec["bounding_box_xy"] == pytest.approx([4321000.0, 3192500.0, 4348500.0, 3210000.0])
+    # the target is the PROJ description pyproj made of the CF parameters, whose
     # exact spelling is its own; the point checks below are what vouches for it
     assert spec["projection"]["type"] == "proj"
+    assert spec["projection"]["target"].startswith("+proj=laea")
 
     assert v.ek_grid.type == "regular_xy"
     assert v.ek_grid.shape == (4, 6)
@@ -2530,14 +2551,25 @@ def test_xarray_grid_covjson_points():
 @pytest.mark.long_test
 @pytest.mark.download
 @pytest.mark.timeout(600)
+@pytest.mark.xfail(
+    strict=True,
+    run=True,
+    reason=(
+        "eckit 2.5.1.38 aborts — 'Assertion failed: min_.lon() <= max_.lon() && "
+        "min_.lat() <= max_.lat()' (BoundingBox.cc:69) — when the .spec of a geostationary "
+        "regular_xy grid with off-disc points is read, so src claims no spec for this "
+        "3712 x 3712 scan whose corners reach past the limb and its grid keeps its "
+        "unstructured treatment (needs eckit to answer a bounding box of the points it "
+        "does not have)"
+    ),
+)
 def test_xarray_grid_msg_seviri_full_disk_is_detected():
     # the full-disc sample of MSG SEVIRI: its two 1D axes in the metres of a
     # geostationary plane, its grid mapping and no lat/lon field — and a scan
     # square whose corners reach past the limb, a quarter of its points. Those
-    # corners stay NaN in the grid's own latlons; the regular_xy grid detected
-    # from the points on the disc answers them with coordinates of its own
-    # making, which is all a regular_xy grid can do where the instrument sees
-    # nothing
+    # corners stay NaN in the grid's own latlons, and in those of the eckit grid
+    # too: past the limb the projection computes no point and eckit 2.5.1 says so
+    # with NaN rather than making coordinates up
     path = get_test_data("MSG3-SEVI-MSG15-0100.nc", subfolder="xr")
     ds = xr.open_dataset(path)
 
@@ -2551,15 +2583,19 @@ def test_xarray_grid_msg_seviri_full_disk_is_detected():
     assert v.ek_grid.shape == (3712, 3712)
     assert list(v.geo_dims) == ["y", "x"]
 
-    # the ranges fitted to the file's own axes, [start, stop, step], the y
-    # descending as the axis does, under the geostationary projection of the
-    # mapping: off the exact endpoints by the centimetres of a float fit
+    # the increments and the box of the file's own axes, the y descending as the
+    # axis does (which is eckit's own order, left unnamed), under the geostationary
+    # projection of the mapping: off the exact endpoints by the centimetres of a
+    # float fit, the ending corners half a step past the last axis value
     spec = v.xr_grid.grid_spec
     assert spec["type"] == "regular_xy"
-    assert spec["x"] == pytest.approx([-5568748.230366492, 5565747.827225131, 3000.403141361257], abs=0.5)
-    assert spec["y"] == pytest.approx([5568748.230366492, -5565747.827225131, -3000.403141361257], abs=0.5)
+    assert spec["grid"] == pytest.approx([3000.403141361257, 3000.403141361257], abs=0.5)
+    assert spec["bounding_box_xy"] == pytest.approx(
+        [-5568748.230366492, -5567248.028795813, 5567248.028795813, 5568748.230366492], abs=0.5
+    )
+    assert "order" not in spec
     assert spec["projection"]["type"] == "proj"
-    assert "+proj=geos" in spec["projection"]["source"]
+    assert "+proj=geos" in spec["projection"]["target"]
 
     lat, lon = (np.asarray(a, dtype=np.float64).reshape(-1) for a in v.xr_grid.latlons)
     assert lat.size == 3712 * 3712
@@ -2588,9 +2624,9 @@ def test_xarray_grid_msg_seviri_full_disk_is_detected():
     dlon = np.max(np.abs((ek_lon[on] - ref_lon[on] + 180.0) % 360.0 - 180.0))
     assert dlon <= 5e-3
 
-    # and off the disc the eckit grid makes up finite coordinates (the first
-    # corner of the scan answers (-90, 0)), while the latlons of the grid keep
-    # the NaN: no point of the data is invented, none is silently placed either
-    assert np.isfinite(ek_lat[~on]).all() and np.isfinite(ek_lon[~on]).all()
+    # and off the disc eckit 2.5.1 answers NaN, as the projection computes no point
+    # there: the latlons of the grid keep theirs too, so no point of the data is
+    # invented and none is silently placed (where the old eckit made the corners up)
+    assert np.isnan(ek_lat[~on]).all() and np.isnan(ek_lon[~on]).all()
     assert np.isnan(lat[~on]).all() and np.isnan(lon[~on]).all()
     assert np.max(np.abs(ek_lat[on] - lat[on])) <= 5e-3

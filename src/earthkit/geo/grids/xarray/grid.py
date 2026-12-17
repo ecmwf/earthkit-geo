@@ -33,6 +33,7 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 from earthkit.utils.decorators import thread_safe_cached_property
 
+from ..utils.spec_form import eckit_grid_from_spec
 from .grib_keys import grib_gridspec_candidates
 from .grid_spec import (
     cf_mapping_attributes,
@@ -437,6 +438,7 @@ def _grid_spec_matches(
     *,
     allow_missing: bool = False,
     atol: float = _GRID_MATCH_ATOL,
+    require_finite_points: bool = False,
 ) -> bool:
     """Whether the eckit-geo grid of ``spec`` reproduces the points of a grid.
 
@@ -457,6 +459,10 @@ def _grid_spec_matches(
     atol : float, optional
         How far a point taking part in the comparison may sit from the data's,
         in degrees. Defaults to :data:`_GRID_MATCH_ATOL`.
+    require_finite_points : bool, optional
+        Whether every point of the eckit grid, not only those the data holds,
+        must carry a finite coordinate. Defaults to False; see the notes for
+        why a claimed spec may have to answer to it.
 
     Returns
     -------
@@ -485,16 +491,27 @@ def _grid_spec_matches(
     a majority of all the points vouch for the grid. That is what a
     geostationary instrument needs — its full-disc scan is a square, and the
     corners of the square reach past the limb, where the projection computes
-    no point at all. The eckit grid has no way to say "no point here" and
-    invents a finite coordinate for those points, so they cannot be asked to
-    agree with anything; the points on the disc can, and there the degrees per
-    metre diverge towards the limb, which is what ``atol`` (see
-    :data:`_GEOS_MATCH_ATOL`) lets the fitted axes keep within.
+    no point at all and both the file and the eckit grid say so with a NaN.
+    Those points cannot be asked to agree with anything; the points on the
+    disc can, and there the degrees per metre diverge towards the limb, which
+    is what ``atol`` (see :data:`_GEOS_MATCH_ATOL`) lets the fitted axes keep
+    within.
+
+    ``require_finite_points`` is the abort guard for those same off-disc
+    points: a spec whose eckit grid computes no coordinate somewhere is not
+    the spec of a grid eckit can talk about. Reading its ``spec`` — or its
+    ``uid``, its ``spec_str`` or its ``bounding_box``, all of which eckit 2.5.1
+    answers from the grid's area — takes the interpreter down with an
+    uncatchable assertion in ``BoundingBox::extend`` (the minimum longitude of
+    NaN points is no earlier than its maximum), and the regrid handler reads
+    the ``spec`` of every projected grid it scatters. A caller which hands a
+    claimed spec to code that may echo it therefore only wants specs whose
+    every point is finite; eckit says no coordinate at all for an off-disc
+    point of a geostationary grid, and such a spec is refused here so that the
+    grid keeps its unstructured treatment, whose echo eckit does answer.
     """
     try:
-        from eckit.geo import Grid
-
-        grid = Grid(spec)
+        grid = eckit_grid_from_spec(spec)
         ek_lats, ek_lons = grid.to_latlons()
     except Exception:
         return False
@@ -533,6 +550,11 @@ def _grid_spec_matches(
     if not (np.isfinite(ek_lats[mask]).all() and np.isfinite(ek_lons[mask]).all()):
         return False
 
+    if require_finite_points and not (np.isfinite(ek_lats).all() and np.isfinite(ek_lons).all()):
+        # a spec whose own grid cannot place every point cannot be echoed back
+        # by eckit without an abort (see the notes above): refuse it here
+        return False
+
     if not bool(np.all(np.abs(ek_lats[mask] - lats[mask]) <= atol)):
         return False
 
@@ -550,9 +572,7 @@ def _grid_spec_shape(spec: Any) -> Optional[Tuple[int, ...]]:
     that would be the expensive half of the check for nothing.
     """
     try:
-        from eckit.geo import Grid
-
-        return tuple(int(n) for n in Grid(spec).shape)
+        return tuple(int(n) for n in eckit_grid_from_spec(spec).shape)
     except Exception:
         return None
 
@@ -600,9 +620,7 @@ def _grid_spec_type(spec: Any) -> Optional[str]:
         if isinstance(name, str) and _ORCA_NAME.fullmatch(name):
             return "ORCA"
 
-        from eckit.geo import Grid
-
-        name = Grid(spec).type
+        name = eckit_grid_from_spec(spec).type
         return str(name) if name else None
     except Exception as e:
         LOG.debug("no grid type for gridspec %s: %s", spec, e)
@@ -620,11 +638,24 @@ def _westward_repeated_column(lat_values: Any, lon_values: Any) -> bool:
     out of those values. The mesh has to be a regular grid without that column for
     this to be worth doing: a stray repeated column on an irregular axis keeps its
     unstructured treatment with every point of the data, as it always had.
+
+    The regularity of the remaining columns is asked of the axis scanned east:
+    eckit counts a westward-scan spec by wrapping the circle the long way, its
+    normalisation of an ``i-`` longitude range extending the area past the
+    meridian it closes on (the 180..-170 scan of a trimmed global axis echoes as
+    180..540) and the count comes out a column or two over the mesh one. The
+    lattice itself does not care which way the data walks it — the axis is
+    regular, and eckit counts it, the same scanned east as scanned west — and
+    the unstructured points are the mesh as held, in the order of the data, not
+    a grid built from this spec; the check only sizes it.
     """
     if not lon_axis_wraps_westward(lon_values):
         return False
 
-    spec = regular_ll_grid_spec(lat_values, lon_values[:-1])
+    # drop the repeated column and scan the rest east: strictly descending
+    # within the cut (see lon_axis_wraps_westward), its reverse is strictly
+    # ascending, so no meridian jumps 360 degrees inside it
+    spec = regular_ll_grid_spec(lat_values, lon_values[-2::-1])
     if spec is None:
         return False
 
@@ -1779,14 +1810,19 @@ class MeshProjectionGrid(ProjectionGrid):
         The grid mapping must carry a PROJ description of the projection (see
         :func:`~.grid_spec.proj_projection`) and the axes, taken in the metres of
         the plane after the scaling their CF units name (see :func:`_axis_in_metres`
-        and :func:`~.grid_spec.regular_xy_grid_spec`), must be regular, each range
-        in the direction its axis runs. The eckit-geo grid built from the resulting
+        and :func:`~.grid_spec.regular_xy_grid_spec`), must be regular, the spec
+        stating the increments, the bounding box of the plane and the scan order
+        which follows the data. The eckit-geo grid built from the resulting
         spec must also reproduce the grid's own :attr:`latlons`, in their point
         order, within :data:`_GRID_MATCH_ATOL` degrees — or, on a geostationary
-        mapping, the points on its disc within :data:`_GEOS_MATCH_ATOL`, the rest
-        being beyond the limb the projection computes nothing for. A spec is only
-        returned once that check passes, so a grid whose PROJ description disagrees
-        with the CF attributes it is made of, whose axes are angles under a mapping
+        mapping, the points on its disc within :data:`_GEOS_MATCH_ATOL`, the
+        corners past the limb which the projection computes nothing for standing
+        aside. That grid must also hold a finite coordinate at every one of its
+        points, whatever the data says: an eckit grid with a point it cannot
+        place cannot have its own spec read back without aborting the
+        interpreter (see the abort guard of :func:`_grid_spec_matches`). A spec
+        is only returned once those checks pass, so a grid whose PROJ description
+        disagrees with the CF attributes it is made of, whose axes are angles under a mapping
         without a perspective point height, or whose data indexing does not hold the
         mesh with its x axis fastest, known or not (eckit scans a ``regular_xy`` grid
         with its x axis fastest and cannot be told otherwise), falls back to the
@@ -1813,11 +1849,14 @@ class MeshProjectionGrid(ProjectionGrid):
 
         # a geostationary instrument sees a disc, never the corners of the
         # square a full-disc scan is written as: lat/lon computed there are
-        # NaN, while the eckit regular_xy grid has no way to say "no point
-        # here" and makes up a finite coordinate for them (a point past the
-        # limb comes back as, e.g., (-90, 0)). Only on that projection the
-        # check therefore runs over the points on the disc, within the wider
-        # tolerance of the limb; everything else keeps the strict one
+        # NaN, and the eckit grid of the spec answers with a NaN of its own.
+        # Only on that projection the check therefore runs over the points on
+        # the disc, within the wider tolerance of the limb; everything else
+        # keeps the strict one. The off-disc points are the reason the spec
+        # must still hold a finite coordinate everywhere the grid can echo it
+        # back (see the abort guard of _grid_spec_matches): a regular_xy grid
+        # with a NaN point has no readable ``spec``, and the regrid handler
+        # reads the ``spec`` of every projected grid it scatters
         geos = isinstance(self.projection, dict) and self.projection.get("grid_mapping_name") == "geostationary"
 
         lat, lon = self.latlons
@@ -1829,6 +1868,7 @@ class MeshProjectionGrid(ProjectionGrid):
             lon,
             allow_missing=geos,
             atol=_GEOS_MATCH_ATOL if geos else _GRID_MATCH_ATOL,
+            require_finite_points=True,
         ):
             LOG.debug("MeshProjectionGrid: projected gridspec %s does not match the grid points", spec)
             return None

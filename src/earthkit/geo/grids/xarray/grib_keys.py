@@ -37,7 +37,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from .grid_spec import _proj_string_from_crs
+from .grid_spec import _XY_EDGE_SLACK, _plane_quantised, _plane_quantum, _proj_string_from_crs, _proj_target
 
 LOG = logging.getLogger(__name__)
 
@@ -302,8 +302,8 @@ def grib_proj_string(grid: str, attrs: Any, earth: str) -> Optional[str]:
     return source
 
 
-def _grib_axis(first: float, points: int, step: float, grows: bool) -> List[float]:
-    """The ``[start, stop, step]`` range of one axis of a GRIB grid.
+def _grib_axis_range(first: float, points: int, step: float, grows: bool, quantum: float) -> tuple:
+    """The two ends and the signed increment of one axis of a GRIB grid.
 
     Parameters
     ----------
@@ -316,17 +316,30 @@ def _grib_axis(first: float, points: int, step: float, grows: bool) -> List[floa
     grows : bool
         Whether the axis grows along the scan of the message. The range starts at
         the first grid point, which is where the values of the variable start, so
-        its step is the spacing when the axis grows along the scan and its
-        opposite when it does not: the points of the grid then follow the values
-        of the variable in the order the message scanned them.
+        the axis steps by the spacing when it grows and by its opposite when it
+        does not: the points of the grid then follow the values of the variable
+        in the order the message scanned them.
+    quantum : float
+        The quantum of the plane the spec is stated on (see
+        :func:`~.grid_spec._plane_quantum`): the first point and the spacing are
+        rounded to it, and the far end is taken from those and rounded as well.
 
     Returns
     -------
-    list of float
-        ``[start, stop, step]``, the range of the axis in the order of the data.
+    tuple
+        ``(low, high, signed step)``: the two ends of the axis and the increment
+        it is scanned with. The corner the scan starts from is the first grid
+        point, stated on the quantum: eckit anchors its lattice there. The
+        corner the scan ends at is stated halfway past the axis's own end (see
+        :data:`~.grid_spec._XY_EDGE_SLACK`), so that the whole increments eckit
+        counts up the ``bounding_box_xy`` lattice come to exactly ``points``
+        whatever rounding its reading of the ends took.
     """
-    sign = 1.0 if grows else -1.0
-    return [float(first), float(first + sign * (points - 1) * step), sign * step]
+    step = _plane_quantised(abs(step), quantum)
+    first = _plane_quantised(first, quantum)
+    if grows:
+        return first, _plane_quantised(first + (points - 1 + _XY_EDGE_SLACK) * step, quantum), step
+    return _plane_quantised(first - (points - 1 + _XY_EDGE_SLACK) * step, quantum), first, -step
 
 
 def grib_gridspec_candidates(attrs: Any) -> List[Dict[str, Any]]:
@@ -430,6 +443,9 @@ def _grib_gridspec_candidates(
     y_ways = [bool(scans_y)] if scans_y is not None else [True, False]
 
     specs: List[Dict[str, Any]] = []
+    # the quantum both axes' numbers are stated on, so that the continued
+    # fraction eckit makes of them reads them whole (see _grib_axis_range)
+    quantum = _plane_quantum(abs(dx), abs(dy))
     for earth in grib_earth_strings(attrs):
         source = grib_proj_string(grid, attrs, earth)
         if source is None:
@@ -444,12 +460,21 @@ def _grib_gridspec_candidates(
 
         for grows_x in x_ways:
             for grows_y in y_ways:
-                specs.append({
+                x_low, x_high, x_step = _grib_axis_range(float(x), nx, abs(dx), grows_x, quantum)
+                y_low, y_high, y_step = _grib_axis_range(float(y), ny, abs(dy), grows_y, quantum)
+                spec = {
                     "type": "regular_xy",
-                    "x": _grib_axis(float(x), nx, abs(dx), grows_x),
-                    "y": _grib_axis(float(y), ny, abs(dy), grows_y),
-                    "projection": {"type": "proj", "source": source},
-                })
+                    "grid": [abs(x_step), abs(y_step)],
+                    "bounding_box_xy": [x_low, y_low, x_high, y_high],
+                    "projection": {"type": "proj", "target": _proj_target(source)},
+                }
+                order = f"i{'-' if x_step < 0 else '+'}j{'+' if y_step > 0 else '-'}"
+                if order != "i+j-":
+                    # eckit scans its default grid east along rows which run
+                    # south; state the order which matches the scan of the
+                    # message when that is not it
+                    spec["order"] = order
+                specs.append(spec)
                 if len(specs) >= MAX_CANDIDATES:
                     LOG.debug(
                         f"The GRIB keys of a '{grid}' grid make more gridspecs than "
