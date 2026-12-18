@@ -92,6 +92,26 @@ _GRIB_INCREMENT_MAX_STEP = 1e-2
 # GRIB2 angle is divided into
 _GRIB_ANGLE_SUBDIVISIONS = 1e6
 
+# the one gridspec entry which names no grid type of its own: the number of points
+# of every latitude row. A spec of nothing but that is the reduced Gaussian spelling
+# of eckit whatever the message means by it, which is why the spec ecCodes answers
+# for a GRIB "reduced_ll" message -- this list alone -- builds a reduced Gaussian
+# grid, with latitudes the field does not have (see :func:`_check_grid_type`)
+_POINTS_PER_LATITUDE_KEY = "pl"
+
+# the gridspec entries which put a rotation on the grid: eckit builds such a spec as
+# the grid of its points with a rotation projection, and the type of the result is
+# the unrotated one, so the "reduced_rotated_gg" the message calls it by is a name
+# no eckit grid of that spec ever answers
+_ROTATION_SPEC_KEYS = ("projection", "rotation")
+
+# the one GRIB gridType of which that typeless list is the only spec ecCodes answers:
+# for a field which declares it, no reading of the spec is the grid of the message --
+# neither the reduced Gaussian grid eckit builds out of it nor the grid it builds for
+# rows no Gaussian table agrees with -- so the spec is refused whichever way the build
+# goes, and the refusal says so (see :func:`_check_grid_type`)
+_AMBIGUOUS_GRID_TYPE = "reduced_ll"
+
 
 def grid_spec(data: Any, use_first: bool = False) -> Dict[str, Any]:
     """Return the gridspec of the grid the data sits on.
@@ -151,6 +171,12 @@ def grid_spec(data: Any, use_first: bool = False) -> Dict[str, Any]:
           contradicts the increments its GRIB message stores, by more than
           either of them can hold: ecCodes computes the spec from the span and
           ignores the stored ``i/jDirectionIncrementInDegrees``;
+        - the spec of a field is the typeless list of points per latitude and
+          builds a grid of another type than the ``gridType`` its message
+          declares: ecCodes answers that spec for a GRIB ``reduced_ll`` grid,
+          while eckit reads a reduced Gaussian grid in the rows -- or no grid at
+          all, for rows no Gaussian table agrees with. Either way the spec is
+          refused: it is not the grid of the field;
         - the points of an xarray variable which fall back to the
           unstructured lat/lon spec hold a NaN or an infinite latitude or
           longitude;
@@ -264,6 +290,11 @@ def grid_object(data: Any, use_first: bool = False) -> Grid:
         - a field, or a message wrapped into one, answers no gridspec at all;
         - the ``grid`` of a lat/lon spec of a field contradicts the
           increments its GRIB message stores;
+        - the spec of a field is the typeless list of points per latitude and
+          builds a grid of another type than the ``gridType`` its message
+          declares, or builds none: neither the reduced Gaussian grid eckit
+          reads in such rows nor the grid it fails to build for them is the grid
+          the field sits on (see :func:`grid_spec`);
         - the points of an xarray variable which fall back to the
           unstructured lat/lon spec hold a NaN or an infinite latitude or
           longitude;
@@ -565,8 +596,11 @@ def _field_grid_spec(field: Any, index: int) -> Dict[str, Any]:
     Raises
     ------
     ValueError
-        If the field answers no gridspec at all, or one which contradicts the
-        increments its message stores (see :func:`_check_grib_increments`).
+        If the field answers no gridspec at all, one which contradicts the
+        increments its message stores (see :func:`_check_grib_increments`), or one
+        whose grid is not the type its ``gridType`` declares -- another type, or no
+        grid eckit can build for a message which declares the one that typeless spec
+        cannot name (see :func:`_check_grid_type`).
     """
     spec = None
     try:
@@ -591,6 +625,7 @@ def _field_grid_spec(field: Any, index: int) -> Dict[str, Any]:
         )
 
     _check_grib_increments(field, spec, index)
+    _check_grid_type(field, spec, index)
 
     return spec
 
@@ -660,6 +695,79 @@ def _check_grib_increments(field: Any, spec: Dict[str, Any], index: int) -> None
             f"grid spec and its message contradict one another in the {axis} direction, the spec of "
             f"{spec_value} degrees against the {stored} degrees {increment_key} stores."
         )
+
+
+def _check_grid_type(field: Any, spec: Dict[str, Any], index: int) -> None:
+    """Refuse a gridspec which is not a grid of the type the message declares.
+
+    A spec ecCodes hands out for a GRIB grid is a typeless one: it names the grid it
+    describes by its entries alone, and for every grid of them that is enough -- a
+    ``grid`` pair is a lat/lon grid, a named truncation a Gaussian or a spectral one,
+    a ``projection`` a map projection. The list of points per latitude is the
+    exception: it is the reduced Gaussian spelling of eckit, and the spec of a GRIB
+    ``reduced_ll`` field, a grid of the same rows on *equally spaced* latitudes, is
+    nothing but that list. Built as it is read, such a field comes back a reduced
+    Gaussian grid -- its own row counts against a Gaussian table of latitudes, which
+    answers 73.8 degrees for the row the message puts at 90 -- or, for rows no such
+    table counts, no grid at all. Neither is the grid of the message, and nothing along
+    the way says so. The one key of that ambiguity is compared here, against the only
+    name of the grid the message itself answers: the type of the grid the spec builds is
+    the ``gridType`` of the field, or the spec is not the grid the field is on.
+
+    Every other spec is left to itself: it names its own type, or carries a rotation
+    which eckit spells as the unrotated type of its points, and a field which answers no
+    ``gridType`` has nothing to be compared with. A spec eckit builds no grid from keeps
+    its own error -- :func:`grid_object` reports it and :func:`grid_spec` reads the dict
+    -- for every gridType but the one this check is about: a field which declares
+    ``reduced_ll`` and answers the typeless rows is refused here whether eckit reads
+    another grid in them or none at all, since neither of the two is its grid.
+
+    Parameters
+    ----------
+    field : earthkit.data.Field
+        The field whose spec is checked. Only its metadata is read.
+    spec : dict
+        The gridspec the field answered.
+    index : int
+        Position of ``field`` in its field list, used in the message.
+
+    Raises
+    ------
+    ValueError
+        If the spec is the typeless list of points per latitude and the grid eckit
+        builds from it is of another type than the ``gridType`` of the message, or it
+        builds none for a message which declares the ambiguous gridType.
+    """
+    if _POINTS_PER_LATITUDE_KEY not in spec or "type" in spec:
+        return
+    if any(key in spec for key in _ROTATION_SPEC_KEYS):
+        return
+
+    grid_type = _metadata(field, "gridType")
+    if not isinstance(grid_type, str) or not grid_type:
+        return
+
+    try:
+        grid = _build_grid(spec)
+    except Exception as e:
+        if grid_type != _AMBIGUOUS_GRID_TYPE:
+            # an unsupported spec of a grid which is not the ambiguous one is the error
+            # it always was: grid_object says what eckit answered, grid_spec reads the dict
+            LOG.debug("the spec of field[%s] builds no grid its gridType could be checked against: %s", index, e)
+            return
+        cause = e.__cause__ if e.__cause__ is not None else e
+        reason = f"no grid at all ({cause})"
+    else:
+        if grid.type == grid_type:
+            return
+        reason = f"the {grid.type!r} grid, not the {grid_type!r} one the message is on"
+
+    raise ValueError(
+        f"Cannot determine a grid from field[{index}] (gridType {grid_type!r}): its grid spec "
+        f"{_describe_spec(spec)} cannot be turned into a grid of that type. A spec of nothing but the "
+        f"number of points per latitude names no grid type, and this is what eckit makes of such rows: "
+        f"{reason}"
+    )
 
 
 def _angle_step(field: Any) -> float:

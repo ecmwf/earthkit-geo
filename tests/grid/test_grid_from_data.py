@@ -17,9 +17,10 @@ reason (cached in ``tests/data/xr``), and read with plain xarray. The specs
 eckit cannot build are produced by monkeypatching the per-item extractor, as
 no test file answers one, and the fields which store no increments, or none it
 declares given, are fake ones, as no test file holds every way a message can
-answer nothing. The messages of :class:`TestEncodedSamples` are the only GRIB
-ones which are no files at all: ecCodes makes them in memory out of its own
-samples, so they are neither on the server nor in this repository.
+answer nothing. The messages of :class:`TestEncodedSamples` and
+:class:`TestReducedLlSamples` are the only GRIB ones which are no files at all:
+ecCodes makes them in memory out of its own samples, so they are neither on the
+server nor in this repository.
 :class:`TestGribMessages` hands those files in as the bytes they are, or as a
 ``BytesIO`` of them, which is the input a field cannot be without the reader
 that makes one: its tests therefore need earthkit-data as much as the files of
@@ -732,6 +733,163 @@ class TestFieldIncrements:
         assert self._spec(monkeypatch, field) == {"grid": [5, 5]}
 
 
+# the rows of an octahedral O4 grid, which is at the same time the only spec ecCodes
+# answers for a GRIB reduced_ll message: a list of points per latitude and nothing
+# naming the grid (the reduced_ll probe notes, section 4)
+_REDUCED_PL = [20, 24, 28, 32, 32, 28, 24, 20]
+
+# the rows of the 31-row reduced_ll grid of the same notes (section 5), which are on no
+# Gaussian table at all: eckit builds no grid from them, and the failure to build one
+# tells nothing of the grid the field is on
+_UNBUILDABLE_PL = [8] * 31
+
+
+class TestFieldGridType:
+    """grid_spec refusing a typeless points-per-latitude spec of another grid type.
+
+    The sibling check of :class:`TestFieldIncrements`, on the other way a GRIB
+    message can be at odds with its own spec: a list of points per latitude is the
+    reduced Gaussian spelling of eckit, so the spec a field answers says nothing
+    about which reduced grid it is, and the ``gridType`` of the message is all there
+    is to compare the built grid with. A fake field answers the spec of a reduced_ll
+    message with a gridType of its own: the rows are Gaussian-valid ones, so eckit
+    builds them a reduced Gaussian grid without a word -- with latitudes of 73.8
+    where the equally spaced rows of the same pl begin at 90. Rows no Gaussian table
+    agrees with are refused the same way: what the spec of a reduced_ll field builds
+    is its grid or none of them, and the error says which of the two happened. No
+    increments are read of a spec which spells no ``grid``, and a key a fake field
+    does not hold is answered the way earthkit-data answers one no message holds.
+    """
+
+    @staticmethod
+    def _as_field(monkeypatch):
+        """Take a fake field for a real one, for the rest of the test."""
+        monkeypatch.setattr(from_data, "_is_field", lambda data: isinstance(data, _FakeField))
+
+    @classmethod
+    def _spec(cls, monkeypatch, field):
+        """The gridspec of a fake field, through the public function."""
+        cls._as_field(monkeypatch)
+        return grid_spec(field)
+
+    def test_reduced_ll_refused(self, monkeypatch):
+        """The pl spec of a field the message calls reduced_ll is refused, not built as a Gaussian grid."""
+        field = _FakeField({"pl": _REDUCED_PL}, {"gridType": "reduced_ll"})
+
+        with pytest.raises(ValueError, match="cannot be turned into a grid") as excinfo:
+            self._spec(monkeypatch, field)
+        message = str(excinfo.value)
+        assert "field[0]" in message
+        assert "'reduced_ll'" in message
+        # what the spec does build, and the spec itself: the two grids name themselves in the error
+        assert "'reduced_gg'" in message
+        assert '"pl"' in message
+
+    def test_reduced_gg_rows_pass(self, monkeypatch):
+        """One and the same spec, declared the grid eckit builds from it, is the grid of the field."""
+        field = _FakeField({"pl": _REDUCED_PL}, {"gridType": "reduced_gg"})
+        self._as_field(monkeypatch)
+
+        assert grid_spec(field) == {"pl": _REDUCED_PL}
+        assert grid_object(field).type == "reduced_gg"
+
+    def test_field_answering_no_grid_type_passes(self, monkeypatch):
+        """A field which names no gridType is compared with nothing: its spec stands."""
+        field = _FakeField({"pl": _REDUCED_PL}, {})
+
+        assert self._spec(monkeypatch, field) == {"pl": _REDUCED_PL}
+
+    def test_spec_naming_its_grid_builds_nothing(self, monkeypatch):
+        """The comparison is made where a spec can mean two grids, and nowhere else."""
+        calls = []
+        real = from_data._build_grid
+
+        def spy(spec):
+            calls.append(spec)
+            return real(spec)
+
+        monkeypatch.setattr(from_data, "_build_grid", spy)
+
+        # each of these specs says which grid it is -- a pair of increments is a
+        # lat/lon grid, a truncation a reduced Gaussian one, a type the grid of the
+        # rows it lists -- so none is built
+        assert self._spec(monkeypatch, _FakeField({"grid": [5, 5]}, {"gridType": "regular_ll"})) == {"grid": [5, 5]}
+        assert self._spec(monkeypatch, _FakeField({"grid": "N32"}, {"gridType": "reduced_gg"})) == {"grid": "N32"}
+        typed = {"type": "reduced_ll", "pl": _REDUCED_PL}
+        assert self._spec(monkeypatch, _FakeField(typed, {"gridType": "reduced_ll"})) == typed
+        assert calls == []
+
+        # the one spelling which can mean two grids is built, once
+        field = _FakeField({"pl": _REDUCED_PL}, {"gridType": "reduced_gg"})
+        assert self._spec(monkeypatch, field) == {"pl": _REDUCED_PL}
+        assert calls == [{"pl": _REDUCED_PL}]
+
+    def test_spec_with_a_rotation_builds_nothing(self, monkeypatch):
+        """Rows with a rotation or a projection on them are compared with no gridType.
+
+        What eckit builds out of such a spec is the unrotated grid of its points:
+        the ``reduced_rotated_gg`` of a message would be refused for a name no grid
+        of that spec ever answers, and the check is made where a spec can mean more
+        than one grid and nowhere else.
+        """
+        calls = []
+        real = from_data._build_grid
+
+        def spy(spec):
+            calls.append(spec)
+            return real(spec)
+
+        monkeypatch.setattr(from_data, "_build_grid", spy)
+
+        # (the reduced_rotated_gg of a GRIB message, and a projected grid: the type of
+        # what eckit builds out of either is the name of its points, not the name of
+        # the message, so neither is compared at all)
+        rotated = {"pl": _REDUCED_PL, "rotation": [40.0, -30.0]}
+        assert self._spec(monkeypatch, _FakeField(rotated, {"gridType": "reduced_rotated_gg"})) == rotated
+
+        projected = {"pl": _REDUCED_PL, "projection": {"type": "proj", "target": {"proj": "laea"}}}
+        assert self._spec(monkeypatch, _FakeField(projected, {"gridType": "reduced_ll"})) == projected
+
+        assert calls == []
+
+    def test_reduced_ll_rows_eckit_builds_no_grid_from_are_refused_too(self, monkeypatch):
+        """Rows no Gaussian table agrees with are refused with the same message.
+
+        Neither branch of the check is a silent one: no grid was built for the field
+        which declares this gridType, and the error says so instead of naming a type
+        it did not build.
+        """
+        field = _FakeField({"pl": _UNBUILDABLE_PL}, {"gridType": "reduced_ll"})
+        self._as_field(monkeypatch)
+
+        for function in (grid_spec, grid_object):
+            with pytest.raises(ValueError, match="cannot be turned into a grid") as excinfo:
+                function(field)
+            message = str(excinfo.value)
+            assert "field[0]" in message
+            assert "'reduced_ll'" in message
+            assert '"pl"' in message
+            # what the spec did build: nothing, which the error says instead of a type
+            assert "no grid at all" in message
+            assert "'reduced_gg'" not in message
+
+    def test_rows_of_another_grid_type_keep_their_own_error(self, monkeypatch):
+        """Unbuildable rows on a field which names a Gaussian grid are refused by eckit alone.
+
+        The guard has nothing to say about a spec whose gridType eckit cannot be
+        asked for: :func:`grid_spec` keeps answering the dict, as it does for every
+        spec eckit cannot build, and :func:`grid_object` reports the assertion it is
+        refused by -- the clear error it was before anything compared a gridType.
+        """
+        rows = {"pl": _UNBUILDABLE_PL}
+        field = _FakeField(rows, {"gridType": "reduced_gg"})
+        self._as_field(monkeypatch)
+
+        assert grid_spec(field) == rows
+        with pytest.raises(ValueError, match="eckit cannot build a Grid"):
+            grid_object(field)
+
+
 @pytest.mark.skipif(NO_EKD, reason="No access to earthkit-data")
 @pytest.mark.skipif(eccodes is None, reason="No access to ecCodes")
 class TestEncodedSamples:
@@ -836,6 +994,166 @@ class TestEncodedSamples:
 
         with pytest.raises(ValueError, match="contradict"):
             grid_object(field)
+
+
+@pytest.mark.skipif(NO_EKD, reason="No access to earthkit-data")
+@pytest.mark.skipif(eccodes is None, reason="No access to ecCodes")
+class TestReducedLlSamples:
+    """grid_spec and grid_object on a GRIB message of the reduced_ll gridType.
+
+    The one GRIB grid whose spec says nothing of what it is. ecCodes knows the
+    gridType -- it reads the equally spaced latitudes of such a message back, pole to
+    pole -- and answers its grid as a list of points per latitude, which is the
+    reduced Gaussian spelling of eckit. The spec path used to follow that spelling in
+    silence: the grid of such a field came back the reduced Gaussian one of the same
+    rows, whose northernmost latitude is 73.8 degrees and not the 90 the field
+    carries, or, for row counts no Gaussian table agrees with, the assertion eckit
+    refuses them with (the reduced_ll probe notes, sections 4 and 5). Both are refused
+    by name now: such a field is on the grid its gridType says, and no reading of its
+    rows puts it there -- which the error says too, the grid it built named in one case
+    and the lack of one in the other. No sample of the grid exists, so the message is
+    the regular lat/lon surface sample with its grid keys replaced, and its values are
+    the latitude of their own row.
+    """
+
+    @staticmethod
+    def _message(pl):
+        """The bytes of a GRIB1 reduced_ll message on the equally spaced rows of ``pl``."""
+        message = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib1")
+        try:
+            eccodes.codes_set(message, "gridType", "reduced_ll")
+            eccodes.codes_set(message, "Nj", len(pl))
+            # north to south, one full circle of longitudes: the only area a reduced
+            # grid of these rows is on. The step of that circle is the one of its
+            # densest row, the equatorial one: ecCodes reads any other as a span short
+            # of the circle, and answers an "area" of its own in the spec
+            eccodes.codes_set(message, "latitudeOfFirstGridPointInDegrees", 90)
+            eccodes.codes_set(message, "latitudeOfLastGridPointInDegrees", -90)
+            eccodes.codes_set(message, "jDirectionIncrementInDegrees", 180.0 / (len(pl) - 1))
+            eccodes.codes_set(message, "longitudeOfFirstGridPointInDegrees", 0)
+            step = 360.0 / max(pl)
+            eccodes.codes_set(message, "longitudeOfLastGridPointInDegrees", 360 - step)
+            eccodes.codes_set(message, "iDirectionIncrementInDegrees", step)
+            eccodes.codes_set_long_array(message, "pl", pl)
+            latitudes = [90.0 - 180.0 * row / (len(pl) - 1) for row in range(len(pl)) for _ in range(pl[row])]
+            eccodes.codes_set_double_array(message, "values", latitudes)
+            return eccodes.codes_get_message(message)
+        finally:
+            eccodes.codes_release(message)
+
+    @classmethod
+    def _field(cls, pl=_REDUCED_PL):
+        """A field of one of those messages."""
+        import earthkit.data as ekd
+
+        return ekd.from_source("memory", cls._message(pl)).to_fieldlist()[0]
+
+    @staticmethod
+    def _reduced_gg_field():
+        """A field of the reduced Gaussian sample message: the pl list the gridType agrees with."""
+        import earthkit.data as ekd
+
+        message = eccodes.codes_grib_new_from_samples("reduced_gg_sfc_grib1")
+        try:
+            raw = eccodes.codes_get_message(message)
+        finally:
+            eccodes.codes_release(message)
+        return ekd.from_source("memory", raw).to_fieldlist()[0]
+
+    def test_the_premise_of_the_message(self):
+        """What the message is, and what ecCodes and eckit make of it: the ground of the checks below."""
+        field = self._field()
+
+        assert field.metadata("gridType") == "reduced_ll"
+        assert field.geography.grid_spec() == {"pl": _REDUCED_PL}
+        assert field.metadata("numberOfDataPoints") == sum(_REDUCED_PL)
+        # the field's own northern latitude is the pole ...
+        assert np.nanmax(field.geography.latlons()[0]) == pytest.approx(90.0)
+        # ... and the grid its spec spells, which eckit builds without a word, is not on it
+        gaussian = from_data._build_grid({"pl": _REDUCED_PL})
+        assert gaussian.type == "reduced_gg"
+        assert np.nanmax(gaussian.to_latlons()[0]) == pytest.approx(73.799, abs=1e-3)
+
+    @pytest.mark.parametrize("as_message", [False, True], ids=["field", "message"])
+    def test_both_public_functions_refuse_it(self, as_message):
+        """Neither hands out the pl dict of a field which is not on the grid that dict spells."""
+        data = self._message(_REDUCED_PL) if as_message else self._field()
+
+        for function in (grid_spec, grid_object):
+            with pytest.raises(ValueError, match="cannot be turned into a grid") as excinfo:
+                function(data)
+            message = str(excinfo.value)
+            assert "field[0]" in message
+            # the two grids the field and its spec mean name one another in the error
+            assert "'reduced_ll'" in message
+            assert "'reduced_gg'" in message
+            assert '"pl"' in message
+
+    @pytest.mark.parametrize("as_message", [False, True], ids=["field", "message"])
+    def test_rows_on_no_gaussian_table_are_refused_the_same_way(self, as_message):
+        """The 31-row reduced_ll message of the probe notes: its rows build no grid, and are refused all the same.
+
+        Eckit refuses those rows with an assertion of its own, on the counts of a
+        Gaussian grid it tried to make of them. What the field is on is still the
+        equally spaced grid its gridType names, so both functions say that, and
+        :func:`grid_spec` no longer answers a spec of points which are on no grid it
+        can name.
+        """
+        data = self._message(_UNBUILDABLE_PL) if as_message else self._field(_UNBUILDABLE_PL)
+        if not as_message:
+            # (what the message is: the premise the refusal is made on)
+            assert data.metadata("gridType") == "reduced_ll"
+            assert data.geography.grid_spec() == {"pl": _UNBUILDABLE_PL}
+            assert data.metadata("numberOfDataPoints") == sum(_UNBUILDABLE_PL)
+
+        for function in (grid_spec, grid_object):
+            with pytest.raises(ValueError, match="cannot be turned into a grid") as excinfo:
+                function(data)
+            message = str(excinfo.value)
+            assert "field[0]" in message
+            assert "'reduced_ll'" in message
+            assert "no grid at all" in message
+            # the guard's error, not the bare assertion of the build it could not make
+            assert "eckit cannot build a Grid" not in message
+
+    def test_a_fieldlist_names_the_field_which_is_on_no_such_grid(self):
+        """Of a list of valid fields and one reduced_ll one, the message names the position of the last."""
+        import earthkit.data as ekd
+
+        good = self._reduced_gg_field()
+        bad = self._field()
+        # (the list, the position of its reduced_ll field in it)
+        cases = [
+            (ekd.FieldList.from_fields([good, bad]), 1),
+            (ekd.FieldList.from_fields([bad, good]), 0),
+        ]
+
+        for fields, index in cases:
+            for function in (grid_spec, grid_object):
+                with pytest.raises(ValueError, match="cannot be turned into a grid") as excinfo:
+                    function(fields)
+                assert f"field[{index}]" in str(excinfo.value)
+
+    def test_use_first_refuses_only_the_field_it_reads(self):
+        """The check is one field's: with a good field first, the reduced_ll one is never read."""
+        import earthkit.data as ekd
+
+        good = self._reduced_gg_field()
+        bad = self._field()
+
+        assert grid_spec(ekd.FieldList.from_fields([good, bad]), use_first=True) == {"grid": "N32"}
+        with pytest.raises(ValueError, match="cannot be turned into a grid"):
+            grid_spec(ekd.FieldList.from_fields([bad, good]), use_first=True)
+
+    def test_the_valid_reduced_gg_field_is_untouched(self):
+        """A Gaussian grid whose rows answer its own truncation keeps spec and grid as they were."""
+        field = self._reduced_gg_field()
+
+        assert field.metadata("gridType") == "reduced_gg"
+        assert grid_spec(field) == {"grid": "N32"}
+        grid = grid_object(field)
+        assert grid.type == "reduced_gg"
+        assert grid.size() == 6114
 
 
 # A projected GRIB grid whose type is named after its projection (lambert, mercator,

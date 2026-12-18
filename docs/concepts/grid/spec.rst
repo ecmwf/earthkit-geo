@@ -50,10 +50,10 @@ The other keys of a spec are therefore of two kinds:
 
 - **Keys common to a concept**, understood by every type of that concept: ``area``, ``projection``,
   ``figure`` and ``order`` for grids, and ``figure`` for projections.
-- **Type-specific keys**, understood only by the type that defines them: ``pl`` for reduced Gaussian
-  grids, ``Nside`` for HEALPix, and ``bounding_box_xy`` for projected grids; ``lat_1`` and ``lat_2`` for
-  Lambert conformal conic projections, ``south_pole`` for rotations, and ``source`` and ``target``
-  for PROJ-based projections.
+- **Type-specific keys**, understood only by the type that defines them: ``pl`` for reduced
+  grids (``reduced_gg``, ``reduced_ll``), ``Nside`` for HEALPix, and ``bounding_box_xy``
+  for projected grids; ``lat_1`` and ``lat_2`` for Lambert conformal conic projections,
+  ``south_pole`` for rotations, and ``source`` and ``target`` for PROJ-based projections.
 
 The same key can even mean different things to different types: ``grid: [1, 1]`` gives the increments
 in degrees of a ``regular_ll`` grid, while ``grid: [1000, 1000]`` gives the increments in metres of a
@@ -189,7 +189,8 @@ store and exchange:
 
 - **Round trip.** Building a grid from its canonical spec gives an equal grid with the same points in
   the same order: ``Grid(grid.spec) == grid``. The test suites check this across grid types and
-  orders.
+  orders. The exception, in eckit 2.5.1.38, is ``reduced_ll``: its canonical spec is a bare
+  ``pl``, which is the spelling of a reduced Gaussian grid (:ref:`grid-reduced-ll`).
 - **Identity.** Equality, and the uid of grids generated from parameters, are defined by the
   canonical spec.
 
