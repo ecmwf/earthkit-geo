@@ -21,7 +21,7 @@ The points of a grid are numbered, and the *order* says how. Iteration, ``to_lat
      - ``i+-j-``, ``i+-j+``, ``i-+j-``, ``i-+j+``
      - ``j+-i+``, ``j+-i-``, ``j-+i+``, ``j-+i-``
 
-**Reduced Gaussian grids** (``reduced_gg``) are numbered by rows, in one direction only: their order is always ``i+j-``.
+**Reduced grids** (``reduced_gg``, ``reduced_ll``) are numbered by rows, in one direction only: their order is always ``i+j-``. For ``reduced_ll`` in eckit 2.5.1.38 the key is not read at all: any value, even an unknown one, gives ``i+j-`` (:ref:`grid-reduced-ll`).
 
 **HEALPix grids** are numbered in ``ring`` order (the default) or ``nested`` order (:ref:`grid-healpix`).
 

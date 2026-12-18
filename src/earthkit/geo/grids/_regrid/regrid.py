@@ -156,7 +156,7 @@ def regrid(
     h = get_data_handler(data)
     if h is None:
         if _is_array(data):
-            txt = f"Unsupported data type={type(data)}. Use earthkit.geo.grids.regrid.array.regrid() for arrays"
+            txt = f"Unsupported data type={type(data)}. Use earthkit.geo.grids.array.regrid() for arrays"
         else:
             txt = f"Unsupported type={type(data)}"
         raise ValueError(txt)

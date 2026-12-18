@@ -17,6 +17,9 @@ sense for a particular family of grids, and are more specialised concepts of
    * - :ref:`grid-gaussian`
      - ``regular_gg``, ``reduced_gg``
      - Gaussian ``N``, the latitude point counts ``pl``
+   * - :ref:`grid-reduced-ll`
+     - ``reduced_ll``
+     - ``pl`` on equally spaced latitudes
    * - :ref:`grid-regular-ll`
      - ``regular_ll``, ``arakawa_c``, ``arakawa_c_um``
      - increments, reference point, staggering and ``arrangement``
@@ -38,6 +41,7 @@ sense for a particular family of grids, and are more specialised concepts of
    :maxdepth: 2
 
    gaussian
+   reduced_ll
    regular_ll
    projected
    healpix
