@@ -10,7 +10,7 @@
 
 :meth:`XarrayDataHandler.get_grid` finds the ``eckit.geo.Grid`` an
 ``xarray.Dataset`` or ``xarray.DataArray`` is defined on, using
-:func:`~earthkit.geo.grids._data.xarray.loader.variables` (an explicit
+:func:`~earthkit.geo.grids.xarray.loader.variables` (an explicit
 ``in_grid`` takes precedence over the data). It is reached through the shared
 resolver :func:`get_grid_from_data`, which dispatches xarray objects to this
 handler.

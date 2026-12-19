@@ -45,14 +45,21 @@ grid, property checks only -- and ``test_regrid_fieldlist_grib_spectral_needs_gr
 -- a stub backend without ``regrid_grib`` must refuse spectral input with a clear ValueError;
 and the §E regression ``test_regrid_fieldlist_grib_projected_array_path`` -- a projected
 ``lambert_conformal.grib`` whose field is given a grid spec must stay on the array path,
-shown with a spy backend and checked with property checks only.
-Of these, all but the marks, the smoke test and the three regressions are dependency-free --
-the table check and the three rule checks hold without ``mir`` and without earthkit-data,
-which is what keeps the default suite saying something about the matrix on a machine that
-cannot run it; only ``test_regrid_fieldlist_grib_case_marks`` (``cases()`` resolves the
-exception classes of the BROKEN entries), the smoke test and the three regressions need the
-GRIB stack and skip when it is missing (``test_regrid_fieldlist_grib_spectral_nearest_10x10``
-and the §E regression also need ``mir``, the backend test does not).
+shown with a spy backend and checked with property checks only; and the two regressions of
+the reduced_ll probe notes -- ``test_regrid_fieldlist_grib_reduced_ll_field_to_ll``, a GRIB
+``reduced_ll`` field, the one field whose gridspec earthkit-geo refuses, regridded by MIR's
+own GRIB reading, and ``test_regrid_fieldlist_grib_array_error_names_the_array_entry_point``,
+the module the refusal of a raw array names, which has to be one which answers.
+Of these, the table check and the three rule checks hold without ``mir`` and without
+earthkit-data, which is what keeps the default suite saying something about the matrix on a
+machine that cannot run it, and so does the array-error regression: a bare array is refused
+while the data handler is looked up, before a backend is asked of anything. Only
+``test_regrid_fieldlist_grib_case_marks`` (``cases()`` resolves the exception classes of the
+BROKEN entries), the smoke test and the four regressions of the GRIB stack -- the two
+spectral ones, the §E one and the reduced_ll one -- need the stack and skip when it is
+missing (``test_regrid_fieldlist_grib_spectral_nearest_10x10``, the §E regression and the
+reduced_ll regression also need ``mir``, the backend test does not, and the reduced_ll one
+makes its message with ``eccodes``, which is skipped without it).
 
 *long* (``-E long``, marked ``long_test``) -- the matrix ``test_regrid_fieldlist_grib_matrix``,
 the file check ``test_regrid_fieldlist_grib_files`` and the negative set
@@ -141,11 +148,15 @@ import numpy as np
 import pytest
 from regrid_common import (
     CACHE_ROOT,
+    GRIB_COMPARE_DRIFT_PREFIX,
     KWARG_ALIASES,
     REGRID_TEST_DATA_ENV,
+    GribCompareDrift,
     assert_nearest_ties,
     data_path,
+    expect_grib_compare_drift,
     get_interpolation,
+    grib_compare_drift_segments,
     legacy_values,
     load_values,
     requires_ekd,
@@ -178,6 +189,12 @@ from regrid_grib_cases import (
 from earthkit.geo import regrid
 from earthkit.geo.grids._data.fieldlist.grib import PROJECTED_GRID_TYPES
 from earthkit.geo.utils.testing import NO_EKD
+
+try:
+    import eccodes
+except ImportError:
+    # only the reduced_ll message of the last regression is made with it
+    eccodes = None
 
 if not NO_EKD:
     from earthkit.data import create_fieldlist, from_source
@@ -700,11 +717,12 @@ def test_regrid_fieldlist_grib_table():
 
 @requires_ekd
 def test_regrid_fieldlist_grib_case_marks():
-    """``cases()`` walks the table in order and carries the xfail mark of every BROKEN and known-bug triple.
+    """``cases()`` walks the table in order and carries the xfail mark of every BROKEN, known-bug and L-K triple.
 
     Marked ``requires_ekd`` because ``cases()`` resolves the exception class each BROKEN "raises"
     entry names, and such a class may come from ``gribapi`` (earthkit-data's GRIB stack); the
-    BROKEN entries left today name builtins only. No other test looks at the ids and marks the
+    BROKEN entries left today name builtins only. It also reads ``regrid_common``, so the guard
+    class of the L-K marks is importable. No other test looks at the ids and marks the
     matrix is parametrised with.
     """
     params = list(cases())
@@ -728,6 +746,21 @@ def test_regrid_fieldlist_grib_case_marks():
             assert xfail[0].kwargs.get("strict") is True, f"{param.values[0]}: a known-bug xfail must be strict"
             assert "raises" not in xfail[0].kwargs, f"{param.values[0]}: a known-bug xfail must not name an exception"
             assert "run" not in xfail[0].kwargs, f"{param.values[0]}: a known-bug case must really run"
+        elif isinstance(entry, Expected) and entry.xfail:
+            assert len(xfail) == 1, f"{param.values[0]}: {len(xfail)} xfail marks, one expected"
+            assert xfail[0].kwargs.get("strict") is True, f"{param.values[0]}: an L-K xfail must be strict"
+            assert xfail[0].kwargs.get("raises") is GribCompareDrift, (
+                f"{param.values[0]}: an L-K xfail must name GribCompareDrift, the exception "
+                "regrid_common.expect_grib_compare_drift raises for the recorded comparison failure"
+            )
+            assert "run" not in xfail[0].kwargs, f"{param.values[0]}: an L-K case must really run"
+            reason = xfail[0].kwargs.get("reason", "")
+            assert reason.startswith(GRIB_COMPARE_DRIFT_PREFIX), (
+                f"{param.values[0]}: an L-K reason must start with {GRIB_COMPARE_DRIFT_PREFIX!r}, got {reason[:60]!r}"
+            )
+            assert grib_compare_drift_segments(reason), (
+                f"{param.values[0]}: an L-K reason carries no segments: {reason!r}"
+            )
         else:
             assert not xfail, f"{param.values[0]}: a triple the table marks neither BROKEN nor KnownBug is xfailed"
 
@@ -1103,6 +1136,103 @@ def test_regrid_fieldlist_grib_projected_array_path(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# the two regressions of the reduced_ll probe notes: the module the array error of
+# this entry point names, and the GRIB input whose gridspec builds no grid of it
+# ---------------------------------------------------------------------------
+
+
+def test_regrid_fieldlist_grib_array_error_names_the_array_entry_point():
+    """The error of a raw array on this entry point names a module which answers.
+
+    Values which are an ndarray are regridded by :func:`earthkit.geo.grids.array.regrid`, and
+    the refusal which sends the caller there used to name ``earthkit.geo.grids.regrid.array``,
+    a path no module is importable under. Dependency-free on purpose: the refusal is what the
+    handler lookup of a bare array answers, before any backend, any earthkit-data and any
+    xarray is asked of anything.
+    """
+    with pytest.raises(ValueError, match="earthkit.geo.grids.array.regrid") as excinfo:
+        regrid(np.zeros(_GLOBAL_10X10_SHAPE), out_grid=_GLOBAL_10X10_SPEC)
+
+    assert "earthkit.geo.grids.regrid.array" not in str(excinfo.value)
+
+
+# the rows of an octahedral O4 grid, which is the grid of the probe notes' reduced_ll
+# message: the same counts, on equally spaced latitudes instead of Gaussian ones
+_REDUCED_LL_PL = [20, 24, 28, 32, 32, 28, 24, 20]
+
+
+def _reduced_ll_field():
+    """A field of a GRIB1 message on the reduced_ll grid, made in memory.
+
+    No sample of the grid exists, so this is the regular lat/lon surface sample with its grid
+    keys replaced -- the recipe of the probe notes, section 4: the rows of the pl, the
+    latitudes equally spaced between the poles, one full circle of longitudes, and as values
+    the latitude of their own row. The same builder stands in tests/grid/test_grid_from_data.py
+    where the gridspec of this field is the subject; here the field is the input of a regrid.
+    """
+    message = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib1")
+    try:
+        eccodes.codes_set(message, "gridType", "reduced_ll")
+        eccodes.codes_set(message, "Nj", len(_REDUCED_LL_PL))
+        eccodes.codes_set(message, "latitudeOfFirstGridPointInDegrees", 90)
+        eccodes.codes_set(message, "latitudeOfLastGridPointInDegrees", -90)
+        eccodes.codes_set(message, "jDirectionIncrementInDegrees", 180.0 / (len(_REDUCED_LL_PL) - 1))
+        eccodes.codes_set(message, "longitudeOfFirstGridPointInDegrees", 0)
+        eccodes.codes_set(message, "longitudeOfLastGridPointInDegrees", 350)
+        eccodes.codes_set(message, "iDirectionIncrementInDegrees", 10)
+        eccodes.codes_set_long_array(message, "pl", _REDUCED_LL_PL)
+        latitudes = [
+            90.0 - 180.0 * row / (len(_REDUCED_LL_PL) - 1)
+            for row in range(len(_REDUCED_LL_PL))
+            for _ in range(_REDUCED_LL_PL[row])
+        ]
+        eccodes.codes_set_double_array(message, "values", latitudes)
+        raw = eccodes.codes_get_message(message)
+    finally:
+        eccodes.codes_release(message)
+
+    return from_source("memory", raw).to_fieldlist()[0]
+
+
+@requires_mir
+@requires_ekd
+@pytest.mark.skipif(eccodes is None, reason="No access to ecCodes")
+def test_regrid_fieldlist_grib_reduced_ll_field_to_ll():
+    """Fast regression of the reduced_ll probe: a field with no usable gridspec regrids.
+
+    What ecCodes answers for a GRIB ``reduced_ll`` message as its grid spec is the typeless
+    list of its points per latitude: the reduced Gaussian spelling of eckit, and the grid the
+    field is *not* on -- which is why :func:`earthkit.geo.grids.grid_spec` refuses the field
+    (the guard, tested in tests/grid/test_grid_from_data.py). Nothing here reads that spec: a
+    GRIB field goes to MIR's own GRIB reading, which takes the equally spaced latitudes the
+    message carries. The values of this input are the latitude of their own row, so the 10x10
+    result is the 10x10 latitudes again -- within a degree of them, a fraction of the 25.7
+    degrees between two source rows, and the agreement the reduced Gaussian reading of the same
+    rows could not answer: the northernmost latitude of that grid is 73.8 degrees, where the
+    ramp this message carries says 90.
+    """
+    from earthkit.geo.grids import grid_spec
+
+    field = _reduced_ll_field()
+    assert field.metadata("gridType") == "reduced_ll"
+
+    # the input is the field whose own spec the guard refuses: regrid never looks at it
+    with pytest.raises(ValueError, match="cannot be turned into a grid"):
+        grid_spec(field)
+
+    out = regrid(field, out_grid=_GLOBAL_10X10_SPEC, interpolation="linear")
+
+    values = np.asarray(out.to_numpy())
+    assert values.shape == _GLOBAL_10X10_SHAPE, f"shape {values.shape}"
+    assert out.metadata("gridType") == "regular_ll"
+    _assert_gridspec(out.geography.grid_spec(), _GLOBAL_10X10_SPEC, "reduced_ll -> 10x10 gridspec")
+    assert not np.isnan(values).any(), f"{int(np.isnan(values).sum())} NaN values in the result"
+
+    expected = np.repeat(np.arange(90.0, -91.0, -10.0), 36).reshape(_GLOBAL_10X10_SHAPE)
+    np.testing.assert_allclose(values, expected, atol=1.0)
+
+
+# ---------------------------------------------------------------------------
 # the long matrix: one case per (interpolation, file, target) triple
 # ---------------------------------------------------------------------------
 
@@ -1155,11 +1285,17 @@ def test_regrid_fieldlist_grib_files():
 @pytest.mark.long_test
 @pytest.mark.timeout(300, method="thread")
 @pytest.mark.parametrize("key", _matrix_params())
-def test_regrid_fieldlist_grib_matrix(key):
+def test_regrid_fieldlist_grib_matrix(request, key):
     """Regrid one whole GRIB fieldlist onto one target and check it against the table and MIR.
 
     Parameters
     ----------
+    request : pytest.FixtureRequest
+        Passed to ``regrid_common.expect_grib_compare_drift`` around the comparison step:
+        an L-K-marked triple (finding L-K, a drifted reference npz) xfails only when that
+        very comparison fails with the recorded text; everything else the case does -- the
+        regridding, the reference load and every table check -- fails for real. An
+        unmarked case runs the comparison unguarded.
     key : tuple
         The (canonical interpolation, filename, target id) triple of the case, from
         ``regrid_grib_cases.cases()``. A BROKEN triple brings its xfail mark with it: a
@@ -1247,22 +1383,39 @@ def test_regrid_fieldlist_grib_matrix(key):
         ref = reference[index]
         assert ref.shape == shape, f"{where}: the reference has {ref.shape}, the result {shape}"
 
-        if interpolation == "nearest-neighbour":
-            try:
-                compare(values, ref)
-            except AssertionError:
-                # the only accepted reason for a difference is a tie: a source point as near to
-                # this target point as the nearest one. Both grids are the points themselves: the
-                # tie is a question about points and the coordinate mode asks nothing else, so it
-                # covers every grid of the matrix, the projected inputs among them.
-                assert_nearest_ties(
-                    values,
-                    ref,
-                    in_values[index],
-                    _field_points(in_fields[index], f"{where} input"),
-                    _field_points(field, where),
-                    context=where,
+        def compare_with_reference():
+            """The comparison rule of the interpolation, the guarded step of an L-K case."""
+            if interpolation == "nearest-neighbour":
+                try:
+                    compare(values, ref)
+                except AssertionError:
+                    # the only accepted reason for a difference is a tie: a source point as near to
+                    # this target point as the nearest one. Both grids are the points themselves: the
+                    # tie is a question about points and the coordinate mode asks nothing else, so it
+                    # covers every grid of the matrix, the projected inputs among them.
+                    assert_nearest_ties(
+                        values,
+                        ref,
+                        in_values[index],
+                        _field_points(in_fields[index], f"{where} input"),
+                        _field_points(field, where),
+                        context=where,
+                    )
+            else:
+                # the pole rows of a global regular lat-lon result are machine dependent, and only
+                # a result the table records as the whole unclipped 10x10 grid may skip them
+                skip = (
+                    target_id == "10x10" and shape == _GLOBAL_10X10_SHAPE and _is_global_10x10(entry.grid_specs[index])
                 )
+                compare(values, ref, skip_pole_rows=skip)
+
+        # the L-K guard (regrid_common.expect_grib_compare_drift): on a triple the table marks for
+        # a drifted reference only the RECORDED comparison failure becomes the GribCompareDrift its
+        # mark accepts -- a different AssertionError (some other check broke, the comparison failed
+        # another way) and any other error propagate and fail the case for real. Unmarked, unguarded.
+        expect_grib_compare_drift(request, compare_with_reference)
+
+        if interpolation == "nearest-neighbour":
             # independent of the reference: a nearest result only moves values around, and the
             # only deviation allowed for it is the one the two GRIB packings can explain -- not
             # checked for a spectral input (GRIB gridType "sh"): the field's array holds
@@ -1270,11 +1423,6 @@ def test_regrid_fieldlist_grib_matrix(key):
             # members of it
             if in_fields[index].metadata("gridType") != "sh":
                 _assert_values_from_input(values, in_values[index], where, _packing_allowance(field, in_fields[index]))
-        else:
-            # the pole rows of a global regular lat-lon result are machine dependent, and only
-            # a result the table records as the whole unclipped 10x10 grid may skip them
-            skip = target_id == "10x10" and shape == _GLOBAL_10X10_SHAPE and _is_global_10x10(entry.grid_specs[index])
-            compare(values, ref, skip_pole_rows=skip)
 
     assert out.metadata(METADATA_KEYS) == metadata_ref, f"{key}: the regridding changed param, level, date or time"
 

@@ -39,7 +39,7 @@ Every grid understands these keys, whatever its type:
      - Type-specific
      - The numbering of the points (:ref:`grid-order`)
    * - ``projection``
-     - Projection spec, or projection name
+     - Projection spec (with its own ``type``)
      - Default projection
      - :ref:`grid-projection`
    * - ``rotation``
@@ -163,10 +163,74 @@ Alias ``reduced_rotated_gg``. Names ``O<N>`` (octahedral) and ``N<N>`` (classica
      -
      -
    * - ``order``
-     - ``i+j-``, ``i+j+``, ``i-j-`` or ``i-j+``
+     - ``i+j-`` (fixed; other orders are ignored)
      - ``i+j-``
 
 Canonical form: ``{grid: O<N>}`` or ``{grid: N<N>}``, with ``pl`` when neither octahedral nor classical.
+
+``reduced_ll`` — reduced latitude–longitude grid
+-------------------------------------------------
+
+See :ref:`grid-reduced-ll`.
+
+Names ``O<N>`` (octahedral) and ``N<N>`` (classical), and the shortcut ``N: <N>``, give
+the row lengths, as for ``reduced_gg``; written with them, the ``type`` is required,
+because on its own each of them means a reduced Gaussian grid.
+
+.. list-table::
+   :widths: 25 40 35
+   :header-rows: 1
+
+   * - Key
+     - Value
+     - Default
+   * - ``pl``
+     - Points per latitude, one value per row, from north to south
+     - From the name
+   * - ``N``, ``grid``
+     - ``O<N>``, ``N<N>``: the name gives ``pl``
+     - —
+   * - ``area``
+     - Latitude range; the longitudes must cover the whole globe
+     - Global
+   * - ``projection``, ``rotation``, ``figure``
+     -
+     -
+   * - ``order``
+     - ``i+j-`` (fixed; other orders are ignored)
+     - ``i+j-``
+
+Canonical form: ``{pl: [...]}``, with ``area``, ``projection`` and ``figure`` when not
+the defaults.
+
+The limitations below are properties of eckit 2.5.1.38, and of MIR 1.30.2.38 where
+regridding is mentioned:
+
+- the canonical form leaves out the ``type``, and a bare ``pl`` is the spelling of a
+  reduced Gaussian grid. So a ``reduced_ll`` grid cannot be rebuilt from its own spec:
+  ``Grid(grid.spec)`` and ``Grid(uid=grid.uid)`` build, or try to build, a
+  ``reduced_gg`` grid instead. ``to_unstructured_ll()`` is the way to move such a grid
+  (:ref:`grid-reduced-ll`);
+- ``order`` is not read: every value, even an unknown one, gives ``i+j-``
+  (:ref:`grid-order`);
+- regridding does not accept a grid of this type as its input: the spec is refused as
+  an unsupported grid type, and a ``Grid`` object is read through its canonical spec, so
+  it fails as above. A field already written on such a grid is regridded correctly,
+  because that path reads the message rather than a spec;
+- as a regridding output grid it fails silently instead: a ``pl`` which is also valid
+  for a reduced Gaussian grid gives a ``reduced_gg`` grid, with Gaussian latitudes and
+  no error, while any other row count gives an assertion error;
+- rows shorter than two points are best avoided: ``pl=[1]`` is rejected at
+  construction, while ``pl=[1, 1]`` builds and then stops the process as soon as its
+  points are wanted. A negative value in ``pl`` does the same. These two are aborts,
+  not errors Python can catch;
+- a GRIB field on this grid: ecCodes names the type in ``gridType``, but the spec it
+  reports is the typeless ``{pl: [...]}``, so earthkit-geo raises an error for such a
+  field.
+
+Data whose points arrive as flat ``latitude`` and ``longitude`` coordinates, as from
+xarray, are read as an ``unstructured_ll`` grid of those points
+(:ref:`grid-unstructured`).
 
 ``HEALPix`` — HEALPix grid
 --------------------------
@@ -199,7 +263,8 @@ Canonical form: ``{grid: H<Nside>}``, with ``order: nested`` when nested.
 
 See :ref:`grid-projected`.
 
-Implied by ``x`` and ``y``, or by a ``type`` that names a projection.
+Registered under names such as ``swisslv95`` and ``swisslv03``, which supply the projection;
+otherwise written explicitly with ``type: regular_xy``.
 
 .. list-table::
    :widths: 25 40 35
@@ -208,36 +273,31 @@ Implied by ``x`` and ``y``, or by a ``type`` that names a projection.
    * - Key
      - Value
      - Default
-   * - ``x``, ``y``
-     - ``[start, stop, step]``, stop included
-     - Required (or ``grid`` and ``bounding_box_xy``)
    * - ``grid``
      - ``[dx, dy]``, positive
-     - —
+     - Required
    * - ``bounding_box_xy``
      - ``[min_x, min_y, max_x, max_y]``
-     - —
-   * - ``false_xy``
-     - ``[x0, y0]``, false easting and northing
-     - ``[0, 0]``
-   * - ``false_lonlat``
-     - ``[lon, lat]`` of the grid origin
-     - —
+     - Required (with registered names, instead, ``x`` and ``y``: ``[start, stop, step]``, stop
+       included)
    * - ``projection``
-     - From ``(x, y)`` to ``(lon, lat)``
-     - None (plain Cartesian points)
+     - Maps ``(lon, lat)`` to ``(x, y)``; the grid applies it the other way round
+     - ``eqc`` (``x`` and ``y`` in degrees)
    * - ``order``
-     - Consistent with the directions of ``x`` and ``y``
-     - From the directions
+     - Any regular scanning mode; with ``x`` and ``y``, consistent with their directions
+     - ``i+j-``
 
-Canonical form: ``{x: [...], y: [...]}``, with ``false_xy``, ``projection`` and ``order`` when not the defaults. Catalogue examples: ``LAEA-EFAS-5km``, ``swisslv95``.
+Canonical form: ``{type: regular_xy, grid: [dx, dy], bounding_box_xy: [...], shape: [nx, ny]}``, with
+``projection``, ``figure``, ``area`` and ``order`` when not the defaults. The registered names give a
+full national grid, e.g. ``Grid("swisslv95")``.
 
 ``unstructured_ll`` — unstructured grid
 ---------------------------------------
 
 See :ref:`grid-unstructured`.
 
-Alias ``unstructured``. Shortcut ``latitudes`` and ``longitudes``. Also the result of ``to_unstructured_ll()`` and ``cropped_unstructured_ll()`` (:ref:`grid-as-unstructured`).
+Alias ``unstructured``. Shortcut ``latitudes`` and ``longitudes``. Also the result of
+``to_unstructured_ll()`` (:ref:`grid-as-unstructured`).
 
 .. list-table::
    :widths: 25 40 35

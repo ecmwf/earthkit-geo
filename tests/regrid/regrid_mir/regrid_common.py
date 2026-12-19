@@ -82,6 +82,23 @@ rules of the two bullets below are the revised ones of plan task T8)
     ``pytest.mark.skipif(NO_EKD, reason="No earthkit-data available")``; the
     flags ``NO_MIR``, ``NO_EKD`` and ``IN_GITHUB`` are re-exported for tests
     that compose their own skipif conditions.
+``MIR_NO_ROTATION_SPEC`` and friends, ``known_upstream_xfail`` and
+``expect_upstream_bug`` (see "Known upstream bug marks" below)
+    Ready-made ``xfail(raises=RuntimeError, strict=True)`` marks for the
+    eckit/MIR errors the triage recorded -- each reason quotes the exact error
+    text the bug raises -- and the guard that runs a marked test's backend call:
+    only the registered error passes through as the RuntimeError the mark
+    matches, any other exception (an unregistered error, a missing reference)
+    stays a real failure.
+``GribCompareDrift`` and ``expect_grib_compare_drift`` (see "GRIB compare-drift
+    marks" below)
+    The counterpart for the GRIB matrix's L-K reference-drift marks: the mark
+    is ``xfail(raises=GribCompareDrift, strict=True)`` with the recorded
+    comparison failure in its reason, and the guard runs the matrix test's
+    comparison step so only an ``AssertionError`` carrying every recorded
+    segment (message or exception chain) turns into the ``GribCompareDrift``
+    the mark accepts -- a missing reference file, a backend error or any other
+    failed check stays a real failure.
 ``data_path(kind, *parts, source=..., subfolder=...)``
     Local :class:`pathlib.Path` of a test data file, in one place. New
     hierarchy: ``data_path("input", source_id)``, ``data_path("reference",
@@ -177,11 +194,20 @@ from earthkit.geo.utils.url import join_url_path
 __all__ = [
     "BASE_INTERPOLATION_NAMES",
     "CACHE_ROOT",
+    "ECKIT_NO_LAEA_BUILDER",
     "GENERATOR_COMMAND",
+    "GRIB_COMPARE_DRIFT_PREFIX",
+    "GribCompareDrift",
     "INTERPOLATIONS",
     "INTERPOLATION_NAMES",
     "IN_GITHUB",
+    "KNOWN_UPSTREAM_BUGS",
     "KWARG_ALIASES",
+    "MIR_ARRAY_OUTPUT_SIZE_ASSERT",
+    "MIR_LONLAT_COUNT_ASSERT",
+    "MIR_NO_REGULAR_XY",
+    "MIR_NO_ROTATION_SPEC",
+    "MIR_RAW_INPUT_SIZE_ASSERT",
     "NO_EKD",
     "NO_MIR",
     "REGRID_TEST_DATA_ENV",
@@ -191,7 +217,11 @@ __all__ = [
     "Interpolation",
     "assert_nearest_ties",
     "data_path",
+    "expect_grib_compare_drift",
+    "expect_upstream_bug",
     "get_interpolation",
+    "grib_compare_drift_segments",
+    "known_upstream_xfail",
     "legacy_values",
     "load_values",
     "requires_ekd",
@@ -217,6 +247,299 @@ KWARG_ALIASES: list[tuple[dict, str]] = [
 # Skip marks with one wording each, replacing the per-file skipif decorators.
 requires_mir = pytest.mark.skipif(NO_MIR, reason="No mir available")
 requires_ekd = pytest.mark.skipif(NO_EKD, reason="No earthkit-data available")
+
+# ---------------------------------------------------------------------------
+# Known upstream bug marks
+# ---------------------------------------------------------------------------
+# The errors eckit / MIR raise for the bugs triaged into
+# .ecmwf-multi-agents/notes/upstream-bugs.md, one strict xfail mark each. The
+# mark takes the test down WITH the recorded error text quoted in its reason --
+# the day upstream fixes the bug the case XPASSes, which is a FAILURE that
+# says so: the alert to rerun the probes and delete the mark. The mark names
+# raises=RuntimeError -- every registry error is one -- so it cannot take down
+# a test that dies on anything else, and expect_upstream_bug() below checks the
+# text: a marked test runs its backend call through the guard, which re-raises
+# exactly the registered error and turns every OTHER RuntimeError into an
+# AssertionError. A missing reference or an unregistered failure therefore
+# stays a real failure, never a swallowed xfail (the guarded test calls the
+# backend BEFORE loading its reference npz, so a pair the probe never
+# generated still dies on the bug, not on the absent file).
+#
+# KNOWN_UPSTREAM_BUGS is keyed by the id the triage notes use; the value is
+# (prefix, exact str(exception), one-line what and why). ``regrid_cases.SOURCE_BUG``
+# names these ids from the matrix table (it stays standard-library-only, so the
+# ids are strings there), and ``test_regrid_numpy_grids.py`` asserts the table
+# only ever names a listed id. The G3 pair is one upstream bug with two sides:
+# "G3-in" asserts on the values handed IN, "G3-out" on the result MIR writes
+# back out. (The L-E and L-F "RETIRED SPEC GRAMMAR" entries of the first triage
+# are gone: they were never upstream bugs, only stale spec spellings, and the
+# sources were rewritten into the eckit 2.5.1 grammar they describe -- where
+# they now ride L-I, the regular_xy gap, into the backend.)
+KNOWN_UPSTREAM_BUGS: dict[str, tuple[str, str, str]] = {
+    "G4": (
+        "KNOWN MIR BUG",
+        "Not implemented",
+        "mir's GridSpecParametrisation throws NotImplemented for any grid spec carrying a projection"
+        " (fill_projection, GridSpecParametrisation.cc), so a rotated or projected grid cannot reach"
+        " mir in a spec at all",
+    ),
+    "L-I": (
+        "KNOWN MIR BUG",
+        "UserError: GridSpecParametrisation: unsupported grid type: 'regular_xy'",
+        "mir has no regular_xy branch although that is the spec eckit echoes for every projected"
+        " plane grid, so neither side of a job can spell one",
+    ),
+    "G3-in": (
+        "KNOWN MIR BUG",
+        "Assertion failed: RawInput: values size equals iterator count",
+        "eckit and mir count the points of a reduced Gaussian grid with an area differently, and"
+        " the values earthkit-geo sizes by eckit assert in mir's RawInput",
+    ),
+    "G3-out": (
+        "KNOWN MIR BUG",
+        "Assertion failed: field.values(0).size() == grid->size()",
+        "the same eckit/mir disagreement on the point count of a reduced Gaussian grid with an"
+        " area, asserting in mir's ArrayOutput.save as the result is written back",
+    ),
+    "L-J": (
+        "KNOWN MIR BUG",
+        "Assertion failed: ni == ni_",
+        "mir's LatLon representation asserts on the wrap column eckit keeps for a regular_ll grid"
+        " whose order reverses the longitude scan",
+    ),
+    "G6": (
+        "KNOWN ECKIT BUG",
+        "Bad parameter: Factory(grid) has no builder for lambert_azimuthal_equal_area",
+        "the grid factory of the bundled eckit has no builder for the projection-typed grid names"
+        " the 2.5.0 checkout still had",
+    ),
+}
+
+
+def known_upstream_xfail(bug: str) -> pytest.MarkDecorator:
+    """The strict xfail mark of one known upstream bug, by its triage id.
+
+    Parameters
+    ----------
+    bug : str
+        A key of :data:`KNOWN_UPSTREAM_BUGS`.
+
+    Returns
+    -------
+    pytest.MarkDecorator
+        ``xfail(raises=RuntimeError, strict=True)`` with a reason that starts
+        with the registry's prefix, quotes the exact error text the bug raises
+        and names the id, ending in the ``[<id>]`` token :func:`_bug_ids_of`
+        reads back. The mark only takes a test down that dies on a RuntimeError
+        (see the comment above); run the backend call through
+        :func:`expect_upstream_bug` to pin it to THE registered error.
+    """
+    prefix, text, why = KNOWN_UPSTREAM_BUGS[bug]
+    return pytest.mark.xfail(
+        raises=RuntimeError,
+        strict=True,
+        reason=f"{prefix}: RuntimeError: {text} -- {why} [{bug}]",
+    )
+
+
+# The marks of the registry, named after what they cover, ready for the test files
+# that hit one bug in a known list of cases (decorator or pytest.param mark).
+MIR_NO_ROTATION_SPEC = known_upstream_xfail("G4")
+MIR_NO_REGULAR_XY = known_upstream_xfail("L-I")
+MIR_RAW_INPUT_SIZE_ASSERT = known_upstream_xfail("G3-in")
+MIR_ARRAY_OUTPUT_SIZE_ASSERT = known_upstream_xfail("G3-out")
+MIR_LONLAT_COUNT_ASSERT = known_upstream_xfail("L-J")
+ECKIT_NO_LAEA_BUILDER = known_upstream_xfail("G6")
+
+
+def _bug_ids_of(request: pytest.FixtureRequest) -> tuple[str, ...]:
+    """The registry ids named by the xfail marks on ``request``'s test node.
+
+    :func:`known_upstream_xfail` ends every reason it builds with the ``[<id>]``
+    token; a node can carry several of them (a parametrised pair marked for the
+    two sides of the G3 bug, say), and all are returned, in mark order.
+    """
+    ids = []
+    for mark in request.node.iter_markers("xfail"):
+        reason = mark.kwargs.get("reason", "")
+        if isinstance(reason, str) and reason.endswith("]") and " [" in reason:
+            bug = reason.rpartition(" [")[2][:-1]
+            if bug in KNOWN_UPSTREAM_BUGS:
+                ids.append(bug)
+    return tuple(ids)
+
+
+def expect_upstream_bug(
+    request_or_bug: pytest.FixtureRequest | str | tuple[str, ...],
+    fn: Callable,
+    /,
+    *args,
+    **kwargs,
+):
+    """Call ``fn(*args, **kwargs)`` so only the registered upstream error survives.
+
+    The guard a test marked by :func:`known_upstream_xfail` runs its backend
+    call through, BEFORE it loads any reference file. The marked error is
+    re-raised unchanged, so the ``xfail(raises=RuntimeError)`` mark takes the
+    test down with the recorded text (and ``--runxfail`` shows that text); any
+    OTHER ``RuntimeError`` -- a new upstream failure, a bug that moved -- is
+    turned into an ``AssertionError``, which the mark cannot swallow, so it
+    stays a real failure. Exceptions of other types, and a normal return, pass
+    through untouched. A caller that names no bug id at all -- an unmarked
+    ``request`` -- runs the call UNGUARDED: the guard only disciplines the
+    registry marks it finds, and leaves every other xfail or expectation of
+    the test exactly as written.
+
+    Parameters
+    ----------
+    request_or_bug : pytest.FixtureRequest or str or tuple of str
+        A bug id or ids from :data:`KNOWN_UPSTREAM_BUGS`, or the ``request``
+        fixture of the calling test, whose xfail marks name the ids (see
+        :func:`_bug_ids_of`).
+    fn : callable
+        The backend call expected to raise the upstream bug.
+    *args, **kwargs
+        Forwarded to ``fn``.
+
+    Returns
+    -------
+    object
+        Whatever ``fn`` returns, when it does not raise.
+    """
+    if isinstance(request_or_bug, str):
+        bugs: tuple[str, ...] = (request_or_bug,)
+    elif isinstance(request_or_bug, tuple):
+        bugs = request_or_bug
+    else:
+        bugs = _bug_ids_of(request_or_bug)
+    if not bugs:
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, **kwargs)
+    except RuntimeError as error:
+        if str(error) not in {KNOWN_UPSTREAM_BUGS[bug][1] for bug in bugs}:
+            listed = "".join(f"\n[{bug}] {KNOWN_UPSTREAM_BUGS[bug][1]}" for bug in bugs)
+            raise AssertionError(
+                f"unexpected RuntimeError: {error} -- this test is marked for:"
+                + (listed or "\n(no registered upstream bug mark on this test)")
+            ) from error
+        raise
+
+
+# ---------------------------------------------------------------------------
+# GRIB compare-drift marks (finding L-K)
+# ---------------------------------------------------------------------------
+# The GRIB matrix's Expected.xfail strings record, per drifted triple, the
+# EXACT comparison failure its stored reference of 2026-11-20 produces on the
+# current stack (finding L-K of .ecmwf-multi-agents/notes/triage-long.md; the
+# explained families -- the sub-area clips and the nearest near-ties -- were
+# re-recorded into fresh local references on 2026-12-17, only the wholesale
+# diffs of the two spectral files onto O32 and of eORCA025_T's linear 10x10
+# result stay marked). regrid_grib_cases.cases() marks such a triple
+# ``xfail(raises=GribCompareDrift, strict=True)``, with the recorded failure in
+# the mark's reason in the fixed form
+#
+#     "L-K: AssertionError: <segment> | <segment> ... || <note>"
+#
+# -- the segments are fragments of the real failure text (numpy's compare
+# messages span several lines; each segment is one line of it, whitespace
+# collapsed, none of them containing " | " or " || "), the note is prose. The
+# matrix test runs its comparison step through expect_grib_compare_drift
+# below, the GribCompareDrift exception the mark alone cannot swallow: a bare
+# ``raises=AssertionError`` would still take the case down for ANY failed
+# assert of the test body -- a shape that moved, a metadata change -- exactly
+# the hole the reviewer flagged, while the load of the reference npz and the
+# regridding itself stay OUTSIDE the guarded call and fail for real (a missing
+# reference is a FileNotFoundError, no mark of this kind can hide it).
+
+
+class GribCompareDrift(AssertionError):
+    """The recorded comparison failure of an L-K triple, raised by the guard.
+
+    Subclass of ``AssertionError`` so that -- like its parent -- it cannot
+    escape a ``raises=GribCompareDrift`` mark unnoticed in the other
+    direction: only the guard raises it, and only when the comparison really
+    failed with the text the table records.
+    """
+
+
+# The mark reason of an L-K triple starts with this; the rest is
+# "<segment> | ... || <note>" (see grib_compare_drift_segments).
+GRIB_COMPARE_DRIFT_PREFIX = "L-K: AssertionError: "
+
+# Segment and note separators of an L-K reason (see above).
+_DRIFT_SEGMENT_SEP = " | "
+_DRIFT_NOTE_SEP = " || "
+
+
+def grib_compare_drift_segments(reason: str) -> tuple[str, ...]:
+    """The recorded comparison segments of an L-K xfail reason, () for any other.
+
+    A reason counts as an L-K record only when it starts with
+    :data:`GRIB_COMPARE_DRIFT_PREFIX`; the segments are the " | "-joined part
+    in front of the " || " note, whitespace-collapsed one by one.
+    :func:`expect_grib_compare_drift` accepts an ``AssertionError`` only when
+    every segment appears in the exception's message or in one of the
+    exceptions of its ``__cause__`` / ``__context__`` chain -- the chain
+    because the nearest comparison re-raises through the tie-check guards of
+    the matrix test, which name the case while the strict comparison's own
+    error carries the numbers.
+    """
+    if not isinstance(reason, str) or not reason.startswith(GRIB_COMPARE_DRIFT_PREFIX):
+        return ()
+    core = reason[len(GRIB_COMPARE_DRIFT_PREFIX) :].split(_DRIFT_NOTE_SEP)[0]
+    return tuple(" ".join(segment.split()) for segment in core.split(_DRIFT_SEGMENT_SEP) if segment.strip())
+
+
+def _drift_chain_texts(error: BaseException, limit: int = 32) -> tuple[str, ...]:
+    """Whitespace-collapsed ``str()`` of ``error`` and its cause/context chain."""
+    texts, seen, queue = [], set(), [error]
+    while queue and len(texts) < limit:
+        current = queue.pop(0)
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        texts.append(" ".join(str(current).split()))
+        queue.extend([current.__cause__, current.__context__])
+    return tuple(texts)
+
+
+def expect_grib_compare_drift(request: pytest.FixtureRequest, fn: Callable, /, *args, **kwargs):
+    """Call ``fn(*args, **kwargs)`` so only the L-K comparison failure the mark records xfails.
+
+    The guard of the GRIB matrix's compare-drift marks (see the section header
+    above): it runs the matrix test's comparison step and, on an
+    ``AssertionError`` whose message (or ``__cause__`` / ``__context__`` chain)
+    carries every segment recorded in the ``L-K: AssertionError: ...`` reason of
+    an xfail mark on ``request``'s node, re-raises it as a
+    :class:`GribCompareDrift` -- the one exception the triple's
+    ``xfail(raises=GribCompareDrift, strict=True)`` mark accepts, and the text
+    a ``--runxfail`` run shows. Any OTHER ``AssertionError`` (the comparison
+    failed differently, some other check of the case broke) and any other
+    exception (a missing reference npz, a backend error) propagate unchanged,
+    which the mark cannot swallow: the case fails for real. A node without an
+    L-K mark -- every unmarked triple, and the KnownBug and BROKEN ones, which
+    keep their own mark kinds -- runs the call unguarded; a call that does not
+    raise returns its value, and the strict mark turns a fixed reference into
+    the XPASS failure that says so.
+    """
+    cores = [
+        segments
+        for mark in request.node.iter_markers("xfail")
+        for segments in (grib_compare_drift_segments(mark.kwargs.get("reason", "")),)
+        if segments
+    ]
+    if not cores:
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, **kwargs)
+    except AssertionError as error:
+        texts = _drift_chain_texts(error)
+        for segments in cores:
+            if all(any(segment in text for text in texts) for segment in segments):
+                raise GribCompareDrift(str(error)) from error
+        raise
+
 
 # The new data hierarchy is the same relative tree at every root (the server, the
 # override folder of EARTHKIT_GEO_REGRID_TEST_DATA and this cache):

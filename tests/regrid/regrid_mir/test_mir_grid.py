@@ -86,13 +86,15 @@ def test_regrid_with_mir_gridspec(gs_in, gs_out):
 
 # The 3 x 3 grid of the tests below, in the plane of a LAEA projection centred on (52 N, 10 E).
 # PROJ_SOURCE_SPEC spells its projection the way the xarray loader detects it from a CF
-# proj4_params attribute.
+# proj4_params attribute: eckit 2.5.1 states a regular_xy grid as the spacing of its axes and
+# the corners of the plane it scans, and reads a PROJ definition under ``target`` (``source``
+# is the key of the retired grammar, which its spec stream parser no longer reads).
 PROJ = "+proj=laea +lat_0=52 +lon_0=10 +x_0=0 +y_0=0 +ellps=GRS80 +units=m +no_defs"
 PROJ_SOURCE_SPEC = {
     "type": "regular_xy",
-    "x": [-50000, 50000, 50000],
-    "y": [50000, -50000, -50000],
-    "projection": {"type": "proj", "source": PROJ},
+    "grid": [50000, 50000],
+    "bounding_box_xy": [-50000, -50000, 50000, 50000],
+    "projection": {"type": "proj", "target": PROJ},
 }
 
 
@@ -105,11 +107,15 @@ def test_mir_backend_grid_spec_passthrough():
     backend: :meth:`~earthkit.geo.grids._regrid.backends.mir.MirBackend.get_grid_spec`
     only extracts the spec from a ``Grid`` and passes a plain spec through unchanged.
     """
+    import json
+
     from eckit.geo import Grid
 
     from earthkit.geo.grids._regrid.backends.mir import MirBackend
 
-    projected = Grid(PROJ_SOURCE_SPEC)
+    # as JSON, the form eckit always parses: its dict reader loses the quoting of a nested
+    # "+proj=..." value and refuses it (StreamParser::consume expecting ',')
+    projected = Grid(json.dumps(PROJ_SOURCE_SPEC))
     assert MirBackend.get_grid_spec(projected) == projected.spec
     assert MirBackend.get_grid_spec(PROJ_SOURCE_SPEC) == PROJ_SOURCE_SPEC
 

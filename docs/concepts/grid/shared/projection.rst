@@ -16,34 +16,41 @@ A *projection* maps points from a source to a target coordinate type, forwards (
       Grid(grid="F48", rotation=[30, 30]).spec
       # {'grid': 'F48', 'projection': {'south_pole': [30, 30], 'type': 'rotation'}}
 
-- *Projected grids* (``regular_xy``) define their points in a plane, in metres, and their projection maps ``(x, y)`` to ``(longitude, latitude)``. A map projection is the other way round, so it is used reversed, with ``reverse: true``:
+- *Projected grids* (``regular_xy``) define their points in a plane, in metres, and their projection
+  maps ``(x, y)`` to ``(longitude, latitude)``. A map projection is the other way round, so a grid
+  applies it reversed:
 
   .. code-block:: python
 
       Grid(
-          x=[0, 4995000, 5000],
-          y=[0, -4745000, -5000],
-          false_xy=[1818500.021, -2287499.955],
-          projection={"type": "laea", "lat_0": 52, "lon_0": 10, "figure": "grs80", "reverse": True},
-      )  # the EFAS 5 km grid, also available as Grid("LAEA-EFAS-5km")
+          type="regular_xy",
+          grid=[1000, 1000],
+          bounding_box_xy=[2658000, 1156000, 2668000, 1166000],
+          projection={"type": "proj", "target": "EPSG:21781"},
+      )  # a piece of the Swiss LV03 national grid, which covers the whole country
 
-**``reverse: true``** swaps the forward and backward mappings, and the source and target coordinate types, of any projection, and is kept in its canonical spec. The types ``rotation``, ``stretch`` and ``proj`` interpret it themselves: a reversed rotation, for example, is the inverse rotation, and is written canonically as such.
+**False easting and northing** are properties of the grid, not of the projection: a projection is pure
+mathematics, while the offset of a grid's origin describes the grid. Projection specs ignore PROJ's
+``x_0`` and ``y_0``, and a projected grid simply gives its plane as ``bounding_box_xy`` in the
+coordinates of its plane (:ref:`grid-projected`).
 
-**False easting and northing** are properties of the grid, not of the projection: a projection is pure mathematics, while the offset of a grid's origin describes the grid. A projection spec therefore rejects PROJ's ``x_0`` and ``y_0``, and a projected grid gives its offsets as ``false_xy: [x, y]``, or as ``false_lonlat: [lon, lat]``, the geographic location of the grid's origin, from which the projection computes the offsets (:ref:`grid-projected`).
+**Named projections** such as ``swisslv95`` (CH1903+ / LV95) and ``swisslv03`` (CH1903 / LV03) are
+registered with eckit, together with a standard grid for them: ``Grid(grid="swisslv95")`` is the Swiss
+national grid. These names are grid names; they are not accepted as projection specs.
 
-**Named projections** are registered in ``projection.yaml`` and can be used wherever a projection spec is expected: ``projection: swisslv95``.
-
-**PROJ strings.** Every projection type with an equivalent in `PROJ <https://proj.org>`_ has a ``proj_str``, computed by eckit without requiring PROJ itself (:ref:`grid-ref-projections` lists the correspondence):
+**PROJ strings.** Every projection has a ``proj_str``, which eckit computes from the spec itself
+(:ref:`grid-ref-projections` lists the correspondence with PROJ):
 
 .. code-block:: python
 
-    Projection(type="laea", lat_0=52, lon_0=10, figure="grs80").proj_str
-    # '+proj=laea +lat_0=52 +lon_0=10 +ellps=GRS80'
+    Projection(type="lcc", lat_1=63.3, lat_0=63.3, lon_0=15).proj_str
+    # '+proj=lcc +lat_0=63.3 +lat_1=63.3 +lon_0=15 +R=6371229'
 
     Projection(type="rotation", south_pole=[10, -40], rotation_angle=25).proj_str
-    # '+proj=ob_tran +lon_0=10 +o_lat_p=40 +o_lon_p=25 +o_proj=longlat +R=6371229'
+    # '+proj=rotation +rotation_angle=25 +south_pole=[10, -40] +R=6371229'
 
-The tests check that each built-in projection gives the same coordinates as PROJ given its ``proj_str``, and that a projected grid gives the same points with either projection.
+For the types with a direct PROJ equivalent, the string is in PROJ syntax; eckit's own types
+(``rotation``, and so on) describe themselves in their own terms.
 
 **Using a projection directly.** ``fwd`` and ``inv`` take coordinates in order or by name, as scalars (one point) or as 1-d arrays (many points). Points outside the domain of the projection result in NaN:
 
@@ -86,25 +93,20 @@ The projection type ``proj`` interfaces with the `PROJ <https://proj.org>`_ libr
     etrs89.figure.a                                         # 6378137.0
     etrs89.figure.spec                                      # the figure spec, reusable elsewhere
 
-**Projected grids on any CRS.** A ``regular_xy`` grid can be defined in the plane of any projected coordinate reference system. This is how the Swiss national grids are defined in the catalogue:
+**Projected grids on any CRS.** A ``regular_xy`` grid can be defined in the plane of any projected
+coordinate reference system that PROJ knows. The Swiss national grids are registered with eckit this
+way: ``Grid(grid="swisslv95")`` covers the whole country, and its projection is
 
 .. code-block:: yaml
 
-    # projection.yaml
-    projection_names:
-      - swisslv95:
-          type: proj
-          source: "EPSG:2056"
+    type: proj
+    target: "EPSG:2056"       # Swiss CH1903+ / LV95, (x, y) in metres
 
-    # grid.yaml
-    grid_names:
-      - swisslv95:
-          type: regular_xy
-          x: [2439000, 2867000, 1000]
-          y: [1040500, 1333500, 1000]
-          projection: swisslv95
+with a ``regular_xy`` grid of 1 km increments, ``bounding_box_xy: [2439000, 1040500, 2867000,
+1333500]``.
 
-**Built-in or PROJ?** The built-in projections (:ref:`grid-ref-projections`) need no external library and are available everywhere. The ``proj`` type opens up every coordinate reference system PROJ knows. The two agree: a grid with a built-in projection gives the same points as the same grid with ``projection: {type: proj, source: <its proj_str>}``.
+**Built-in or PROJ?** The built-in projections (:ref:`grid-ref-projections`) need no external library
+and are available everywhere. The ``proj`` type opens up every coordinate reference system PROJ knows.
 
 **Availability.** The ``proj`` type requires PROJ and its database, ``proj.db`` (`resource files <https://proj.org/en/stable/resource_files.html>`_); ``eckit.geo.projdb_is_available()`` tells whether it is usable.
 

@@ -28,8 +28,9 @@ GRID_SECTIONS = (
     "ORCA ocean grids",
 )
 
-# Nested layout: one item is {NAME: {...fields...}}. grid.yaml also has a
-# "false" key, which YAML loads as the boolean False.
+# Nested layout: one item is {NAME: {...fields...}}, in the grammar of the
+# older grid.yaml files. It also has a "false" key, which YAML loads as the
+# boolean False.
 GRID_YAML = """
 grid_names:
     - LAEA-EFAS-5km:
@@ -43,6 +44,53 @@ grid_names:
           y: [1040500, 1333500, 1000]
           projection: swisslv95
 """
+
+# The same nested layout, in the grammar of the grid.yaml which the current
+# eckit ships: a grid type, a PROJ string, a figure and a regular grid step.
+PROJECTED_YAML = """
+grid_names:
+    - LAEA-EFAS-5km:
+          type: lambert_azimuthal_equal_area
+          proj: +proj=laea +lat_0=52 +lon_0=10 +ellps=GRS80 +units=m +no_defs
+          figure: grs80
+          first_lonlat: [-35.034024, 66.982143]
+          grid: [5000., 5000.]
+          shape: [1000, 950]
+
+    - SMUFF-OPERA-2km:
+          type: lambert_azimuthal_equal_area
+          proj: +proj=laea +lat_0=55 +lon_0=10 +ellps=WGS84 +units=m +no_defs
+          figure: wgs84
+          first_lonlat: [-39.535385563614, 67.035186732680]
+          grid: [2000., 2000.]
+          shape: [1900, 2200]
+"""
+
+# The same, but one entry has no first point: a field which is not filled in by
+# every entry is left out of the table instead of printing an empty column.
+PARTIAL_YAML = """
+grid_names:
+    - A-GRID:
+          type: lambert_azimuthal_equal_area
+          proj: +proj=laea +lat_0=52 +lon_0=10
+          figure: grs80
+          first_lonlat: [-35.034024, 66.982143]
+          grid: [5000., 5000.]
+          shape: [1000, 950]
+
+    - B-GRID:
+          type: lambert_azimuthal_equal_area
+          proj: +proj=laea +lat_0=55 +lon_0=10
+          figure: wgs84
+          grid: [2000., 2000.]
+          shape: [1900, 2200]
+"""
+
+# The header of the table of the grid.yaml the current eckit ships: one column
+# per field its entries have, in the order the generator lists them.
+PROJECTED_HEADERS = (
+    "   * - Name\n     - Type\n     - Projection\n     - Figure\n     - Grid\n     - Shape\n     - First lonlat\n"
+)
 
 HYDRO_YAML = """
 grid_names:
@@ -171,6 +219,8 @@ area_names:
       bounding_box: [90., 0., -90., 360.]
 """
 
+# The current eckit ships no projection.yaml any more, but a catalogue which
+# does is still listed.
 PROJECTION_YAML = """
 projection_names:
     - swisslv95:
@@ -213,6 +263,11 @@ def _headings(text):
     """The title lines of the generated RST: each is followed by dashes."""
     lines = text.splitlines()
     return [lines[i - 1] for i, line in enumerate(lines) if line and set(line) == {"-"} and i > 0]
+
+
+def _empty_cells(text):
+    """The table cells the generator had nothing to print for."""
+    return [line for line in text.splitlines() if line.rstrip().endswith("- -")]
 
 
 def _catalogue(tmp_path, files, name=None):
@@ -284,6 +339,9 @@ def test_entry_layouts(tmp_path):
     assert "``laea``" in out
     assert "``[0, 4995000, 5000]``" in out
 
+    # the older grammar of a grid catalogue is listed by its own fields, too
+    assert "   * - Name\n     - Projection\n     - x\n     - y\n" in out
+
     # the false key of grid.yaml does not crash it and is not shown as False
     assert "False" not in out
     assert "1818500" not in out
@@ -307,6 +365,45 @@ def test_entry_layouts(tmp_path):
     assert out.count(".. list-table::") == 2
     assert "The table lists 2 grids." in out
     assert "The table lists 3 grids." in out
+
+    # both tables are filled in
+    assert _empty_cells(out) == []
+
+
+def test_projected_grid_columns(tmp_path, check_rst):
+    d = _catalogue(tmp_path, {"grid.yaml": PROJECTED_YAML})
+    out = mod.render("grids", path=d)
+
+    # one column per field of the entries, in the order of GRID_FIELDS
+    assert PROJECTED_HEADERS in out
+    assert "``lambert_azimuthal_equal_area``" in out
+    assert "``+proj=laea +lat_0=52 +lon_0=10 +ellps=GRS80 +units=m +no_defs``" in out
+    assert "``grs80``" in out
+    assert "``[5000.0, 5000.0]``" in out
+    assert "``[1000, 950]``" in out
+    assert "``[-35.034024, 66.982143]``" in out
+
+    # the x/y columns of the older grammar are gone with the fields themselves
+    assert "\n     - x\n" not in out
+
+    tables, errors = check_rst(out)
+    assert errors == []
+    assert tables == 1
+
+
+def test_partly_filled_field(tmp_path, check_rst):
+    d = _catalogue(tmp_path, {"grid.yaml": PARTIAL_YAML})
+    out = mod.render("grids", path=d)
+
+    # a field which not every entry has is dropped, never printed as an empty cell
+    assert "First lonlat" not in out
+    assert "-35.034024" not in out
+    assert "   * - Name\n     - Type\n     - Projection\n     - Figure\n     - Grid\n     - Shape\n" in out
+    assert _empty_cells(out) == []
+
+    tables, errors = check_rst(out)
+    assert errors == []
+    assert tables == 1
 
 
 def test_single_table_has_no_title(tmp_path):
@@ -631,12 +728,17 @@ def test_installed_catalogues():
     projections = mod.render("projections")
     out = mod.render()
 
-    # names from both entry layouts, on the page of their kind
-    for name in ("LAEA-EFAS-5km", "GLOFAS-4", "ORCA2_T", "icon-grid-0001-r02b05-r", "ICON-CH1", "swisslv95"):
+    # names from both entry layouts, on the page of their kind. swisslv95 and
+    # swisslv03 are not among them: the catalogues no longer list them, eckit
+    # registers them as grid types of their own.
+    for name in ("LAEA-EFAS-5km", "SMUFF-OPERA-2km", "GLOFAS-4", "ORCA2_T", "icon-grid-0001-r02b05-r", "ICON-CH1"):
         assert f"``{name}``" in grids, name
+    assert "swisslv" not in out
     assert "``globe-prime-meridian``" in areas
     assert "``globe-antimeridian``" in areas
-    assert "``swisslv95``" in projections
+    # no shipped catalogue lists projections, so that page is only its note
+    assert "No catalogue file lists any projections." in projections
+    assert ".. list-table::" not in projections
     assert "GLOFAS" not in areas
     assert "GLOFAS" not in projections
 
@@ -655,8 +757,16 @@ def test_installed_catalogues():
     # the identifier lists are not mentioned
     assert "grid_uids" not in grids
 
-    # the false key of grid.yaml is a name, not a Python boolean
+    # no Python boolean leaks into a page, as the "false" key of an older
+    # grid.yaml used to
     assert "False" not in grids
+
+    # the grid.yaml of the current eckit is shown by its own fields, and no
+    # column of any table is left empty
+    assert PROJECTED_HEADERS in grids
+    assert "``[1000, 950]``" in grids
+    for page in (grids, areas, projections, out):
+        assert _empty_cells(page) == []
 
     # ICON-CH lists two entries as aliases of others
     assert "``ICON-CH1`` (alias of ``ICON-CH1-V1``)" in grids
@@ -666,7 +776,8 @@ def test_installed_catalogues():
     assert "``ORCA2_T``\n" in grids
     assert "``LAEA-EFAS-5km``\n" in grids
 
-    assert out.count(".. list-table::") == grids.count(".. list-table::") + 2
+    # only the areas add a table to the grids page: no catalogue lists projections
+    assert out.count(".. list-table::") == grids.count(".. list-table::") + 1
 
 
 def test_installed_rst_valid(check_rst):

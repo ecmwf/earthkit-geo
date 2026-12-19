@@ -42,6 +42,7 @@ and classes in `earthkit-geo`.
 - :doc:`autoapi/earthkit/geo/figure/index`
 - :doc:`autoapi/earthkit/geo/gisco/index`
 - :doc:`autoapi/earthkit/geo/grids/index`
+- :doc:`autoapi/earthkit/geo/grids/xarray/index`
 - :doc:`autoapi/earthkit/geo/polyline/index`
 - :doc:`autoapi/earthkit/geo/rotate/index`
 - :doc:`autoapi/earthkit/geo/search/index`
@@ -60,5 +61,4 @@ and classes in `earthkit-geo`.
    autoapi/earthkit/geo/grids/_data/index
    autoapi/earthkit/geo/grids/_regrid/array/index
    autoapi/earthkit/geo/grids/_regrid/backends/index
-   autoapi/earthkit/geo/grids/_regrid/input/index
    autoapi/earthkit/geo/grids/_regrid/regrid/index

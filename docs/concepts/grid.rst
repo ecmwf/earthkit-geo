@@ -29,12 +29,11 @@ with a ``Grid`` object, which is:
 - **Completely described by its spec.** From the spec alone, any library, process or machine
   reconstructs the same points, in the same order.
 - **Functional.** A ``Grid`` is not a passive record of metadata. It computes the coordinates of its
-  points (geographic, geocentric or in its native projected plane), its bounding box, cropped and
-  reordered versions of itself, and nearest-neighbour searches; it also hands out its projection and
-  its figure as working objects.
-- **Immutable.** A grid never changes once built; a cropped or reordered grid is a new object.
-  Expensive derived data, such as coordinates or search trees, are computed on first use, so
-  creating a grid is cheap, even a very large one.
+  points (geographic or in its native projected plane) and its bounding box; it also hands out its
+  projection and its figure as working objects.
+- **Immutable.** A grid never changes once built; a derived grid, such as the result of
+  ``to_unstructured_ll()``, is a new object. Expensive derived data, such as the coordinates of the
+  points, are computed on first use, so creating a grid is cheap, even a very large one.
 
 A first example
 ~~~~~~~~~~~~~~~
@@ -71,36 +70,24 @@ What a Grid offers
       - The canonical spec, as a dict or as compact JSON (:ref:`grid-spec-canonical`)
     * - ``uid``
       - A 32-hexadecimal-digit identifier (:ref:`grid-identity`)
-    * - ``type``, ``name``, ``arrangement``
-      - The type of the grid, and for catalogue grids their name and staggering arrangement
-        (:ref:`grid-staggering`)
+    * - ``type``
+      - The type of the grid (:ref:`grid-types`); for catalogue grids, its name and staggering
+        arrangement are listed in its ``catalog`` (:ref:`grid-staggering`)
     * - ``shape``, ``size()``, ``len(grid)``
       - The shape of the grid, e.g. ``(181, 360)`` for a regular grid or ``(421120,)`` for a reduced
         one, and its number of points
     * - ``order``
       - The order of the points (:ref:`grid-order`)
-    * - ``point_coordinates``
-      - The names of the native coordinates, ``("longitude", "latitude")`` or ``("x", "y")``
-    * - ``to_points()``
-      - The native coordinates, as a dict of coordinate name to NumPy array
     * - ``to_latlons()``
       - Geographic coordinates on the figure, as ``(latitudes, longitudes)``
-    * - ``to_xyz()``
-      - Geocentric Cartesian coordinates on the figure, as ``(x, y, z)``
     * - ``lat()``, ``lon()``, ``x()``, ``y()``
       - Distinct coordinate values, for grids built from ranges (e.g. regular grids)
     * - ``bounding_box()``
       - ``(north, west, south, east)``
     * - ``figure``, ``projection``
       - Working ``Figure`` and ``Projection`` objects (:ref:`grid-figure` and :ref:`grid-projection`)
-    * - ``crop(area)``, ``cropped(area)``
-      - Indices of the points in an area, or the cropped grid itself (:ref:`grid-area`)
-    * - ``reorder(order)``
-      - The renumbering to another order (:ref:`grid-order`)
-    * - ``to_unstructured_ll(name="")``, ``cropped_unstructured_ll(area)``
-      - The same points, or those in an area, as an unstructured grid (:ref:`grid-as-unstructured`)
-    * - ``search(**spec)``
-      - A search on the points: nearest neighbour, k nearest neighbours, or within a radius
+    * - ``to_unstructured_ll(name="")``
+      - The same points, as an unstructured grid (:ref:`grid-as-unstructured`)
     * - ``catalog``
       - What the catalogue knows about the grid, if anything (:ref:`grid-catalogues`)
 

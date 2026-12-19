@@ -28,8 +28,8 @@ and the equator.
 
   - Any other ``pl`` is accepted, and kept in the canonical spec.
 
-Gaussian grids can be regional (``area``), rotated (``rotation`` or
-``projection``), and reordered.
+Gaussian grids can be regional (``area``) and rotated (``rotation`` or ``projection``); regular
+Gaussian grids can also be reordered, while reduced ones have a fixed order (:ref:`grid-order`).
 
 .. seealso::
 

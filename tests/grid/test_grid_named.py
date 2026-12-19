@@ -80,6 +80,11 @@ AREA_TOL = 1e-4
 # Sentinel for a grid whose ``order`` aborts the interpreter: never read it.
 CRASH = "not implemented"
 
+# The value of a key of an expected canonical spec which the projection computes (the
+# plane of a projected grid, the figure its CRS carries, or the area of its points): the
+# key must be there, the number is not known independently, so _same() checks presence.
+_DERIVED = "not derived here"
+
 # The abort messages, one per type (finding F1), as BROKEN reasons.
 CRASH_ORCA = "BROKEN: F1 grid.order aborts the interpreter (SIGABRT): uncaught eckit::NotImplemented: Not implemented"
 CRASH_ICON = (
@@ -199,6 +204,7 @@ class Named:
         area_bbox=False,
         crash="",
         broken_points="",
+        broken_build="",
     ):
         self.name = name
         self.grid_type = grid_type
@@ -217,6 +223,8 @@ class Named:
         self.crash = crash
         # The BROKEN reason of a to_latlons() failure, empty when it works.
         self.broken_points = broken_points
+        # The BROKEN reason of a name the library cannot build at all, empty when it does.
+        self.broken_build = broken_build
 
     @property
     def size(self):
@@ -224,9 +232,22 @@ class Named:
         return math.prod(self.shape)
 
     @property
+    def declared_shape(self):
+        """The ``shape`` a catalogue entry declares for this grid.
+
+        The catalogues and a canonical spec give the shape of a regular_xy grid as
+        ``[nx, ny]``, the x range first (docs/concepts/grid/reference/grids.rst), while
+        :attr:`shape` is the array shape ``(ny, nx)``; every other type declares its
+        shape the way the grid reports it.
+        """
+        if self.grid_type == "regular_xy":
+            return tuple(reversed(self.shape))
+        return self.shape
+
+    @property
     def points(self):
         """Whether to_latlons() may be called, and is expected to work."""
-        return self.size < MAX_POINTS and not self.broken_points
+        return self.size < MAX_POINTS and not self.broken_points and not self.broken_build
 
     def __str__(self):
         return self.name
@@ -359,62 +380,111 @@ def fesom_grids():
     return grids
 
 
-# The x, y and false ranges of grid.yaml, as the catalogue file gives them.
-LAEA_EFAS_X = (0, 4995000, 5000)
-LAEA_EFAS_Y = (0, -4745000, -5000)
-LAEA_EFAS_FALSE = (1818500.021, -2287499.955)
-SMUFF_X = (0, 3798000, 2000)
-SMUFF_Y = (0, -4398000, -2000)
-SMUFF_FALSE = (1949000, -2101000)
+# The Swiss national grids: the extent each CRS definition gives its full grid, as
+# [start, end, step] in the plane. swisslv03 is LV03 (EPSG:21781), swisslv95 is LV95
+# (EPSG:2056), and both are 1 km steps over the box of the country.
 SWISSLV95_X = (2439000, 2867000, 1000)
 SWISSLV95_Y = (1040500, 1333500, 1000)
 SWISSLV03_X = (255500, 964500, 1000)
 SWISSLV03_Y = (-159500, 479500, 1000)
 
 
-def grid_yaml_grids():
-    """The four regional projected grids of grid.yaml.
+def xy_spec(x, y, projection, figure=None, order="i+j+"):
+    """The canonical spec a ``regular_xy`` reports for the plane given by ``x`` and ``y``.
 
-    Each entry gives x and y as ``[start, end, step]`` and a projection: the
-    shape is (values of y, values of x), and the canonical spec is the catalogue
-    entry, with an ``order`` key only where it is not the default ``i+j-``. The
-    bounding box follows from the projection, which is not spelled out here: no
-    value is known independently, so its invariants are checked, and in the
-    points test that it holds the points. Note that the ``false`` key of the
-    catalogue is a boolean to YAML, and eckit keeps it as ``false`` in the spec,
-    not ``false_xy`` (finding F12).
+    docs/concepts/grid/reference/grids.rst: a canonical regular_xy is
+    ``{type, grid, bounding_box_xy, shape}``, plus ``projection``, ``figure``, ``area``
+    and ``order`` when they are not the defaults. ``grid`` is the step of the ranges,
+    ``bounding_box_xy`` their extremes as ``[min_x, min_y, max_x, max_y]``, ``shape`` the
+    count of values as ``[nx, ny]``; the extent of the points on the globe and, for a
+    CRS-based projection, the figure it carries, are what the projection computes and are
+    therefore :data:`_DERIVED`.
+    """
+    spec = {
+        "type": "regular_xy",
+        "grid": [x[2], y[2]],
+        "bounding_box_xy": [min(x[0], x[1]), min(y[0], y[1]), max(x[0], x[1]), max(y[0], y[1])],
+        "shape": [range_points(x), range_points(y)],
+        "projection": projection,
+        "figure": _DERIVED if figure is None else figure,
+        "area": _DERIVED,
+    }
+    if order != "i+j-":  # the default, which a minimal canonical spec leaves out
+        spec["order"] = order
+    return spec
+
+
+def grid_yaml_grids():
+    """The two projected grids of grid.yaml.
+
+    The installed catalogue describes them as a grid ``type`` of
+    ``lambert_azimuthal_equal_area`` -- which is the name of a *projection*
+    (reference/projections.rst) -- with a PROJ string, a figure, the ``first_lonlat`` of
+    the scan and ``grid: [dx, dy]``/``shape: [nx, ny]``. Neither of them builds (finding
+    L-D), so both are BROKEN cases here: the expected values are derived from the entry
+    as far as the entry allows, and the plane and the extent it computes are
+    :data:`_DERIVED`. ``shape`` in the catalogue is ``[nx, ny]``, the order the canonical
+    spec and the docs use, while :attr:`Named.shape` is the array shape ``(ny, nx)``.
+    """
+    entries = [
+        # x is 0..(nx-1)*dx towards the east, y 0..-(ny-1)*dy towards the south: the
+        # first point, at longitude -35 and latitude 67, is the north-west corner of the
+        # domain, so the scan is the default one, i increasing and j decreasing.
+        ("LAEA-EFAS-5km", 5000.0, (1000, 950), "grs80", [10, 52], [-35.034024, 66.982143]),
+        ("SMUFF-OPERA-2km", 2000.0, (1900, 2200), "wgs84", [10, 55], [-39.535385563614, 67.035186732680]),
+    ]
+    grids = []
+    for name, step, (nx, ny), figure, centre, first in entries:
+        grids.append(
+            Named(
+                name=name,
+                grid_type="regular_xy",
+                shape=(ny, nx),  # (rows, cols) of the declared [nx, ny]
+                spec={
+                    "type": "regular_xy",
+                    "grid": [step, step],
+                    "bounding_box_xy": _DERIVED,  # where the plane sits is not declared
+                    "shape": [nx, ny],
+                    "projection": {"type": "laea", "centre_lonlat": centre, "first_lonlat": first},
+                    "figure": figure,
+                    "area": _DERIVED,
+                },
+                order="i+j-",
+                bbox=None,
+                area_bbox=True,
+                broken_build=(
+                    f"BROKEN: L-D the grid.yaml entry of {name} cannot be built: it declares "
+                    '"type: lambert_azimuthal_equal_area", which is the alias of the laea *projection* '
+                    "(docs/concepts/grid/reference/projections.rst) and not a grid type, so the build "
+                    "fails with RuntimeError 'Bad parameter: Factory(grid) has no builder for "
+                    "lambert_azimuthal_equal_area'. The entry describes a regular_xy grid (it gives "
+                    "grid: [dx, dy], shape and a projection), and that grid is what the name must resolve to"
+                ),
+            )
+        )
+    return grids
+
+
+def builtin_xy_grids():
+    """The Swiss national grids, which eckit registers instead of cataloguing.
+
+    They are not entries of grid.yaml any more (finding L-H), but names built into the
+    library; reference/projections.rst still lists them, with the ``proj`` projection of
+    EPSG:21781 for swisslv03 and EPSG:2056 for swisslv95. Each is the full national grid:
+    1 km over the box of the country, both axes increasing, which is the order ``i+j+``.
     """
     grids = []
-    entries = [
-        (
-            "LAEA-EFAS-5km",
-            LAEA_EFAS_X,
-            LAEA_EFAS_Y,
-            dict(false=LAEA_EFAS_FALSE),
-            dict(type="laea", lat_0=52, lon_0=10, figure="grs80", reverse=True),
-        ),
-        (
-            "SMUFF-OPERA-2km",
-            SMUFF_X,
-            SMUFF_Y,
-            dict(false=SMUFF_FALSE),
-            dict(type="laea", lat_0=55, lon_0=10, figure="wgs84", reverse=True),
-        ),
-        ("swisslv95", SWISSLV95_X, SWISSLV95_Y, dict(), "swisslv95"),
-        ("swisslv03", SWISSLV03_X, SWISSLV03_Y, dict(), "swisslv03"),
-    ]
-    for name, x, y, extra, projection in entries:
-        spec = {"x": list(x), "y": list(y), "projection": projection}
-        spec.update(extra)
+    for name, x, y, target in (
+        ("swisslv03", SWISSLV03_X, SWISSLV03_Y, "EPSG:21781"),
+        ("swisslv95", SWISSLV95_X, SWISSLV95_Y, "EPSG:2056"),
+    ):
         order = xy_order(x, y)
-        if order != "i+j-":
-            spec["order"] = order
         grids.append(
             Named(
                 name=name,
                 grid_type="regular_xy",
                 shape=(range_points(y), range_points(x)),
-                spec=spec,
+                spec=xy_spec(x, y, {"type": "proj", "target": target}, order=order),
                 order=order,
                 bbox=None,
                 area_bbox=True,
@@ -558,7 +628,7 @@ def pattern_grids():
         )
     )
     # HN10: a nested grid whose Nside is not a power of 2 builds and reports its
-    # metadata, but its points cannot be made (finding F4).
+    # metadata, but asking for its points kills the interpreter (finding F4).
     grids.append(
         Named(
             name="HN10",
@@ -567,8 +637,10 @@ def pattern_grids():
             spec={"grid": "H10", "order": "nested"},
             order="nested",
             broken_points=(
-                "BROKEN: F4 to_latlons() raises RuntimeError: Assertion failed: "
-                "Nside must be a power of 2, for a grid which builds and reports 1200 pixels"
+                "BROKEN: F4 to_latlons() ABORTS the interpreter (SIGABRT, rc -6): uncaught eckit::AssertionFailed: "
+                "Assertion failed: Nside must be a power of 2 (HEALPix.cc:101, Renumber), for a grid which builds "
+                "and reports 1200 pixels. Reading the points must raise and leave the process alone, and the build "
+                "should refuse Nside=10 in the nested order at all (docs: nested requires a power of 2)"
             ),
         )
     )
@@ -591,14 +663,16 @@ ORCA_GRIDS = orca_grids()
 ICON_GRIDS = icon_grids()
 FESOM_GRIDS = fesom_grids()
 GRID_YAML_GRIDS = grid_yaml_grids()
+BUILTIN_XY_GRIDS = builtin_xy_grids()
 HYDRO_GRIDS = hydro_grids()
 PATTERN_GRIDS = pattern_grids()
 
-NAMED = tuple(ORCA_GRIDS + ICON_GRIDS + FESOM_GRIDS + GRID_YAML_GRIDS + HYDRO_GRIDS + PATTERN_GRIDS)
+NAMED = tuple(ORCA_GRIDS + ICON_GRIDS + FESOM_GRIDS + GRID_YAML_GRIDS + BUILTIN_XY_GRIDS + HYDRO_GRIDS + PATTERN_GRIDS)
 
 # The names of the catalogues which this file builds: the allowlist of
 # :func:`test_every_catalogue_name_is_reviewed`. The pattern names are not in it,
-# they are not in a catalogue file.
+# they are not in a catalogue file, and neither are the Swiss grids: they are
+# registered with the library instead of catalogued (finding L-H).
 CATALOGUE_TESTED = {grid.name for grid in ORCA_GRIDS + ICON_GRIDS + FESOM_GRIDS + GRID_YAML_GRIDS + HYDRO_GRIDS}
 
 # The catalogue names which are not tested, each with its reason. A name which
@@ -688,7 +762,10 @@ NAME_ERROR_PARAMS = [
 ]
 
 # Representative names, one per family, for which the plain string still builds
-# the same grid as the gridspec dict (the tests above all use the dict).
+# the same grid as the gridspec dict (the tests above all use the dict). The two
+# projected grids of grid.yaml are not here: neither builds at all (finding L-D),
+# so there is no grid whose string form could differ, and the Swiss names below
+# stand for regular_xy.
 STRING_FORM_NAMES = (
     "O32",
     "N32",
@@ -702,7 +779,7 @@ STRING_FORM_NAMES = (
     "icon-grid-0009-r02b03-r",
     "pi_C",
     "swisslv95",
-    "LAEA-EFAS-5km",
+    "swisslv03",
     "EFAS-5",
 )
 
@@ -714,6 +791,8 @@ STRING_FORM_NAMES = (
 
 def _same(actual, expected, path="spec"):
     """Compare a value of a gridspec with the expected one, numbers with a tolerance."""
+    if expected is _DERIVED:
+        return  # presence is the assertion; the caller checked the keys of the mapping
     if isinstance(expected, dict):
         assert isinstance(actual, dict), f"{path}: expected a mapping, got {actual!r}"
         assert sorted(map(str, actual)) == sorted(map(str, expected)), (
@@ -746,7 +825,17 @@ def _params(grids):
     return [pytest.param(grid, id=grid.name) for grid in grids]
 
 
-METADATA_PARAMS = _params(NAMED)
+# Names whose grid the installed stack cannot build at all (finding L-D). They stay in the
+# metadata parametrisation as a strict xfail, with all the data of a grid which works: a
+# build failure only raises, it does not take the interpreter down, so the case runs, and
+# the moment the catalogue is fixed the unexpected pass reports the mark as stale.
+BUILD_BROKEN_PARAMS = [
+    pytest.param(grid, id=grid.name, marks=pytest.mark.xfail(strict=True, reason=grid.broken_build))
+    for grid in NAMED
+    if grid.broken_build
+]
+
+METADATA_PARAMS = _params([grid for grid in NAMED if not grid.broken_build]) + BUILD_BROKEN_PARAMS
 
 ORDER_BROKEN_PARAMS = [
     pytest.param(grid.name, id=grid.name, marks=pytest.mark.xfail(run=False, reason=grid.crash))
@@ -842,19 +931,30 @@ def test_named_grid_points_are_broken(grid):
 
 
 def test_broken_params_are_marked():
-    """The BROKEN cases are xfail with run=False and a reason, nothing else.
+    """The BROKEN cases are xfail with a reason, and only run when running is safe.
 
-    run=False is what keeps them out of the process: an xfail which is executed
-    would abort the test run instead of reporting a failure, and the misleading
-    error of F6 would be asserted as if it were correct.
+    run=False is what keeps the aborting and misleading cases out of the process: an
+    xfail which is executed would abort the test run instead of reporting a failure, and
+    the misleading error of F6 would be asserted as if it were correct. The BROKEN builds
+    are the exception, and the only one: a name which cannot be built raises and nothing
+    more, so those cases do run, strictly -- an unexpected pass then reports the mark,
+    instead of quietly agreeing that the grid will never be there.
     """
-    assert ORDER_BROKEN_PARAMS and POINTS_BROKEN_PARAMS and NAME_ERROR_PARAMS
+    assert ORDER_BROKEN_PARAMS and POINTS_BROKEN_PARAMS and NAME_ERROR_PARAMS and BUILD_BROKEN_PARAMS
 
     for param in ORDER_BROKEN_PARAMS + POINTS_BROKEN_PARAMS + NAME_ERROR_PARAMS:
         assert len(param.marks) == 1, param.id
         mark = param.marks[0]
         assert mark.name == "xfail", param.id
         assert mark.kwargs.get("run") is False, param.id
+        assert str(mark.kwargs.get("reason")).startswith("BROKEN: "), param.id
+
+    for param in BUILD_BROKEN_PARAMS:
+        assert len(param.marks) == 1, param.id
+        mark = param.marks[0]
+        assert mark.name == "xfail", param.id
+        assert "run" not in mark.kwargs, param.id
+        assert mark.kwargs.get("strict") is True, param.id
         assert str(mark.kwargs.get("reason")).startswith("BROKEN: "), param.id
 
 
@@ -934,7 +1034,7 @@ def test_classical_grid_names_start_at_n16():
 
 
 def _key(value):
-    """The name of a YAML key: grid.yaml uses the key ``false``, a boolean to YAML."""
+    """The name of a YAML key: a bare ``true`` or ``false`` is a boolean to YAML."""
     if isinstance(value, bool):
         return "true" if value else "false"
     return str(value)
@@ -1018,13 +1118,16 @@ def test_expected_data_matches_the_catalogue():
 
     checked = set()
     for grid in NAMED:
-        # grid.yaml and hydro.yaml declare no shape: those grids are checked
-        # against the formulas above, not against their entry.
+        # hydro.yaml declares no shape: those grids are checked against the
+        # formulas above, not against their entry.
         if grid.name not in checkable:
             continue
 
         declared = entries[grid.name]
-        assert tuple(declared["shape"]) == grid.shape, f"{grid.name}: shape in the catalogue"
+        # grid.yaml gives the shape of its projected grids as [nx, ny], the order a
+        # canonical spec uses; Named.declared_shape puts either convention the way the
+        # entry of that grid type writes it.
+        assert tuple(declared["shape"]) == grid.declared_shape, f"{grid.name}: shape in the catalogue"
         checked.add(grid.name)
 
         uid = grid.spec.get("uid")

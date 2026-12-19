@@ -49,44 +49,40 @@ according to its own rules.
 The other keys of a spec are therefore of two kinds:
 
 - **Keys common to a concept**, understood by every type of that concept: ``area``, ``projection``,
-  ``figure`` and ``order`` for grids, or ``figure`` and ``reverse`` for projections.
-- **Type-specific keys**, understood only by the type that defines them: ``pl`` for reduced Gaussian
-  grids, ``Nside`` for HEALPix, and ``x`` and ``y`` for projected grids; ``lat_1`` and ``lat_2`` for
-  Lambert conformal conic projections, ``south_pole`` for rotations, and ``source`` and ``target``
-  for PROJ-based projections; ``latitudes`` and ``longitudes`` for polygons, and ``name_field`` for
-  shapefile regions.
+  ``figure`` and ``order`` for grids, and ``figure`` for projections.
+- **Type-specific keys**, understood only by the type that defines them: ``pl`` for reduced
+  grids (``reduced_gg``, ``reduced_ll``), ``Nside`` for HEALPix, and ``bounding_box_xy``
+  for projected grids; ``lat_1`` and ``lat_2`` for Lambert conformal conic projections,
+  ``south_pole`` for rotations, and ``source`` and ``target`` for PROJ-based projections.
 
 The same key can even mean different things to different types: ``grid: [1, 1]`` gives the increments
-in degrees of a ``regular_ll`` grid, while ``grid: [2500, 2500]`` gives the increments in metres of a
+in degrees of a ``regular_ll`` grid, while ``grid: [1000, 1000]`` gives the increments in metres of a
 ``regular_xy`` grid. Nested specs follow the same rule at their own level, independently of the spec
-around them. In the EFAS grid below, ``x``, ``y`` and ``false_xy`` are type-specific keys of the grid
-(a ``regular_xy`` grid, implied by ``x`` and ``y``), and ``projection`` is a key common to grids. Its
-value is a projection spec, in which ``type`` selects the projection builder, ``lat_0`` and ``lon_0``
-are type-specific keys of ``laea``, and ``figure`` and ``reverse`` are keys common to projections:
+around them. In the Swiss LV03 grid below, ``grid`` and ``bounding_box_xy`` are type-specific keys of
+the grid (a ``regular_xy`` grid), and ``projection`` is a key common to grids. Its value is a
+projection spec, in which ``type`` selects the projection builder and ``target`` is a type-specific
+key of ``proj``:
 
 .. code-block:: yaml
 
-    x: [0, 4995000, 5000]
-    y: [0, -4745000, -5000]
-    false_xy: [1818500.021, -2287499.955]
+    type: regular_xy
+    grid: [1000, 1000]
+    bounding_box_xy: [485000, 75000, 490000, 80000]
     projection:
-      type: laea
-      lat_0: 52
-      lon_0: 10
-      figure: grs80
-      reverse: true
+      type: proj
+      target: EPSG:21781
 
 Each concept has its own builders and its own set of types: grid types (``regular_ll``, ``HEALPix``,
 ...), projection types (``lcc``, ``rotation``, ``proj``, ...) and area types (``bounding_box``,
-``polygon``, ...). Type names are matched exactly. For each concept, :ref:`grid-reference` lists the
+...). Type names are matched exactly. For each concept, :ref:`grid-reference` lists the
 common keys, and then the types with their aliases and type-specific keys. Figures, the simplest
 component, need no ``type``: they are selected by name or by their dimensions.
 
 Users rarely write ``type`` themselves, because it is implied when absent. For grids, names and
 shortcuts imply it (:ref:`grid-spec-names`), and canonical specs omit it when it is implied:
-``{grid: O320}`` is a ``reduced_gg`` grid, ``{grid: [1, 1]}`` is a ``regular_ll`` grid, and a spec
-with ``x`` and ``y`` is a ``regular_xy`` grid. A projection spec without a ``type`` is the default
-projection, ``eqc``, and an area spec without a ``type`` is a bounding box.
+``{grid: O320}`` is a ``reduced_gg`` grid, and ``{grid: [1, 1]}`` is a ``regular_ll`` grid. A grid
+spec without a ``projection`` key uses the default projection, ``eqc``; when ``projection`` is
+present, its ``type`` is required. An area spec without a ``type`` is a bounding box.
 
 .. _grid-spec-names:
 
@@ -124,8 +120,8 @@ The value of the ``grid`` key can be a name. A name is either registered literal
       - ORCA grids from the catalogue
       - ``eORCA025_T``, ``ORCA1_F``
     * - Catalogue names
-      - Regional projected and hydrological grids
-      - ``LAEA-EFAS-5km``, ``GLOFAS-4``
+      - Hydrological and other grids from the catalogues
+      - ``GLOFAS-4``, ``EFAS-5``
     * - A uid
       - The grid registered under that uid
       - ``d5bde4f52ff3a9bea5629cd9ac514410`` (``ORCA2_T``)
@@ -148,10 +144,9 @@ Some keys are also recognised as **shortcuts**, which imply other keys:
     * - ``rotation: [lat, lon]``
       - ``projection: {type: rotation, ...}``, with the south pole at latitude ``lat`` and longitude
         ``lon``
-    * - ``x: [...]`` and ``y: [...]``
-      - ``type: regular_xy``
-    * - ``type: <projection name>``
-      - ``type: regular_xy`` with that projection (e.g. ``type: swisslv95``)
+    * - ``type: <name>``
+      - for a name registered as a grid (e.g. ``type: swisslv95``), a projected ``regular_xy`` grid
+        with that projection, the plane given with ``x`` and ``y``
     * - ``uid: <uid>``
       - The registered grid with that uid
 
@@ -175,9 +170,8 @@ constructs and validates the grid. Resolution proceeds as follows:
    keys given with it.
 3. The shortcuts of :ref:`grid-spec-names` add the keys they imply.
 4. If ``grid`` is a name, the spec registered for that name is added.
-5. A spec with ``x`` and ``y`` but no ``type`` becomes a ``regular_xy`` grid.
-6. A ``type`` that names a projection rather than a grid becomes a ``regular_xy`` grid with that
-   projection.
+5. A ``type`` that names a projection registered as a grid (such as ``swisslv95``) becomes a
+   ``regular_xy`` grid with that projection.
 
 Resolution never discards a key the user gave. It layers the specs contributed by names and shortcuts
 behind the user's spec, so explicitly given keys take precedence over the keys a name or shortcut
@@ -195,7 +189,8 @@ store and exchange:
 
 - **Round trip.** Building a grid from its canonical spec gives an equal grid with the same points in
   the same order: ``Grid(grid.spec) == grid``. The test suites check this across grid types and
-  orders.
+  orders. The exception, in eckit 2.5.1.38, is ``reduced_ll``: its canonical spec is a bare
+  ``pl``, which is the spelling of a reduced Gaussian grid (:ref:`grid-reduced-ll`).
 - **Identity.** Equality, and the uid of grids generated from parameters, are defined by the
   canonical spec.
 
@@ -245,8 +240,8 @@ grid it builds.
 Catalogues and named grids
 --------------------------
 
-Named grids, projections and areas are registered from YAML catalogues, distributed with eckit (in
-``share/eckit/geo``). They include:
+Named grids and areas are registered from YAML catalogues, distributed with eckit (in
+``share/eckit/geo``). They are:
 
 .. list-table::
     :header-rows: 1
@@ -254,12 +249,14 @@ Named grids, projections and areas are registered from YAML catalogues, distribu
     * - File
       - Contents
     * - ``grid.yaml``
-      - Regional projected grids, such as the EFAS grid (``LAEA-EFAS-5km``) and the Swiss national
-        grid (``swisslv95``)
+      - Regional projected grids (``LAEA-EFAS-5km``, ``SMUFF-OPERA-2km``); the current eckit
+        cannot build them, as grid types named after a projection are gone (:ref:`grid-projected`)
     * - ``hydro.yaml``
-      - Hydrological grids, such as GloFAS (``GLOFAS-4``)
+      - Hydrological grids, such as GloFAS (``GLOFAS-4``) and EFAS (``EFAS-5``)
     * - ``ORCA.yaml``
       - NEMO ORCA ocean grids, such as ``eORCA025_T``
+    * - ``FESOM.yaml``
+      - FESOM ocean grids, such as ``pi_C``
     * - ``ICON-CH.yaml``
       - ICON grids from MeteoSwiss, such as ``ICON-CH1``
     * - ``ICON-DWD.yaml``
@@ -267,10 +264,8 @@ Named grids, projections and areas are registered from YAML catalogues, distribu
     * - ``ICON-MPIM.yaml``
       - ICON grids from the Max Planck Institute for Meteorology (MPI-M), such as
         ``icon-grid-0016-r02b09-o``
-    * - ``projection.yaml``
-      - Named projections, such as ``swisslv95`` (EPSG:2056)
-    * - ``area.yaml``, ``shapefile.yaml``
-      - Areas, and libraries of region polygons (Eurostat GISCO country boundaries)
+    * - ``area.yaml``
+      - Areas
 
 The predefined entries are listed in:
 

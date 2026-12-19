@@ -20,18 +20,15 @@ Every projection understands these keys, whatever its type:
      - Meaning
    * - ``type``
      - Projection type
-     - ``eqc``
+     - Required
      - The builder
    * - ``figure``
      - Figure spec, or the figure keys ``R``, ``a``, ``b``, ...
      - ``earth``
      - :ref:`grid-figure`
-   * - ``reverse``
-     - Boolean
-     - ``false``
-     - Swap ``fwd`` and ``inv`` (:ref:`grid-projection`)
 
-A projection can also be given by name: ``projection: swisslv95``. PROJ's false easting and northing (``x_0``, ``y_0``) are rejected; projected grids use ``false_xy`` instead.
+A projection spec needs its own ``type``. PROJ's false easting and northing (``x_0``, ``y_0``) are
+ignored; a projected grid gives its extent in plane coordinates directly (:ref:`grid-projected`).
 
 Projection types
 ----------------
@@ -62,19 +59,12 @@ Projection types
      - `aea <https://proj.org/en/stable/operations/projections/aea.html>`_
    * - ``laea`` (``lambert_azimuthal_equal_area``)
      - (lon, lat) → (x, y)
-     - ``lat_0`` (0), ``lon_0`` (0)
+     - ``centre: [lon, lat]`` and ``first: [lon, lat]`` (both required; canonical
+       ``centre_lonlat`` and ``first_lonlat``)
      - `laea <https://proj.org/en/stable/operations/projections/laea.html>`_
-   * - ``stere`` (``polar_stereographic``)
-     - (lon, lat) → (x, y)
-     - ``lat_0`` (90 or −90, required), ``lat_ts`` (``lat_0``), ``lon_0`` (0)
-     - `stere <https://proj.org/en/stable/operations/projections/stere.html>`_, polar aspect
-   * - ``merc`` (``mercator``)
-     - (lon, lat) → (x, y)
-     - ``lon_0`` (0), ``lat_ts`` (0)
-     - `merc <https://proj.org/en/stable/operations/projections/merc.html>`_
-   * - ``stretch`` (``schmidt``)
+   * - ``stretch``
      - (lon, lat) → (lon, lat), Schmidt transform: :math:`\tan(\mathrm{colat}'/2) = c\,\tan(\mathrm{colat}/2)`
-     - ``factor`` (c > 0, required)
+     - ``stretching_factor`` (c > 0, required)
      - None
    * - ``ll-to-xyz``
      - (lon, lat) → geocentric (x, y, z) on the figure
@@ -90,6 +80,10 @@ The map projections follow Snyder, *Map Projections: A Working Manual* (USGS, 19
 Named projections
 -----------------
 
+``swisslv95`` (CH1903+ / LV95) and ``swisslv03`` (CH1903 / LV03) are registered with eckit as the
+Swiss national grids: ``Grid(grid="swisslv95")`` is the LV95 grid. The names are grid names, not
+projection names; the projections those grids use are
+
 .. list-table::
    :widths: 20 80
    :header-rows: 1
@@ -97,9 +91,9 @@ Named projections
    * - Name
      - Spec
    * - ``swisslv95``
-     - ``{type: proj, source: "EPSG:2056"}`` (CH1903+ / LV95)
+     - ``{type: proj, target: "EPSG:2056"}`` (CH1903+ / LV95)
    * - ``swisslv03``
-     - ``{type: proj, source: "EPSG:21781"}`` (CH1903 / LV03)
+     - ``{type: proj, target: "EPSG:21781"}`` (CH1903 / LV03)
 
 .. seealso::
 

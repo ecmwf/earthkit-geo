@@ -81,26 +81,6 @@ class MatrixBackend(Backend):
 
         return data, _out_grid.spec
 
-    def prepare_grid_object(self, grid_spec):
-        """Wrap ``grid_spec`` for use in matrix inventory lookups.
-
-        Parameters
-        ----------
-        grid_spec : Any
-            The grid spec to wrap, in a form accepted by
-            :class:`~.gridspec._GridWrapper.from_any`.
-
-        Returns
-        -------
-        _GridWrapper or None
-            The wrapped grid spec, or None if ``grid_spec`` is None.
-        """
-        from .gridspec import _GridWrapper
-
-        if grid_spec is not None:
-            return _GridWrapper.from_any(grid_spec)
-        return None
-
     def get_db(self, path_or_url):
         """Get the :class:`~.db.MatrixDb` matrix inventory to use.
 
