@@ -24,8 +24,13 @@ loader) still ACCEPT the same inputs -- which is what makes the refusals above
 new behaviour rather than a wall both sides always held.
 
 The GRIB messages are made in memory with the ecCodes bindings, and the xarray
-data with numpy: nothing is downloaded. Everything skips without
-earthkit-data (``NO_EKD``), following ``tests/search/test_get_grid_fieldlist.py``.
+data with numpy: nothing is downloaded. Only the cases which read a GRIB
+message, a field or a real FieldList skip without earthkit-data
+(``requires_ekd``, following ``tests/search/test_nearest_values.py``): the
+xarray path of ``grid_object`` never imports the package (see
+:mod:`earthkit.geo.grids._from_data`), so the xarray cases and the old-path
+test of the fake specless field run without it, skipping only without xarray
+(``pytest.importorskip``).
 """
 
 import io
@@ -39,7 +44,9 @@ from earthkit.geo.grids._data.fieldlist.grid import get_grid as get_field_grid
 from earthkit.geo.search import nearest
 from earthkit.geo.utils.testing import NO_EKD
 
-pytestmark = pytest.mark.skipif(NO_EKD, reason="No earthkit-data available")
+# only the cases which read a GRIB message, a field or a real FieldList need
+# the package; the xarray path of grid_object never imports it
+requires_ekd = pytest.mark.skipif(NO_EKD, reason="No earthkit-data available")
 
 if not NO_EKD:
     import gribapi
@@ -262,6 +269,7 @@ def _assert_refused(data, *texts):
 class TestRefusals:
     """The inputs the search path now refuses, each refused with develop's own error text."""
 
+    @requires_ekd
     @pytest.mark.parametrize("form", ["field", "bytes", "BytesIO"])
     def test_reduced_ll_with_typeless_pl(self, form, reduced_ll_bytes):
         """1. A reduced_ll field whose pl rows spell a reduced Gaussian grid."""
@@ -278,6 +286,7 @@ class TestRefusals:
             '"pl"',
         )
 
+    @requires_ekd
     @pytest.mark.parametrize("as_message", [False, True], ids=["field", "message"])
     def test_contradictory_increments(self, as_message, wrong_increment_bytes):
         """2. A lat/lon message storing increments its own span contradicts."""
@@ -304,10 +313,12 @@ class TestRefusals:
             "for example",
         )
 
+    @requires_ekd
     def test_empty_fieldlist(self):
         """4. An empty FieldList holds no field to read a grid off."""
         _assert_refused(FieldList.from_fields([]), "the field list is empty")
 
+    @requires_ekd
     def test_fieldlist_on_two_grids(self, two_grid_fieldlist):
         """5. Fields on different grids share no grid to return."""
         _assert_refused(
@@ -317,6 +328,7 @@ class TestRefusals:
             "field[1]",
         )
 
+    @requires_ekd
     def test_field_answering_no_grid_spec(self, no_spec_fieldlist):
         """6. A non-GRIB field with no grid spec: the latlons fallback is gone."""
         _assert_refused(
@@ -355,12 +367,13 @@ class TestRefusals:
 # --- the in_grid bypass --------------------------------------------------------------------
 
 
-# one refused input per refusal case 1, 2, 3 and 6, by fixture name
+# one refused input per refusal case 1, 2, 3 and 6, by fixture name; only the
+# GRIB/FieldList ones need earthkit-data, the xarray one never imports it
 _BYPASS_CASES = [
-    "reduced_ll_bytes",
-    "wrong_increment_bytes",
-    "mesh_dataset",
-    "no_spec_fieldlist",
+    pytest.param("reduced_ll_bytes", marks=requires_ekd),
+    pytest.param("wrong_increment_bytes", marks=requires_ekd),
+    pytest.param("mesh_dataset"),
+    pytest.param("no_spec_fieldlist", marks=requires_ekd),
 ]
 
 
@@ -403,11 +416,16 @@ class TestOldPathAccepted:
     :func:`~earthkit.geo.grids._data.fieldlist.grid.get_grid` and compared uids;
     the old ``XarrayDataHandler.get_grid`` ran the loader
     :func:`~earthkit.geo.grids.xarray.loader.variables` and compared uids. Both
-    helpers are still in the tree (regrid and map_values use them) and still
-    ACCEPT every input the tests above refuse: the refusals are the change, not
-    a wall that stood before it.
+    helpers are still in the tree (regrid and map_values use them), and this
+    class covers the four input categories the refactor NEWLY refused -- the
+    GRIB reduced_ll message, the contradictory increments, the non-finite
+    xarray points and the field answering no grid spec -- which the helpers
+    still ACCEPT, so the refusals above are the change and not a wall that
+    stood before it. The empty and the mixed-grid inputs are not among them:
+    the old code refused those too, and their refusal changes nothing.
     """
 
+    @requires_ekd
     def test_reduced_ll_became_the_wrong_grid(self, reduced_ll_field):
         """The old path handed out a reduced_gg grid for a reduced_ll field."""
         grid = get_field_grid(reduced_ll_field, 0)
@@ -417,6 +435,7 @@ class TestOldPathAccepted:
         # the northern latitude of that grid is not the pole the field is on
         assert np.nanmax(grid.to_latlons()[0]) == pytest.approx(73.799, abs=1e-3)
 
+    @requires_ekd
     def test_contradictory_increments_were_taken_at_the_specs_word(self, wrong_increment_field):
         """The old path built the grid of the computed spec, losing the stored one."""
         grid = get_field_grid(wrong_increment_field, 0)
