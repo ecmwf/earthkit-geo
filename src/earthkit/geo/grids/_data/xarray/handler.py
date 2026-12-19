@@ -18,8 +18,9 @@ variables and their input grid, builds the output geography via
 with ``xarray.apply_ufunc`` (dask-aware) delegating the actual point-to-point
 interpolation to ``..numpy.NumpyDataHandler``. It also implements the grid
 discovery (:meth:`XarrayDataHandler.get_grid`) and the value access
-(:meth:`XarrayDataHandler.map_values`) used by :mod:`earthkit.geo.search`, on
-the same variables and grids.
+(:meth:`XarrayDataHandler.map_values`) used by :mod:`earthkit.geo.search`.
+The value access runs on the variables and grids the loader finds; the grid
+discovery delegates to :func:`earthkit.geo.grids._from_data.grid_object`.
 """
 
 import functools
@@ -825,14 +826,12 @@ class XarrayDataHandler(DataHandler):
         When ``in_grid`` is given it takes precedence over the data, exactly
         as in :meth:`regrid`: it is returned as a ``Grid`` object (see
         :func:`~earthkit.geo.grids._data.utils.create_grid_object`)
-        without inspecting ``data``. Otherwise the geographical variables are
-        discovered with
-        :func:`~earthkit.geo.grids.xarray.loader.variables` (a DataArray is
-        converted to a Dataset first, under a temporary name when it is
-        unnamed) and the grid of the first one is returned, provided all
-        variables share it (compared with ``Grid.uid``). Unlike ``regrid``, a
-        projected grid is kept as it is: it is not scattered to its lat/lon
-        points.
+        without inspecting ``data``. Otherwise the grid is determined with
+        :func:`earthkit.geo.grids._from_data.grid_object`: it inspects every
+        geographic data variable (a DataArray is taken as its single
+        variable), requires all of them to describe one grid and builds that
+        grid with eckit. Unlike ``regrid``, a projected grid is kept as it
+        is: it is not scattered to its lat/lon points.
 
         Parameters
         ----------
@@ -852,53 +851,23 @@ class XarrayDataHandler(DataHandler):
         Raises
         ------
         ValueError
-            If no grid can be determined from ``data`` (suggesting an
-            ``in_grid`` argument), or if the variables of ``data`` are on
-            different grids.
+            When the grid is taken from the data, i.e. ``in_grid`` is not
+            given: if no data variable of it describes a grid; if its
+            variables are not on a single grid; if the points an unstructured
+            variable falls back to hold a non-finite latitude or longitude
+            (e.g. the off-disk pixels of a projection); or if eckit cannot
+            build a grid from the spec they agree on.
         """
         # An explicitly given grid takes precedence over the data and needs no
-        # inspection of it (the loader finds no variable in coordinate-free data).
+        # inspection of it (a grid is read off the data only when none is given).
         if in_grid is not None:
             return create_grid_object(in_grid)
 
-        import xarray as xr
+        # Lazy import: this keeps the grids package free of a module-level
+        # cycle through _from_data's own lazy imports.
+        from earthkit.geo.grids._from_data import grid_object
 
-        from earthkit.geo.grids.xarray.loader import variables as get_variables
-
-        ds = data
-        if isinstance(ds, xr.DataArray):
-            # a bare to_dataset() fails for an unnamed DataArray
-            if ds.name is None:
-                ds = ds.to_dataset(name=TMP_DATAARRAY_NAME)
-            else:
-                ds = ds.to_dataset()
-
-        variables = get_variables(ds)
-
-        if not variables:
-            raise ValueError(
-                "Could not determine a grid from the xarray data: no geographical variable was found. "
-                "Please provide an 'in_grid' argument."
-            )
-
-        grid = None
-        grid_name = None
-        for v in variables:
-            if v.ek_grid is None:
-                raise ValueError(
-                    f"Could not determine grid for variable {v.name} from dataset. Please provide an "
-                    f"'in_grid' argument."
-                )
-            if grid is None:
-                grid = v.ek_grid
-                grid_name = v.name
-            elif v.ek_grid.uid != grid.uid:
-                raise ValueError(
-                    f"Variables {grid_name} and {v.name} of the dataset are defined on different grids "
-                    f"({grid.uid} and {v.ek_grid.uid}). The data must be on a single grid."
-                )
-
-        return grid
+        return grid_object(data)
 
     def map_values(self, data, func, in_grid=None, in_dims=None, **kwargs):
         """Call ``func`` with the grid and the values of each variable of xarray data.

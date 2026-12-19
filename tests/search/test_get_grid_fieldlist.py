@@ -9,12 +9,11 @@
 """Tests for ``get_grid()`` on the FieldList, Field and raw GRIB message handlers.
 
 The three handlers extend :meth:`DataHandler.get_grid <earthkit.geo.grids._data.handler.DataHandler.get_grid>`
-for earthkit-data input: :class:`FieldListDataHandler` determines the grid per
-field (``fieldlist/grid.py:get_grid``, grid spec first, latlons as fallback)
-and requires all fields to share it; :class:`FieldDataHandler` wraps the field
-in a one-element FieldList and delegates; :class:`GribMessageDataHandler` wraps
-the message into a Field (as its ``regrid`` fallback does) and delegates. An
-explicit ``in_grid`` always takes precedence and is returned as a Grid.
+for earthkit-data input: without an ``in_grid`` each of them determines the
+grid with :func:`earthkit.geo.grids._from_data.grid_object`, which reads the
+grid spec of every field and requires all fields to share one grid; a raw GRIB
+message is wrapped into a field by ``grid_object`` itself. An explicit
+``in_grid`` always takes precedence and is returned as a Grid.
 
 The GRIB input is created locally with the ecCodes bindings (a regular lat-lon
 message with values 1..n), so nothing is downloaded and no ``download`` marker
@@ -163,7 +162,7 @@ def test_grib_bytesio(message):
 
 
 def test_mixed_grids_fieldlist(mixed_fieldlist):
-    with pytest.raises(ValueError, match="different grids"):
+    with pytest.raises(ValueError, match="not on a single grid"):
         FieldListDataHandler().get_grid(mixed_fieldlist)
 
 
@@ -174,9 +173,9 @@ def test_mixed_grids_via_get_grid_from_data(mixed_fieldlist):
 
 def test_empty_fieldlist():
     empty = FieldList.from_fields([])
-    with pytest.raises(ValueError, match="empty FieldList"):
+    with pytest.raises(ValueError, match="the field list is empty"):
         FieldListDataHandler().get_grid(empty)
-    with pytest.raises(ValueError, match="empty FieldList"):
+    with pytest.raises(ValueError, match="the field list is empty"):
         get_grid_from_data(empty)
 
 
@@ -188,15 +187,25 @@ class _NoGridGeography:
 
 
 class _NoGridField:
-    """A stand-in for a field that answers no grid spec (the handler only iterates the fields)."""
+    """A stand-in for a field that answers no grid spec.
+
+    ``grid_object`` only reads the field's ``geography.grid_spec()`` and its
+    ``metadata`` keys, so a fake offering just those is enough for the
+    "answers no grid spec" path.
+    """
 
     def __init__(self):
         self.geography = _NoGridGeography()
 
+    def metadata(self, key, *args, **kwargs):
+        raise KeyError(key)
+
 
 def test_no_grid_determined():
-    with pytest.raises(ValueError, match=r"field\[0\] could not be determined"):
-        FieldListDataHandler().get_grid([_NoGridField(), _NoGridField()])
+    # grid_object needs a real FieldList, not a plain list, to take the fields
+    fields = FieldList.from_fields([_NoGridField(), _NoGridField()])
+    with pytest.raises(ValueError, match=r"field\[0\].*answers no grid spec"):
+        FieldListDataHandler().get_grid(fields)
 
 
 # --- explicit in_grid --------------------------------------------------------------------

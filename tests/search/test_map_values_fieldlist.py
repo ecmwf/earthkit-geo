@@ -237,7 +237,7 @@ def test_mixed_fieldlist_ragged_results(mixed_fieldlist):
 
 def test_mixed_fieldlist_does_not_require_a_common_grid(mixed_fieldlist):
     # unlike get_grid(), map_values() accepts fields on different grids
-    with pytest.raises(ValueError, match="different grids"):
+    with pytest.raises(ValueError, match="not on a single grid"):
         get_grid_from_data(mixed_fieldlist)
 
     assert map_values_from_data(mixed_fieldlist, Recorder()) == [SUM, OTHER_SUM]

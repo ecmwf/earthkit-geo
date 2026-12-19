@@ -116,8 +116,9 @@ class FieldListDataHandler(DataHandler):
 
         When ``in_grid`` is given it is returned as a ``Grid`` directly,
         without inspecting the fields (as in ``regrid``). Otherwise the grid
-        is determined per field (see :func:`~.grid.get_grid`): all fields must
-        be on the same grid, and that grid is returned.
+        is determined with :func:`earthkit.geo.grids._from_data.grid_object`:
+        it reads the grid spec of every field, requires all fields to share
+        one grid and builds that grid with eckit.
 
         Parameters
         ----------
@@ -137,39 +138,21 @@ class FieldListDataHandler(DataHandler):
         Raises
         ------
         ValueError
-            If ``data`` is empty, if the grid of a field cannot be determined,
-            or if the fields are not all on the same grid (compared with
-            ``Grid.uid``).
+            When the grid is taken from the fields, i.e. ``in_grid`` is not
+            given: if the field list is empty; if a field answers no grid
+            spec; if the fields are not on a single grid; or if eckit cannot
+            build a grid from the spec the fields agree on (e.g. a
+            ``reduced_ll`` message without its ``pl``, or grid increments
+            contradicting the message).
         """
         if in_grid is not None:
             return create_grid_object(in_grid)
 
-        grid = None
-        for i, field in enumerate(data):
-            field_grid = get_field_grid(field, i)
+        # Lazy import: this keeps the grids package free of a module-level
+        # cycle through _from_data's own lazy imports.
+        from earthkit.geo.grids._from_data import grid_object
 
-            if field_grid is None:
-                raise ValueError(
-                    f"Grid of field[{i}] could not be determined from data. "
-                    "Provide an explicit input grid via the 'in_grid' parameter."
-                )
-
-            if grid is None:
-                grid = field_grid
-            elif field_grid.uid != grid.uid:
-                raise ValueError(
-                    f"Fields are on different grids: field[0] ({grid.size()} points, uid={grid.uid}) "
-                    f"and field[{i}] ({field_grid.size()} points, uid={field_grid.uid}). "
-                    "Provide an explicit input grid via the 'in_grid' parameter."
-                )
-
-        if grid is None:
-            raise ValueError(
-                "Cannot determine the grid of an empty FieldList. "
-                "Provide an explicit input grid via the 'in_grid' parameter."
-            )
-
-        return grid
+        return grid_object(data)
 
     def map_values(self, data, func, in_grid=None, **kwargs):
         """Call ``func`` with the grid and the values of every field of a ``FieldList``.
@@ -277,8 +260,10 @@ class FieldDataHandler(DataHandler):
     def get_grid(self, data, in_grid=None, **kwargs):
         """Return the grid a single field is defined on.
 
-        Wraps the field in a one-element ``FieldList`` and delegates to
-        :meth:`FieldListDataHandler.get_grid`.
+        When ``in_grid`` is given it is returned as a ``Grid`` directly,
+        without inspecting the field. Otherwise the grid is determined with
+        :func:`earthkit.geo.grids._from_data.grid_object`, which reads the
+        field's grid spec and builds that grid with eckit.
 
         Parameters
         ----------
@@ -300,10 +285,12 @@ class FieldDataHandler(DataHandler):
         ValueError
             As in :meth:`FieldListDataHandler.get_grid`.
         """
-        from earthkit.data import FieldList
+        if in_grid is not None:
+            return create_grid_object(in_grid)
 
-        ds = FieldList.from_fields([data])
-        return FieldListDataHandler().get_grid(ds, in_grid=in_grid, **kwargs)
+        from earthkit.geo.grids._from_data import grid_object
+
+        return grid_object(data)
 
     def map_values(self, data, func, in_grid=None, **kwargs):
         """Call ``func`` with the grid and the values of a single field.

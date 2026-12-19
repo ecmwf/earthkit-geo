@@ -249,7 +249,7 @@ class TestFieldList:
 
     def test_nearest_on_mixed_fieldlist_raises(self, mixed_fieldlist):
         # nearest searches a single grid for the whole data; a ragged FieldList has none
-        with pytest.raises(ValueError, match="different grids"):
+        with pytest.raises(ValueError, match="not on a single grid"):
             nearest(mixed_fieldlist, (TARGET_LATS, TARGET_LONS))
 
 
@@ -405,7 +405,7 @@ class TestXarray:
 
     def test_nearest_on_two_grid_dataset_raises(self, dataset_two_grids):
         # nearest searches a single grid for the whole data; the variables have two
-        with pytest.raises(ValueError, match="different grids"):
+        with pytest.raises(ValueError, match="not on a single grid"):
             nearest(dataset_two_grids, (TARGET_LATS, TARGET_LONS))
 
     # --- in_dims: the geographical dimensions named by the user -------------------------

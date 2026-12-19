@@ -10,10 +10,9 @@
 
 :meth:`XarrayDataHandler.get_grid` finds the ``eckit.geo.Grid`` an
 ``xarray.Dataset`` or ``xarray.DataArray`` is defined on, using
-:func:`~earthkit.geo.grids.xarray.loader.variables` (an explicit
-``in_grid`` takes precedence over the data). It is reached through the shared
-resolver :func:`get_grid_from_data`, which dispatches xarray objects to this
-handler.
+:func:`~earthkit.geo.grids._from_data.grid_object` (an explicit ``in_grid``
+takes precedence over the data). It is reached through the shared resolver
+:func:`get_grid_from_data`, which dispatches xarray objects to this handler.
 """
 
 import numpy as np
@@ -141,21 +140,24 @@ def test_two_variables_different_grids():
             "longitude": np.array([0.0, 15.0, 30.0, 45.0, 60.0]),
         },
     )
-    with pytest.raises(ValueError, match="different grids"):
+    with pytest.raises(ValueError, match="not on a single grid"):
+        XarrayDataHandler().get_grid(ds)
+    # both variables are named in the error
+    with pytest.raises(ValueError, match=r"variable 'a'.*variable 'b'"):
         XarrayDataHandler().get_grid(ds)
 
 
 def test_no_grid_in_dataset():
-    """Coordinate-free data holds no grid: the error suggests providing one."""
+    """Coordinate-free data holds no grid: the error says no variable describes one."""
     ds = xr.Dataset({"a": xr.Variable(("values",), np.arange(N, dtype=np.float64))})
-    with pytest.raises(ValueError, match=r"in_grid"):
+    with pytest.raises(ValueError, match="no data variable of the xarray input describes one"):
         XarrayDataHandler().get_grid(ds)
 
 
 def test_no_grid_in_dataset_via_get_grid_from_data():
     """The same error through the shared resolver."""
     ds = xr.Dataset({"a": xr.Variable(("values",), np.arange(N, dtype=np.float64))})
-    with pytest.raises(ValueError, match=r"in_grid"):
+    with pytest.raises(ValueError, match="no data variable of the xarray input describes one"):
         get_grid_from_data(ds)
 
 
@@ -165,5 +167,5 @@ def test_one_dimensional_variable_no_grid():
         {"a": xr.Variable(("lat",), np.zeros(3))},
         coords={"lat": LAT},
     )
-    with pytest.raises(ValueError, match=r"in_grid"):
+    with pytest.raises(ValueError, match="no data variable of the xarray input describes one"):
         XarrayDataHandler().get_grid(ds)
