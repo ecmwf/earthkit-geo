@@ -178,6 +178,17 @@ def grid_box_areas(data: Grid | dict | str | xr.DataArray | xr.Dataset | Field |
 
     Notes
     -----
+    **What a grid box is.** A box is a latitude/longitude rectangle around its
+    point. Its longitude edges are halfway to the neighbouring points of the
+    row. Its latitude edges are halfway between the rows (regular lat/lon,
+    HEALPix) or come from the Gaussian quadrature weights (Gaussian grids).
+    Boxes stop at the poles, so a pole point sits on its box edge. A Gaussian
+    point is not exactly at the centre of its box in latitude, and a HEALPix
+    point generally is not either (only where the rings above and below are
+    equally far). HEALPix boxes are not HEALPix pixels: use 4 * pi * R^2 / Npix
+    for a pixel. See :ref:`What is a grid box <grid-box-definition>` in the
+    how-to.
+
     **Field results are renamed.** GRIB has no grid-box-area parameter, so a
     result field gets ``parameter.variable = "grid_box_area"`` and
     ``parameter.units = "m2"`` instead of the name and units of its input; the
@@ -224,7 +235,8 @@ def grid_box_areas(data: Grid | dict | str | xr.DataArray | xr.Dataset | Field |
     whose longitudes go round the earth, which eckit normalises to the whole
     grid -- the boxes are measured on the whole grid and every point gets the
     box of the point which sits in its place. The edge boxes of a regular
-    lat/lon sub-area stay cut at the edges of the area, as MIR computes them.
+    lat/lon sub-area stay cut at the edges of the area, as MIR computes them,
+    while the boxes of a Gaussian sub-area are those of the whole grid.
 
     **A MIR limit for periodic regular lat/lon grids.** A global regular
     lat/lon grid with an odd number of longitude columns (e.g.

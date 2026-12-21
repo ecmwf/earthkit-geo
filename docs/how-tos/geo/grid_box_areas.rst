@@ -165,6 +165,87 @@ with :func:`earthkit.geo.grids.grid_object` first:
 The values of a result object are also at hand without this function:
 ``areas.to_numpy()`` for fields and ``areas.values`` for Xarray.
 
+.. _grid-box-definition:
+
+What is a grid box
+------------------
+
+Each grid box is a latitude/longitude rectangle around its grid point: it is bounded by
+two meridians and two parallels. Its area is
+``R**2 * dlon * (sin(north) - sin(south))``, with ``dlon`` the width of the box in radians
+and ``north`` and ``south`` its edge latitudes.
+
+- **Longitude edges.** An edge is halfway to the neighbouring point of the same row, so
+  the point is at the centre of its box in longitude. Only a regular lat/lon sub-area
+  which is not a full circle of longitudes is cut, at its west and east edges.
+- **Latitude edges of a regular lat/lon grid and of a HEALPix grid.** An edge is halfway
+  between the latitudes of two neighbouring rows.
+- **Latitude edges of a Gaussian grid (regular or reduced).** The edges come from the
+  Gaussian quadrature weights ``w`` of the rows, normalised to sum to 1. The edge south
+  of a row is ``asin(1 - 2 * s)``, with ``s`` the sum of the weights of that row and of
+  all the rows north of it. The band of a row therefore has the area ``4 * pi * R**2 *
+  w``, and a row of ``n`` points has ``n`` boxes of equal area.
+- **Poles.** The boxes stop at the poles. On a global grid, the first and the last row
+  have a box which reaches the pole.
+
+Is the point at the centre of its box? It depends on the grid:
+
+.. list-table::
+    :header-rows: 1
+    :widths: 30 35 35
+
+    * - Grid
+      - Longitude
+      - Latitude
+    * - Regular lat/lon, inner points
+      - centre
+      - centre
+    * - Regular lat/lon, pole points
+      - centre
+      - on the box edge, at the pole
+    * - Regular lat/lon sub-area, points on its edge
+      - on the box edge at the west and east edges of the area, else centre
+      - on the box edge at the north and south edges of the area, else centre
+    * - Gaussian, regular or reduced
+      - centre
+      - near the centre, but not at it
+    * - HEALPix
+      - centre
+      - at the centre only when the rows above and below are equally far, which is
+        generally not the case
+
+For example, the box of a pole point of the ``{"grid": [10, 10]}`` grid spans the
+latitudes from 90 to 85 degrees north, and its area is that of this band divided by the
+36 boxes of the row. For a Gaussian grid the point is up to about 0.8 degrees away from
+the centre of its box on ``"F16"`` (and up to about 0.4 degrees on ``"O32"``). Boxes with
+the latitude edges halfway between the rows would have areas which differ by several per
+cent from the ones MIR gives.
+
+The boxes of a sub-area depend on the grid:
+
+- On a regular lat/lon grid, the boxes at the edge of the area are cut at that edge.
+  With ``{"grid": [1, 1], "area": [60, 0, 30, 40]}``, the boxes on the edges are cut to
+  half a grid step in the cut direction (a half box), and the four corner boxes in both
+  directions (a quarter box); a box inside the area is not cut. Half and quarter are by angle, not exact area
+  fractions: the areas of the corner boxes are about 0.249 to 0.252 of the whole-grid
+  box.
+  With the full circle ``{"grid": [1, 1], "area": [60, 0, 30, 360]}``, only the top and
+  the bottom row are cut: a full circle has no west and east edge.
+- On a Gaussian grid, the boxes are those of the global grid: nothing is cut. With
+  ``{"grid": "F16", "area": [60, 0, 30, 40]}`` and ``"O32"``, every box has the area it
+  has on the whole grid.
+
+.. note::
+
+    **HEALPix boxes are not HEALPix pixels.** MIR measures a HEALPix grid with
+    rectangles between the midpoints of the latitudes of neighbouring rings, each ring
+    divided into boxes of equal width. These are not the HEALPix pixels, and their areas
+    are not all equal: for ``"H8"``, the smallest box is 0.8625 times the largest. The
+    sum over the grid is still the surface of the sphere. The true pixel area is the same
+    for all pixels: ``4 * pi * R**2 / Npix``, with ``Npix = 12 * Nside**2``. For ``"H8"``
+    (``Npix = 768``) it is between 0.888 and 1.030 times the area of a MIR box. Use this
+    formula when you need the exact area of a HEALPix pixel.
+
 Notes
 -----
 
@@ -186,7 +267,7 @@ Notes
     Gaussian grid, or a regional latitude range on a full circle of longitudes).
     Those cases are reordered or measured on the whole grid and gathered by
     position; the edge boxes of a regular lat/lon sub-area stay cut at the edges
-    of the area, as MIR computes them.
+    of the area, as MIR computes them (see :ref:`grid-box-definition`).
 
 .. note::
 
