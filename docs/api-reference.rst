@@ -29,6 +29,22 @@ Regidding with precomputed weights
      - Regrid array data with precomputed weights.
 
 
+Grid box areas
+-------------------------
+
+.. list-table::
+   :header-rows: 1
+
+   * - Function
+     - Description
+   * - :ref:`grid_box_areas() <grid-box-areas>`
+     - Return the area of every grid box of a grid, in m2: for Field, FieldList,
+       DataArray and Dataset input it gives an object of the same type, and for a
+       ``Grid`` or a grid spec it gives an ndarray.
+   * - :ref:`array.grid_box_areas() <grid-box-areas-array>`
+     - Return the array of the grid box areas, in m2, of a ``Grid`` or a grid spec.
+
+
 The full API reference guide
 -------------------------------
 
