@@ -59,7 +59,6 @@ try:
     import earthkit.data
     from earthkit.data import FieldList, from_source
 except ImportError:
-    earthkit.data = None
     FieldList = None
     from_source = None
 
