@@ -44,7 +44,9 @@ the contract of the Python wrapper, not a re-derivation of the MIR geometry:
   grid are measured on the whole grid and gathered by position (the regression
   tests of the three review findings, against the analytic spherical-zone areas
   and a nearest-position sweep of Gaussian sub-areas crossing Greenwich and the
-  180th meridian, whose points eckit computes with tiny negative longitudes).
+  180th meridian, whose points some eckit builds compute with tiny negative
+  longitudes; the fold-after-rounding rule of the position lookup is also pinned
+  with hand-made points, independently of the platform).
 
 All observed values (shapes, normalised specs, the 0/360 longitude behaviour of the
 HEALPix points) are from the installed eckit/MIR build.
@@ -369,7 +371,7 @@ def _whole_grid_index_by_position(part, whole, tolerance=1e-3):
 
 # Sub-areas for the position-matching sweep: [60, 300, 30, 60] crosses Greenwich
 # widely (eckit normalises it to W -60, E 60 and its 0-meridian points come out of
-# to_latlons as -1e-15 or exactly -60/300, the case that broke the fold-before-
+# to_latlons as -1e-15 on some builds and exactly 0 and -60/300 on others, the case that broke the fold-before-
 # round keys), the other two are narrow boxes straddling Greenwich and the 180th
 # meridian. O4/O8 cannot build the narrow ones (an eckit assertion on a crop too
 # fine for their lattice) and F32 is MIR's own point-by-point answer (no lookup),
@@ -400,16 +402,17 @@ def test_gaussian_sub_area_points_find_their_whole_grid_boxes(name, area):
 
 
 def test_O20_greenwich_crossing_sub_area_returns_one_area_per_point():
-    """The regression the review found: three points of this sub-area sit on the
-    Greenwich meridian at about -1e-15 degrees, which the key folded to nearly 360
-    and could not match to the whole grid's 0; grid_box_areas raised instead of
-    answering the 133 points. Each area must be the whole-grid box of its point.
+    """The regression the review found: some builds of eckit (seen on macOS arm64)
+    give three points of this sub-area on the Greenwich meridian as about -1e-15
+    degrees, others (Linux x86_64 CI) as exactly 0. The key used to fold the
+    negative to nearly 360 and could not match it to the whole grid's 0, so
+    grid_box_areas raised instead of answering the 133 points. Each area must be
+    the whole-grid box of its point, whichever way the build writes the meridian.
+    The -1e-15 case itself is pinned independently of the platform by
+    :func:`test_point_index_folds_the_longitudes_after_rounding`.
     """
     part = Grid({"grid": "O20", "area": [60, 300, 30, 60]})
     whole = Grid("O20")
-    # the meridian noise the regression is about: points just below 0 and below -60
-    lons = np.asarray(part.to_latlons()[1], dtype=np.float64).reshape(-1)
-    assert np.any((lons < 0.0) & (lons > -1e-6))
 
     areas = grid_box_areas(part)
 
@@ -417,6 +420,41 @@ def test_O20_greenwich_crossing_sub_area_returns_one_area_per_point():
     assert np.all(areas > 0)
     index = _whole_grid_index_by_position(part, whole)
     np.testing.assert_allclose(areas.reshape(-1), grid_box_areas(whole).reshape(-1)[index], rtol=1e-12)
+
+
+class _FakePoints:
+    """A grid reduced to what ``_point_index`` reads of it: ``to_latlons()``."""
+
+    def __init__(self, lats, lons):
+        self._latlons = (np.asarray(lats, dtype=np.float64), np.asarray(lons, dtype=np.float64))
+
+    def to_latlons(self):
+        return self._latlons
+
+
+def test_point_index_folds_the_longitudes_after_rounding():
+    """Longitudes written with floating-point noise find the whole grid's meridian.
+
+    This pins the fold-after-rounding rule of the point lookup independently of the
+    platform (and of eckit and MIR): -1e-15 is the meridian 0, a noisy negative
+    -60.000000000000014 the meridian 300 and 359.9999999999999 the meridian 0 again.
+    Folding onto [0, 360) before rounding would send -1e-15 to 360, a whole
+    rounding step away from 0, and the lookup would fail.
+    """
+    from earthkit.geo.grids._grid_box_areas_array import _point_index
+
+    whole = _FakePoints(
+        [50.0, 40.0, 50.0, 50.0, 50.0],
+        [0.0, 0.0, 300.0, 180.0, 120.0],
+    )
+    part = _FakePoints(
+        [50.0, 40.0, 50.0, 50.0],
+        [-1e-15, 359.9999999999999, -60.000000000000014, -180.00000000000011],
+    )
+
+    index = _point_index(whole, part)
+
+    np.testing.assert_array_equal(index, [0, 1, 2, 3])
 
 
 @pytest.mark.parametrize("order", [None, "i+j+"])
