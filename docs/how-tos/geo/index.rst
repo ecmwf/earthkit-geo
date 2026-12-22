@@ -9,4 +9,3 @@ Geo
 
     rotate.ipynb
     country_polygons.ipynb
-    grid_box_areas.rst

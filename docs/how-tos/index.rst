@@ -9,6 +9,7 @@ How-to Guides
     :maxdepth: 1
 
     geo/index.rst
+    grid_box_areas/index.rst
     mir/index.rst
     precomputed/index.rst
     misc/index.rst

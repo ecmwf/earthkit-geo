@@ -186,8 +186,7 @@ def grid_box_areas(data: Grid | dict | str | xr.DataArray | xr.Dataset | Field |
     point is not exactly at the centre of its box in latitude, and a HEALPix
     point generally is not either (only where the rings above and below are
     equally far). HEALPix boxes are not HEALPix pixels: use 4 * pi * R^2 / Npix
-    for a pixel. See :ref:`What is a grid box <grid-box-definition>` in the
-    how-to.
+    for a pixel. See :ref:`What is a grid box <grid-box-definition>`.
 
     **Field results are renamed.** GRIB has no grid-box-area parameter, so a
     result field gets ``parameter.variable = "grid_box_area"`` and

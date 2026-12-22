@@ -292,8 +292,7 @@ def grid_box_areas(grid: Any) -> Any:
     point is not exactly at the centre of its box in latitude, and a HEALPix
     point generally is not either (only where the rings above and below are
     equally far). HEALPix boxes are not HEALPix pixels: use 4 * pi * R^2 / Npix
-    for a pixel. See :ref:`What is a grid box <grid-box-definition>` in the
-    how-to.
+    for a pixel. See :ref:`What is a grid box <grid-box-definition>`.
 
     **Areas belong to the points of the grid.** ``areas[i]`` is the grid box of
     the point ``i`` of the grid (``grid.to_latlons()``). MIR always returns the
