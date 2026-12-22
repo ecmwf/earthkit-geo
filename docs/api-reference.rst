@@ -32,6 +32,12 @@ Regidding with precomputed weights
 Grid box areas
 -------------------------
 
+.. warning::
+
+   Both functions below are an **experimental feature**: their interface and results may
+   change without notice, and every call gives an ``ExperimentalWarning``. See
+   :ref:`grid-box-areas` for how to silence the warning.
+
 .. list-table::
    :header-rows: 1
 
@@ -64,14 +70,18 @@ and classes in `earthkit-geo`.
 
 .. The toctree below puts the generated API pages into the navigation. It starts at
    the ``earthkit.geo`` package index, which lists the modules linked above. The
-   ``_regrid`` subpackage is an implicit namespace package, so autoapi generates no
-   index page for it and its packages are listed here instead.
+   ``_regrid`` and ``_grid_box_areas`` subpackages are implicit namespace packages, so
+   autoapi generates no index page for them and their packages are listed here instead.
 
 .. toctree::
    :hidden:
    :maxdepth: 1
 
    autoapi/earthkit/geo/index
+   autoapi/earthkit/geo/grids/_grid_box_areas/array/index
+   autoapi/earthkit/geo/grids/_grid_box_areas/fieldlist/index
+   autoapi/earthkit/geo/grids/_grid_box_areas/grid_box_areas/index
+   autoapi/earthkit/geo/grids/_grid_box_areas/xarray/index
    autoapi/earthkit/geo/grids/_regrid/array/index
    autoapi/earthkit/geo/grids/_regrid/backends/index
    autoapi/earthkit/geo/grids/_regrid/data/index

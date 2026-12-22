@@ -7,7 +7,7 @@
 # nor does it submit to any jurisdiction.
 #
 
-from ._grid_box_areas_array import grid_box_areas
+from ._grid_box_areas.array import grid_box_areas
 from ._regrid.array import regrid
 
 __all__ = ["regrid", "grid_box_areas"]

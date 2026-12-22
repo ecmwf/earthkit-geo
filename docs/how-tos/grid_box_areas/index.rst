@@ -4,6 +4,11 @@
 Grid box areas
 ++++++++++++++++++++++++++++++
 
+.. warning::
+
+    ``grid_box_areas`` is an **experimental feature**: its interface and results may change
+    without notice. See :ref:`grid-box-areas`.
+
 .. toctree::
     :maxdepth: 1
 

@@ -67,8 +67,9 @@ def _no_grid_message(data: Any) -> str:
 def _grid_box_areas(grid: Any, what: str) -> np.ndarray:
     """The area of every grid box of an eckit grid, in m2, in the order of its points.
 
-    The areas come from :func:`earthkit.geo.grids.grid_box_areas`, which asks MIR
-    and puts the boxes on the points of the grid whatever scanning order the grid
+    The areas come from ``_grid_box_areas_of``, the undecorated body of
+    :func:`earthkit.geo.grids.array.grid_box_areas`, which asks MIR and puts
+    the boxes on the points of the grid whatever scanning order the grid
     has and whatever part of a bigger grid it is: a grid MIR computes no boxes
     for, a projected (``regular_xy``), a rotated or a scattered (``unstructured``)
     one, is reported here as a ``ValueError``.
@@ -90,10 +91,12 @@ def _grid_box_areas(grid: Any, what: str) -> np.ndarray:
     ValueError
         If the areas of ``grid`` cannot be computed.
     """
-    from ._grid_box_areas import grid_box_areas
+    from .array import _grid_box_areas_of
 
     try:
-        return np.asarray(grid_box_areas(grid), dtype=np.float64).reshape(-1)
+        # the undecorated body of the array function, so that this internal
+        # step does not add an experimental warning to the user's call
+        return np.asarray(_grid_box_areas_of(grid), dtype=np.float64).reshape(-1)
     except Exception as first:
         raise ValueError(
             f"grid_box_areas cannot compute the grid box areas of {what}, which sits on a "
@@ -318,7 +321,7 @@ def grid_box_areas_xarray(data: Any) -> Any:
     Examples
     --------
     >>> import xarray as xr  # doctest: +SKIP
-    >>> from earthkit.geo.grids._grid_box_areas_xarray import grid_box_areas_xarray  # doctest: +SKIP
+    >>> from earthkit.geo.grids._grid_box_areas.xarray import grid_box_areas_xarray  # doctest: +SKIP
     >>> ds = xr.open_dataset("t2m.nc")  # doctest: +SKIP
     >>> areas = grid_box_areas_xarray(ds["t2m"])  # doctest: +SKIP
     >>> areas.dims  # doctest: +SKIP
@@ -328,7 +331,7 @@ def grid_box_areas_xarray(data: Any) -> Any:
     """
     import xarray as xr
 
-    from .xarray.loader import promote_grid_mappings, variables
+    from ..xarray.loader import promote_grid_mappings, variables
 
     if isinstance(data, xr.Dataset):
         # a grid mapping is a variable of the dataset: making it a coordinate of

@@ -8,7 +8,7 @@
 
 """Tests for the private Xarray branch of ``grid_box_areas``.
 
-:func:`earthkit.geo.grids._grid_box_areas_xarray.grid_box_areas_xarray` measures
+:func:`earthkit.geo.grids._grid_box_areas.xarray.grid_box_areas_xarray` measures
 the grid boxes of an ``xarray.DataArray`` or ``xarray.Dataset``: it detects the
 grid of every variable with :func:`earthkit.geo.grids.xarray.variables`, asks
 :func:`earthkit.geo.grids.grid_box_areas` (MIR) for the areas of each distinct
@@ -51,8 +51,8 @@ import numpy as np
 import pytest
 from eckit.geo import Grid
 
-from earthkit.geo.grids._grid_box_areas import grid_box_areas
-from earthkit.geo.grids._grid_box_areas_xarray import grid_box_areas_xarray
+from earthkit.geo.grids._grid_box_areas.grid_box_areas import grid_box_areas
+from earthkit.geo.grids._grid_box_areas.xarray import grid_box_areas_xarray
 from earthkit.geo.grids.xarray import variables
 from earthkit.geo.utils.testing import NO_MIR
 

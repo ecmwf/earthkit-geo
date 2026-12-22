@@ -38,9 +38,10 @@ def grid_box_areas_fieldlist(data: Any) -> Any:
     """Return one field per input field, with the grid box areas as values.
 
     The grid of every field is read with :func:`earthkit.geo.grids.grid_object`,
-    and the areas of a grid come from :func:`earthkit.geo.grids.grid_box_areas`
-    once per distinct grid: fields sharing a grid (recognised by the ``uid``
-    of their ``eckit.geo.Grid``) share one computation. The result field is
+    and the areas of a grid come from ``_grid_box_areas_of``, the undecorated
+    body of :func:`earthkit.geo.grids.array.grid_box_areas`, once per distinct
+    grid: fields sharing a grid (recognised by the ``uid`` of their
+    ``eckit.geo.Grid``) share one computation. The result field is
     made with ``field.set({"values": ..., "parameter.variable": "grid_box_area",
     "parameter.units": "m2"})``, which keeps the grid and, on the earthkit-data
     versions this is written against, the values exactly: no GRIB re-packing
@@ -75,7 +76,7 @@ def grid_box_areas_fieldlist(data: Any) -> Any:
     Examples
     --------
     >>> from earthkit.data import from_source  # doctest: +SKIP
-    >>> from earthkit.geo.grids._grid_box_areas_fieldlist import grid_box_areas_fieldlist  # doctest: +SKIP
+    >>> from earthkit.geo.grids._grid_box_areas.fieldlist import grid_box_areas_fieldlist  # doctest: +SKIP
     >>> field = from_source("file", "tests/data/o32.grib2").to_fieldlist()[0]  # doctest: +SKIP
     >>> areas = grid_box_areas_fieldlist(field)  # doctest: +SKIP
     >>> float(areas.to_numpy().sum())  # doctest: +SKIP
@@ -83,8 +84,8 @@ def grid_box_areas_fieldlist(data: Any) -> Any:
     """
     import earthkit.data
 
-    from ._from_data import grid_object
-    from ._grid_box_areas import grid_box_areas
+    from .._from_data import grid_object
+    from .array import _grid_box_areas_of
 
     if isinstance(data, earthkit.data.Field):
         fields: List[Any] = [data]
@@ -105,8 +106,10 @@ def grid_box_areas_fieldlist(data: Any) -> Any:
         grid = grid_object(field)
         areas = areas_by_grid.get(grid.uid)
         if areas is None:
-            # flat float64, in the order of the field values of the grid
-            areas = grid_box_areas(grid).reshape(-1)
+            # flat float64, in the order of the field values of the grid; the
+            # undecorated body of the array function, so that this internal
+            # step does not add an experimental warning to the user's call
+            areas = _grid_box_areas_of(grid).reshape(-1)
             areas_by_grid[grid.uid] = areas
         out_fields.append(field.set({"values": areas, **_AREA_PARAMETER}))
 

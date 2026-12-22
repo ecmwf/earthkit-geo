@@ -29,6 +29,11 @@ the contract of the Python wrapper, not a re-derivation of the MIR geometry:
   test files;
 * an input which is none of the supported types raises ``TypeError``, and recognising
   fields or Xarray objects never imports ``earthkit.data`` or ``xarray``;
+* both public functions are marked ``@experimental``: their docstrings carry the
+  ``.. warning::`` block of the decorator, and one user call gives exactly one
+  ``ExperimentalWarning`` whatever the input type -- the branches and the undecorated
+  array step behind a DataArray, Dataset or FieldList input add no warning of their
+  own (the FieldList wiring test is in test_grid_box_areas_fieldlist.py);
 * regridding with ``"grid-box-average"`` does NOT give the areas (see
   :func:`test_regrid_grid_box_average_gives_ones_not_areas`), which is why the
   function asks MIR directly instead of going through ``regrid``;
@@ -54,9 +59,11 @@ HEALPix points) are from the installed eckit/MIR build.
 
 import subprocess
 import sys
+import warnings
 
 import numpy as np
 import pytest
+from earthkit.utils.decorators import ExperimentalWarning
 
 from earthkit.geo.grids import Grid, grid_box_areas
 from earthkit.geo.grids import array as grids_array
@@ -441,7 +448,7 @@ def test_point_index_folds_the_longitudes_after_rounding():
     Folding onto [0, 360) before rounding would send -1e-15 to 360, a whole
     rounding step away from 0, and the lookup would fail.
     """
-    from earthkit.geo.grids._grid_box_areas_array import _point_index
+    from earthkit.geo.grids._grid_box_areas.array import _point_index
 
     whole = _FakePoints(
         [50.0, 40.0, 50.0, 50.0, 50.0],
@@ -540,6 +547,55 @@ def test_array_function_bad_types_raise_type_error(bad):
 
 
 # ---------------------------------------------------------------------------
+# The experimental decoration of the two public functions: the docstring block
+# and the one ExperimentalWarning per user call.
+# ---------------------------------------------------------------------------
+
+
+def _experimental_warnings(func, *args):
+    """The ``ExperimentalWarning``s raised by ``func(*args)`` with de-duplication off.
+
+    ``simplefilter("always")`` inside ``catch_warnings(record=True)`` switches off
+    Python's de-duplication of repeated warnings, so a nested call which warned
+    (a decorated branch behind a single user call) is recorded too instead of
+    being hidden behind the first one; the count the caller asserts is the true
+    number of warnings the call raised.
+    """
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        func(*args)
+    return [w for w in caught if issubclass(w.category, ExperimentalWarning)]
+
+
+def test_public_function_is_experimental():
+    """One user call on the rich function: exactly one ExperimentalWarning, naming it."""
+    recorded = _experimental_warnings(grid_box_areas, {"grid": [10, 10]})
+
+    assert len(recorded) == 1
+    message = str(recorded[0].message)
+    assert message.startswith("earthkit experimental:")
+    assert "grid_box_areas" in message
+
+
+def test_array_function_is_experimental():
+    """One user call on the arrays-only function: exactly one ExperimentalWarning too."""
+    recorded = _experimental_warnings(grids_array.grid_box_areas, {"grid": [10, 10]})
+
+    assert len(recorded) == 1
+    message = str(recorded[0].message)
+    assert message.startswith("earthkit experimental:")
+    assert "grid_box_areas" in message
+
+
+def test_public_docstrings_carry_the_experimental_warning_block():
+    """The decorator's Sphinx ``.. warning::`` block is in front of both docstrings."""
+    for func in (grid_box_areas, grids_array.grid_box_areas):
+        doc = func.__doc__ or ""
+        assert doc.startswith(".. warning::")
+        assert "Experimental API" in doc
+
+
+# ---------------------------------------------------------------------------
 # Wiring: the public function dispatches DataArrays/Datasets to the Xarray branch
 # (fields go to the earthkit-data branch, whose wiring tests are in
 # test_grid_box_areas_fieldlist.py). The branches themselves are tested in
@@ -589,6 +645,62 @@ def test_dataset_input_gives_a_dataset_with_the_area_variable():
     assert isinstance(out, xr.Dataset)
     assert list(out.data_vars) == ["grid_box_area"]
     assert float(out["grid_box_area"].sum()) == pytest.approx(SPHERE_AREA, rel=1e-6)
+
+
+def _multi_grid_dataset():
+    """The xarray module and a Dataset of two variables on two different grids.
+
+    The construction of the multi-grid Datasets of test_grid_box_areas_xarray.py:
+    a global 30 x 45 degree variable and one on a 30 x 36 degree grid under its
+    own dimension names with CF attributes, merged into one Dataset so the branch
+    detects two grids. Both have an even number of longitude columns, which MIR's
+    grid boxes need of a periodic regular lat/lon grid.
+    """
+    xr = pytest.importorskip("xarray")
+    latitudes = np.arange(90, -91, -30.0)
+    whole = xr.Dataset(
+        {"t2m": (("latitude", "longitude"), np.zeros((latitudes.size, 8)))},
+        coords={
+            "latitude": ("latitude", latitudes),
+            "longitude": ("longitude", np.arange(0, 360, 45.0)),
+        },
+    )
+    other = xr.Dataset(
+        {"u": (("lat2", "lon2"), np.zeros((latitudes.size, 10)))},
+        coords={
+            "lat2": ("lat2", latitudes, {"standard_name": "latitude", "units": "degrees_north"}),
+            "lon2": ("lon2", np.arange(0, 360, 36.0), {"standard_name": "longitude", "units": "degrees_east"}),
+        },
+    )
+    return xr, xr.merge([whole, other])
+
+
+def test_data_array_call_warns_once():
+    """One user call on a DataArray: one ExperimentalWarning, none from the branch."""
+    _xr, da = _regular_latlon_data_array()
+
+    recorded = _experimental_warnings(grid_box_areas, da)
+
+    assert len(recorded) == 1
+    message = str(recorded[0].message)
+    assert message.startswith("earthkit experimental:")
+    assert "grid_box_areas" in message
+
+
+def test_multi_grid_dataset_call_warns_once():
+    """A Dataset of two variables on two grids: one warning, not one per variable."""
+    _xr, ds = _multi_grid_dataset()
+
+    recorded = _experimental_warnings(grid_box_areas, ds)
+
+    assert len(recorded) == 1
+    message = str(recorded[0].message)
+    assert message.startswith("earthkit experimental:")
+    assert "grid_box_areas" in message
+
+    # the input really is two grids: the branch answers one area variable per grid
+    out = grid_box_areas(ds)
+    assert sorted(out.data_vars) == ["grid_box_area_t2m", "grid_box_area_u"]
 
 
 @pytest.mark.parametrize("name", ["earthkit.data", "xarray"])

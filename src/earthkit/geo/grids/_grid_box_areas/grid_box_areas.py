@@ -16,7 +16,7 @@ spec), as an ``earthkit.data`` Field or FieldList or as an ``xarray``
 DataArray or Dataset, and the type of the input decides the type of the
 result: an array (for a grid object or a spec), fields with the areas as
 values, or an Xarray object of the same shape. A grid object or a spec is
-handled by the arrays-only function in :mod:`._grid_box_areas_array`, which
+handled by the arrays-only function in :mod:`earthkit.geo.grids._grid_box_areas.array`, which
 delegates the computation to :func:`mir.grid_box_areas`. MIR is imported lazily,
 only when this function is called, and so is the recognition of the optional
 dependencies: ``earthkit.data`` and ``xarray`` are never imported here, an
@@ -28,9 +28,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, overload
 
+from earthkit.utils.decorators import experimental
 from eckit.geo import Grid
 
-from ._grid_box_areas_array import grid_box_areas as _grid_box_areas_array
+from .array import _grid_box_areas_of
 
 if TYPE_CHECKING:
     import numpy as np  # type: ignore[import]
@@ -96,6 +97,7 @@ def grid_box_areas(data: Field) -> Field: ...
 def grid_box_areas(data: FieldList) -> FieldList: ...
 
 
+@experimental
 def grid_box_areas(data: Grid | dict | str | xr.DataArray | xr.Dataset | Field | FieldList):
     """Return the area of every grid box of a grid, in square metres.
 
@@ -300,20 +302,22 @@ def grid_box_areas(data: Grid | dict | str | xr.DataArray | xr.Dataset | Field |
     (7, 8)
     """
     if isinstance(data, (Grid, dict, str)):
-        return _grid_box_areas_array(data)
+        # the undecorated body of the array function: calling the decorated
+        # public one here would warn a second time for one user call
+        return _grid_box_areas_of(data)
 
     # earthkit-data and xarray are never imported here: an object of theirs can
     # only be in hand when its package is already loaded, which is_module_loaded
     # tells; the loaded module is then imported to test the type
     earthkit_data = _earthkit_data()
     if earthkit_data is not None and isinstance(data, (earthkit_data.Field, earthkit_data.FieldList)):
-        from ._grid_box_areas_fieldlist import grid_box_areas_fieldlist
+        from .fieldlist import grid_box_areas_fieldlist
 
         return grid_box_areas_fieldlist(data)
 
     xarray = _xarray()
     if xarray is not None and isinstance(data, (xarray.Dataset, xarray.DataArray)):
-        from ._grid_box_areas_xarray import grid_box_areas_xarray
+        from .xarray import grid_box_areas_xarray
 
         return grid_box_areas_xarray(data)
 

@@ -25,9 +25,10 @@ from __future__ import annotations
 
 from typing import Any, Iterator, List
 
+from earthkit.utils.decorators import experimental
 from eckit.geo import Grid
 
-from ._regrid.data.utils import create_grid_object
+from .._regrid.data.utils import create_grid_object
 
 # Latitudes and longitudes are compared to this many decimals (a degree is
 # 111 km, so 1e-6 is about a decimetre) when the areas of a grid are looked up
@@ -246,6 +247,47 @@ def _areas_of_grid(grid: Any) -> Any:
     raise first
 
 
+def _grid_box_areas_of(grid: Any) -> Any:
+    """The body of :func:`grid_box_areas`, without its experimental decorator.
+
+    The dispatch in :mod:`earthkit.geo.grids._grid_box_areas.grid_box_areas` and the fieldlist and Xarray
+    branches call this so that one user call warns once, not again on every
+    internal step. The results and the error messages are the public
+    function's.
+
+    Parameters
+    ----------
+    grid : eckit.geo.Grid, dict or str
+        The grid whose grid boxes are measured: an ``eckit.geo.Grid`` object,
+        or a grid spec (a dict, a named grid or the JSON string of a spec); a
+        spec is turned into a ``Grid`` object before MIR is asked.
+
+    Returns
+    -------
+    numpy.ndarray
+        The float64 areas in m2, with the shape of the grid, in the order of
+        the points of the grid.
+
+    Raises
+    ------
+    TypeError
+        If ``grid`` is not a ``Grid`` object, a dict or a string.
+    """
+    if not isinstance(grid, (Grid, dict, str)):
+        raise TypeError(
+            "grid_box_areas expects an eckit.geo.Grid object or a grid spec (a dict, a named grid or "
+            f"a JSON string), got {type(grid).__name__}. For earthkit-data fields and Xarray objects use "
+            "earthkit.geo.grids.grid_box_areas, or call "
+            "earthkit.geo.grids.array.grid_box_areas(earthkit.geo.grids.grid_object(data))"
+        )
+
+    if not isinstance(grid, Grid):
+        grid = create_grid_object(grid)
+
+    return _areas_of_grid(grid).reshape(grid.shape)
+
+
+@experimental
 def grid_box_areas(grid: Any) -> Any:
     """Return the area of every grid box of a grid, in square metres, as an array.
 
@@ -321,15 +363,4 @@ def grid_box_areas(grid: Any) -> Any:
     >>> bool(np.isclose(area.sum(), 4 * np.pi * 6371229.0**2))
     True
     """
-    if not isinstance(grid, (Grid, dict, str)):
-        raise TypeError(
-            "grid_box_areas expects an eckit.geo.Grid object or a grid spec (a dict, a named grid or "
-            f"a JSON string), got {type(grid).__name__}. For earthkit-data fields and Xarray objects use "
-            "earthkit.geo.grids.grid_box_areas, or call "
-            "earthkit.geo.grids.array.grid_box_areas(earthkit.geo.grids.grid_object(data))"
-        )
-
-    if not isinstance(grid, Grid):
-        grid = create_grid_object(grid)
-
-    return _areas_of_grid(grid).reshape(grid.shape)
+    return _grid_box_areas_of(grid)

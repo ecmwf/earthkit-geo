@@ -9,7 +9,7 @@
 
 """Tests for the private :func:`grid_box_areas_fieldlist` of ``earthkit.data`` fields.
 
-:func:`earthkit.geo.grids._grid_box_areas_fieldlist.grid_box_areas_fieldlist` gives
+:func:`earthkit.geo.grids._grid_box_areas.fieldlist.grid_box_areas_fieldlist` gives
 every input field a result field on the grid of the input, with the grid box areas of
 its grid as values. The parameter is renamed: ``parameter.variable`` is
 ``"grid_box_area"`` and ``parameter.units`` is ``"m2"`` (read with
@@ -39,7 +39,9 @@ raises ``KeyError``. What is checked here:
   neither a field nor a field list with a ``TypeError``;
 * the wiring at the bottom of the file: the public
   :func:`earthkit.geo.grids.grid_box_areas` sends a Field or a FieldList to this
-  branch and hands its result back.
+  branch and hands its result back, and one such user call -- even on a FieldList
+  of two fields on two grids -- gives exactly one ``ExperimentalWarning`` (the
+  branch and the array step it calls are undecorated).
 
 The GRIB fields are read with earthkit-data and the areas computed by MIR, so the
 whole module carries a module-level skip when either is missing (``NO_EKD`` /
@@ -48,11 +50,14 @@ whole module carries a module-level skip when either is missing (``NO_EKD`` /
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
+from earthkit.utils.decorators import ExperimentalWarning
 
 from earthkit.geo.grids import grid_box_areas, grid_object, grid_spec
-from earthkit.geo.grids._grid_box_areas_fieldlist import grid_box_areas_fieldlist
+from earthkit.geo.grids._grid_box_areas.fieldlist import grid_box_areas_fieldlist
 from earthkit.geo.utils.testing import NO_EKD, NO_MIR, earthkit_test_data_path
 
 try:
@@ -441,3 +446,30 @@ def test_fieldlist_input_gives_a_fieldlist_in_the_input_order():
     for result in out:
         assert np.array_equal(result.to_numpy(flatten=True), reference)
         _assert_named_as_areas(result)
+
+
+@requires_ekd
+@pytest.mark.skipif(eccodes is None, reason="No access to ecCodes")
+def test_fieldlist_input_warns_once_for_the_whole_list():
+    """One user call on two fields on two grids: exactly one ExperimentalWarning.
+
+    The decorated public function warns once; the fields branch and the array
+    step it calls per grid are undecorated, so neither the two fields nor their
+    two grids add a warning. ``simplefilter("always")`` inside the block switches
+    off Python's de-duplication, so a decorated nested call would be recorded
+    too instead of hidden behind the first warning.
+    """
+    first = _o32_field()
+    second = _regular_ll_field()  # another grid: a reduced_gg and a regular_ll field
+    assert grid_object(first).uid != grid_object(second).uid
+    fields = FieldList.from_fields([first, second])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        grid_box_areas(fields)
+
+    recorded = [w for w in caught if issubclass(w.category, ExperimentalWarning)]
+    assert len(recorded) == 1
+    message = str(recorded[0].message)
+    assert message.startswith("earthkit experimental:")
+    assert "grid_box_areas" in message

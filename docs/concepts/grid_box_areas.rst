@@ -9,6 +9,25 @@ in square metres (m2). The areas are computed by MIR, on the MIR Earth radius of
 ``4 * pi * R**2``, which is about 5.101e14 m2. There is no option to change the Earth
 radius: the areas are always those of the MIR sphere.
 
+.. warning::
+
+    ``grid_box_areas``, and also ``array.grid_box_areas``, is an **experimental feature**. Its
+    interface and its results may change without notice. Every call gives an
+    ``ExperimentalWarning``.
+
+    To silence the warning in your code, filter the warning class:
+
+    .. code-block:: python
+
+        import warnings
+
+        from earthkit.utils.decorators import ExperimentalWarning
+
+        warnings.filterwarnings("ignore", category=ExperimentalWarning)
+
+    You can also set the environment variable
+    ``PYTHONWARNINGS="ignore:earthkit experimental:"``.
+
 The grid can be given in four ways:
 
 - a :ref:`grid spec <mir-gridspec>`: a dict, a named grid such as ``"O20"`` or a JSON
