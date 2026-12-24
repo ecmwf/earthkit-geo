@@ -14,6 +14,7 @@ import earthkit.geo.grids.array  # noqa: F401
 import earthkit.geo.grids.utils  # noqa: F401
 
 from ._from_data import grid_object, grid_spec
+from ._grid_box_areas.grid_box_areas import grid_box_areas
 from ._regrid.regrid import regrid
 
 __all__ = [
@@ -21,4 +22,5 @@ __all__ = [
     "Grid",
     "grid_spec",
     "grid_object",
+    "grid_box_areas",
 ]
