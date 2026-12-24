@@ -7,4 +7,7 @@
 # nor does it submit to any jurisdiction.
 #
 
-from ._regrid.array import regrid  # noqa: F401
+from ._grid_box_areas.array import grid_box_areas
+from ._regrid.array import regrid
+
+__all__ = ["regrid", "grid_box_areas"]

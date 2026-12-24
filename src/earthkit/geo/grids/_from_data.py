@@ -483,15 +483,28 @@ def _is_xarray(data: Any) -> bool:
 def _earthkit_data():
     """The loaded ``earthkit.data`` module, or None when it is not loaded.
 
+    Whether it is loaded is asked with :func:`earthkit.geo.utils.is_module_loaded`;
+    a loaded package which cannot be imported (an entry blocking the import)
+    counts as not loaded.
+
     ``earthkit.data`` is an optional dependency, never imported at module
     level by this module: an earthkit-data object can only be in hand when its
     package is already loaded. A raw GRIB message is no such object, and the
     one input which can need the package imported, done where the message is
     read (see :func:`_grib_message_field`) and not here.
     """
-    import sys
+    from earthkit.geo.utils import is_module_loaded
 
-    return sys.modules.get("earthkit.data")
+    if not is_module_loaded("earthkit.data"):
+        return None
+
+    try:
+        import earthkit.data
+    except ImportError:
+        # Loaded, but not usable: an entry which blocks the import.
+        return None
+
+    return earthkit.data
 
 
 def _is_field(data: Any) -> bool:
