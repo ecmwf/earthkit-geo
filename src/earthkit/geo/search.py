@@ -16,6 +16,25 @@ the data: it returns the values of ``data`` at the points it found, for every
 (grid, values) part of it. Unlike
 :func:`~earthkit.geo.grids._regrid.regrid.regrid`, no backend is involved.
 
+.. warning::
+
+    ``nearest`` and ``nearest_values`` are an **experimental feature**: their
+    interface and their results may change without notice. Every call gives an
+    ``ExperimentalWarning``.
+
+    To silence the warning in your code, filter the warning class:
+
+    .. code-block:: python
+
+        import warnings
+
+        from earthkit.utils.decorators import ExperimentalWarning
+
+        warnings.filterwarnings("ignore", category=ExperimentalWarning)
+
+    You can also set the environment variable
+    ``PYTHONWARNINGS="ignore:earthkit experimental:"``.
+
 ``radius`` and ``k`` are validated but ignored for now: the search is emulated
 by :func:`_search_nearest`, which finds the single nearest grid point of each
 target with :func:`~earthkit.geo.distance.nearest_point_haversine`, so the
@@ -29,6 +48,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import numpy as np
+from earthkit.utils.decorators import experimental
 
 if TYPE_CHECKING:
     from eckit.geo import Grid
@@ -139,6 +159,7 @@ def _search_nearest(grid: Grid, target_latitudes: np.ndarray, target_longitudes:
     return np.asarray(indices, dtype=np.intp)
 
 
+@experimental
 def nearest(
     data: Any,
     target_latlons: ArrayLike,
@@ -244,6 +265,7 @@ def nearest(
     return _search_nearest(grid, latitudes, longitudes, radius, k)
 
 
+@experimental
 def nearest_values(
     data: Any,
     target_latlons: ArrayLike,
