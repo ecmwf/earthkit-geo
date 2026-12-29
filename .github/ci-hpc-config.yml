@@ -1,8 +1,0 @@
-build:
-  python: 3.10
-  python_dependencies:
-  - ecmwf/eccodes-python@develop
-  - ecmwf/earthkit-data@develop
-  parallel: 64
-  pytest_cmd: |
-    FINDLIBS_DISABLE_PACKAGE=no EARTHKIT_DATA_CACHE_POLICY=off python -m pytest -n16 || pytest --last-failed --last-failed-no-failures none
