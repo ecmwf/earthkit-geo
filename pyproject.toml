@@ -108,7 +108,7 @@ lint.select = [
 preview = true
 
 [tool.setuptools.packages.find]
-include = ["earthkit.geo"]
+include = ["earthkit.geo*"]
 where = ["src/"]
 
 [tool.setuptools_scm]
