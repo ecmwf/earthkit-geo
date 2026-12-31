@@ -12,9 +12,9 @@
 ``nearest`` validates its arguments, builds a ``Grid`` from the data with the
 shared :func:`~earthkit.geo.grids._data.get_grid_from_data` resolver and
 hands grid and targets over to the private ``_search_nearest`` step. That step
-emulates the real search with ``nearest_point_haversine`` for now (``radius``
-and ``k`` are validated but ignored), so the tests check the real indices it
-returns, and monkeypatch it to check the arguments it receives.
+emulates the real search with ``nearest_point_haversine`` for now, returning
+one nearest point per target, so the tests check the real indices it returns,
+and monkeypatch it to check the arguments it receives.
 """
 
 import ast
@@ -44,8 +44,8 @@ def calls(monkeypatch):
     """Replace ``_search_nearest`` with a recorder and return the recorded calls."""
     recorded = []
 
-    def fake(grid, target_latitudes, target_longitudes, radius, k):
-        recorded.append((grid, target_latitudes, target_longitudes, radius, k))
+    def fake(grid, target_latitudes, target_longitudes):
+        recorded.append((grid, target_latitudes, target_longitudes))
         return "searched"
 
     monkeypatch.setattr(search, "_search_nearest", fake)
@@ -54,7 +54,7 @@ def calls(monkeypatch):
 
 def check_call(call, expected_size=None):
     """Check the arguments a single ``_search_nearest`` call received."""
-    grid, latitudes, longitudes, radius, k = call
+    grid, latitudes, longitudes = call
     assert isinstance(grid, Grid)
     if expected_size is not None:
         assert grid.size() == expected_size
@@ -63,23 +63,20 @@ def check_call(call, expected_size=None):
         assert values.ndim == 1
         assert values.dtype == np.dtype("float64")
     assert latitudes.size == longitudes.size
-    return radius, k
 
 
 # --- the grid is built from the data and handed over with the targets -----------------------------------
 
 
 def test_ndarray_with_in_grid(calls):
-    result = nearest(np.zeros(N), (TARGET_LATS, TARGET_LONS), radius=1e6, k=3, in_grid=GRID_SPEC)
+    result = nearest(np.zeros(N), (TARGET_LATS, TARGET_LONS), in_grid=GRID_SPEC)
 
     assert len(calls) == 1
-    radius, k = check_call(calls[0], expected_size=N)
-    grid, latitudes, longitudes = calls[0][:3]
+    check_call(calls[0], expected_size=N)
+    grid, latitudes, longitudes = calls[0]
     assert grid.uid == Grid(GRID_SPEC).uid
     assert latitudes.tolist() == [50.0, -35.0]
     assert longitudes.tolist() == [10.0, 140.0]
-    assert radius == 1e6
-    assert k == 3
     # whatever the search step returns is what nearest returns
     assert result == "searched"
 
@@ -89,12 +86,9 @@ def test_targets_are_flattened_and_converted(calls):
 
     assert len(calls) == 1
     check_call(calls[0], expected_size=N)
-    _, latitudes, longitudes, radius, k = calls[0]
+    _, latitudes, longitudes = calls[0]
     assert latitudes.tolist() == [50.0, -35.0]
     assert longitudes.tolist() == [10.0, 140.0]
-    # defaults
-    assert radius is None
-    assert k == 1
 
 
 def test_dict_grid_spec_as_data(calls):
@@ -119,16 +113,6 @@ def test_grid_object_as_data(calls):
     check_call(calls[0], expected_size=N)
     # a Grid given as data is used as it is
     assert calls[0][0] is grid
-
-
-def test_k_none_with_radius_is_accepted(calls):
-    result = nearest(GRID_SPEC, ([50.0], [10.0]), radius=1e6, k=None)
-
-    assert len(calls) == 1
-    radius, k = check_call(calls[0])
-    assert radius == 1e6
-    assert k is None
-    assert result == "searched"
 
 
 # --- the haversine emulation returns real indices ---------------------------------------------------------
@@ -168,12 +152,6 @@ def test_target_latlons_as_keyword():
     result = nearest(GRID_SPEC, target_latlons=(TARGET_LATS, TARGET_LONS))
 
     np.testing.assert_array_equal(result, EXPECTED)
-
-
-def test_radius_and_k_are_ignored_for_now():
-    # the emulation always gives the single nearest point per target
-    np.testing.assert_array_equal(nearest(GRID_SPEC, (TARGET_LATS, TARGET_LONS), radius=1e6, k=3), EXPECTED)
-    np.testing.assert_array_equal(nearest(GRID_SPEC, (TARGET_LATS, TARGET_LONS), radius=1e6, k=None), EXPECTED)
 
 
 def test_empty_targets():
@@ -216,39 +194,12 @@ def test_target_latlons_not_a_pair(calls, target_latlons):
     assert calls == []
 
 
-def test_negative_radius(calls):
-    with pytest.raises(ValueError, match="radius must be greater than or equal to 0"):
-        nearest(GRID_SPEC, ([50.0], [10.0]), radius=-1)
-    assert calls == []
-
-
-def test_not_a_number_radius(calls):
-    with pytest.raises(ValueError, match="radius must be None or a number"):
-        nearest(GRID_SPEC, ([50.0], [10.0]), radius="10km")
-    assert calls == []
-
-
-def test_k_zero(calls):
-    with pytest.raises(ValueError, match="k must be greater than or equal to 1"):
-        nearest(GRID_SPEC, ([50.0], [10.0]), k=0)
-    assert calls == []
-
-
-def test_k_not_an_integer(calls):
-    with pytest.raises(ValueError, match="k must be an integer"):
-        nearest(GRID_SPEC, ([50.0], [10.0]), k=1.5)
-    assert calls == []
-
-
-def test_k_bool(calls):
-    with pytest.raises(ValueError, match="k must be an integer"):
-        nearest(GRID_SPEC, ([50.0], [10.0]), k=True)
-    assert calls == []
-
-
-def test_k_none_without_radius(calls):
-    with pytest.raises(ValueError, match="k cannot be None unless"):
-        nearest(GRID_SPEC, ([50.0], [10.0]), k=None)
+def test_k_and_radius_are_rejected(calls):
+    # the k and radius keyword arguments were removed from the signature
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        nearest(GRID_SPEC, ([50.0], [10.0]), k=1)
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        nearest(GRID_SPEC, ([50.0], [10.0]), radius=1e6)
     assert calls == []
 
 

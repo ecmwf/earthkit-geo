@@ -35,11 +35,10 @@ the data: it returns the values of ``data`` at the points it found, for every
     You can also set the environment variable
     ``PYTHONWARNINGS="ignore:earthkit experimental:"``.
 
-``radius`` and ``k`` are validated but ignored for now: the search is emulated
-by :func:`_search_nearest`, which finds the single nearest grid point of each
-target with :func:`~earthkit.geo.distance.nearest_point_haversine`, so the
-result is always the ``k=1`` form described in the Returns section of
-:func:`nearest`.
+The search is emulated by :func:`_search_nearest`, which finds the single
+nearest grid point of each target with
+:func:`~earthkit.geo.distance.nearest_point_haversine`, so both functions
+return exactly one nearest point per target.
 """
 
 from __future__ import annotations
@@ -56,21 +55,18 @@ if TYPE_CHECKING:
 ArrayLike: TypeAlias = Any
 
 
-def _validate_nearest_args(caller: str, target_latlons: ArrayLike, radius, k):
+def _validate_nearest_args(caller: str, target_latlons: ArrayLike):
     """Check the shared arguments of :func:`nearest` and :func:`nearest_values`.
 
     ``caller`` only names the public function in the error messages.
     ``target_latlons`` must be an ordered (latitudes, longitudes) pair: a
     tuple, list or NumPy array (not a string or bytes) with two items, which
-    are flattened to 1-D float arrays of equal length. ``radius`` is converted
-    to a float number of metres (or None), and ``k`` must be an integer greater
-    than or equal to 1, or None when a ``radius`` is given (meaning all the
-    points within that radius).
+    are flattened to 1-D float arrays of equal length.
 
     Returns
     -------
-    Tuple[np.ndarray, np.ndarray, float or None, int or None]
-        The flattened latitudes and longitudes, and the validated radius and k.
+    Tuple[np.ndarray, np.ndarray]
+        The flattened latitudes and longitudes.
     """
     # Only ordered containers can be a (latitudes, longitudes) pair: a dict or
     # a set would silently give its keys, in arbitrary order, as the targets.
@@ -93,26 +89,10 @@ def _validate_nearest_args(caller: str, target_latlons: ArrayLike, radius, k):
             f"elements, got {latitudes.size} and {longitudes.size}"
         )
 
-    if radius is not None:
-        try:
-            radius = float(radius)
-        except (TypeError, ValueError) as e:
-            raise ValueError(f"{caller}(): radius must be None or a number of metres, got {radius!r}") from e
-        if not radius >= 0:
-            raise ValueError(f"{caller}(): radius must be greater than or equal to 0 (m), got {radius!r}")
-
-    if k is None:
-        if radius is None:
-            raise ValueError(f"{caller}(): k cannot be None unless a radius is given (it means all points in radius)")
-    elif isinstance(k, bool) or not isinstance(k, (int, np.integer)):
-        raise ValueError(f"{caller}(): k must be an integer greater than or equal to 1, or None, got {k!r}")
-    elif k < 1:
-        raise ValueError(f"{caller}(): k must be greater than or equal to 1, got {k}")
-
-    return latitudes, longitudes, radius, k
+    return latitudes, longitudes
 
 
-def _search_nearest(grid: Grid, target_latitudes: np.ndarray, target_longitudes: np.ndarray, radius, k: int | None):
+def _search_nearest(grid: Grid, target_latitudes: np.ndarray, target_longitudes: np.ndarray):
     """Search ``grid`` for the points nearest to each target location.
 
     This is the one step :func:`nearest` and :func:`nearest_values` delegate
@@ -120,11 +100,10 @@ def _search_nearest(grid: Grid, target_latitudes: np.ndarray, target_longitudes:
     ``eckit.geo.Grid.search`` does not work yet, so it is not called. Instead,
     :func:`~earthkit.geo.distance.nearest_point_haversine` finds the single
     nearest point of each target among all the grid points, on the haversine
-    (spherical) Earth. ``radius`` and ``k`` are accepted but ignored, and the
-    result is always the ``k=1`` form described in the Returns section of
-    :func:`nearest`. This is the single place to refine once ``Grid.search``
-    works: it then has to turn the real search result into the index arrays
-    described there.
+    (spherical) Earth, so the result is one nearest point per target. This is
+    the single place to refine once ``Grid.search`` works: it then has to turn
+    the real search result into the index arrays described in the Returns
+    section of :func:`nearest`.
 
     Parameters
     ----------
@@ -135,11 +114,6 @@ def _search_nearest(grid: Grid, target_latitudes: np.ndarray, target_longitudes:
     target_longitudes: ndarray
         Longitudes of the targets (degrees), 1-D float array, same length as
         ``target_latitudes``.
-    radius: float or None
-        Search radius (m), or None for no limit. Accepted but ignored for now.
-    k: int or None
-        Number of nearest points to find for each target. Accepted but ignored
-        for now.
 
     Returns
     -------
@@ -163,18 +137,16 @@ def _search_nearest(grid: Grid, target_latitudes: np.ndarray, target_longitudes:
 def nearest(
     data: Any,
     target_latlons: ArrayLike,
-    radius: float | None = None,
-    k: int | None = 1,
     in_grid: dict | str | Grid | None = None,
-) -> np.ndarray | list[np.ndarray]:
+) -> np.ndarray:
     r"""Find the grid points of ``data`` nearest to the target locations.
 
     The grid ``data`` is defined on is determined with
     :func:`~earthkit.geo.grids._data.get_grid_from_data`, and that grid
-    is then searched for the ``k`` points nearest to each target. Only the grid
-    is used: the values in ``data`` are not read or changed, and no regridding
-    backend is involved. To get the values at the points found, use
-    :func:`nearest_values`.
+    is then searched for the point nearest to each target: one nearest point
+    per target is returned. Only the grid is used: the values in ``data`` are
+    not read or changed, and no regridding backend is involved. To get the
+    values at the points found, use :func:`nearest_values`.
 
     Parameters
     ----------
@@ -196,15 +168,6 @@ def nearest(
         (degrees) and whose second item the longitudes (degrees), each flattened
         to a 1-D float array. The two items must have the same number of
         elements.
-    radius: float or None, optional
-        Maximum distance from a target to its nearest points (m). None (the
-        default) means no limit. Must be greater than or equal to 0 when given.
-        Validated but ignored for now (see Notes).
-    k: int or None, optional
-        Number of nearest grid points to find for each target (default: 1).
-        Must be an integer greater than or equal to 1, or None to mean all the
-        points within ``radius``, which then must be given. Validated but
-        ignored for now (see Notes).
     in_grid: dict|str|Grid|None, optional
         The grid to search. It takes precedence over, and therefore overrides,
         any grid found in ``data``. It is required when ``data`` is a plain
@@ -213,24 +176,18 @@ def nearest(
 
     Returns
     -------
-    ndarray or list of ndarray
-        The indices of the nearest grid points, indexing the points of the grid
-        in its own point order:
-
-        - a 1-D :class:`numpy.ndarray` of integer indices of length the number
-          of targets, one index per target, when ``k`` is 1;
-        - otherwise a :class:`list` with one array per target, holding the
-          indices of its ``k`` nearest points (or of all the points found
-          within ``radius``, which may be none at all).
+    ndarray
+        A 1-D :class:`numpy.ndarray` of integer indices of length the number of
+        targets, one index per target: the index of the nearest grid point of
+        each target, indexing the points of the grid in its own point order.
 
     Notes
     -----
-    ``radius`` and ``k`` are validated but ignored for now: the search is
-    emulated by :func:`_search_nearest`, which finds the single nearest grid
-    point of each target with
-    :func:`~earthkit.geo.distance.nearest_point_haversine`, so the result is
-    always the ``k=1`` form. The emulation is the single place to refine once
-    the ``eckit.geo.Grid.search`` it is meant to use works.
+    One nearest point per target is returned: the search is emulated by
+    :func:`_search_nearest`, which finds the single nearest grid point of each
+    target with :func:`~earthkit.geo.distance.nearest_point_haversine`. The
+    emulation is the single place to refine once the ``eckit.geo.Grid.search``
+    it is meant to use works.
 
     Examples
     --------
@@ -245,43 +202,40 @@ def nearest(
         >>> nearest(np.zeros(684), ([50.0, -35.0], [10.0, 140.0]), in_grid={"grid": [10, 10]})
         array([145, 446])
 
-    A grid spec or a ``Grid`` object can be given as the ``data`` directly.
-    ``radius`` and ``k`` are accepted but ignored for now, so this gives the
-    same single nearest point per target:
+    A grid spec or a ``Grid`` object can be given as the ``data`` directly, and
+    each target gets its single nearest point:
 
     .. code-block:: python
 
         >>> from earthkit.geo.search import nearest
-        >>> nearest({"grid": [10, 10]}, ([50.0], [10.0]), radius=1e6, k=3)
+        >>> nearest({"grid": [10, 10]}, ([50.0], [10.0]))
         array([145])
 
     """
-    latitudes, longitudes, radius, k = _validate_nearest_args("nearest", target_latlons, radius, k)
+    latitudes, longitudes = _validate_nearest_args("nearest", target_latlons)
 
     from earthkit.geo.grids._data import get_grid_from_data
 
     grid = get_grid_from_data(data, in_grid=in_grid)
 
-    return _search_nearest(grid, latitudes, longitudes, radius, k)
+    return _search_nearest(grid, latitudes, longitudes)
 
 
 @experimental
 def nearest_values(
     data: Any,
     target_latlons: ArrayLike,
-    radius: float | None = None,
-    k: int | None = 1,
     in_grid: dict | str | Grid | None = None,
     in_dims: str | list[str] | tuple[str, ...] | None = None,
 ) -> Any:
     r"""Return the values of ``data`` at the grid points nearest to the targets.
 
-    Each (grid, values) part of ``data`` is searched for the ``k`` points
-    nearest to each target (the same search :func:`nearest` performs, see its
-    Notes for the current haversine emulation), and the values of that part at
-    the points found are returned. Parts sharing a grid share the search: it is
-    done once per grid. No regridding backend is involved, and ``data`` itself
-    is not changed.
+    Each (grid, values) part of ``data`` is searched for the point nearest to
+    each target (the same search :func:`nearest` performs, one nearest point
+    per target; see its Notes for the current haversine emulation), and the
+    values of that part at the points found are returned. Parts sharing a grid
+    share the search: it is done once per grid. No regridding backend is
+    involved, and ``data`` itself is not changed.
 
     Parameters
     ----------
@@ -311,15 +265,6 @@ def nearest_values(
         (degrees) and whose second item the longitudes (degrees), each flattened
         to a 1-D float array. The two items must have the same number of
         elements.
-    radius: float or None, optional
-        Maximum distance from a target to its nearest points (m). None (the
-        default) means no limit. Must be greater than or equal to 0 when given.
-        Validated but ignored for now (see Notes).
-    k: int or None, optional
-        Number of nearest grid points to find for each target (default: 1).
-        Must be an integer greater than or equal to 1, or None to mean all the
-        points within ``radius``, which then must be given. Validated but
-        ignored for now (see Notes).
     in_grid: dict|str|Grid|None, optional
         The grid to look the data up on. It takes precedence over, and
         therefore overrides, the grids found in ``data``, and is then used for
@@ -337,11 +282,11 @@ def nearest_values(
     Returns
     -------
     Any
-        The values of ``data`` at the nearest grid points, in a container
-        mirroring the structure of ``data``:
+        The values of ``data`` at the nearest grid points, one nearest point
+        per target, in a container mirroring the structure of ``data``:
 
         - an ndarray, a Field, a GRIB message and a DataArray each give the
-          single result for their one (grid, values) part: with ``k`` 1 a
+          single result for their one (grid, values) part: a
           :class:`numpy.ndarray` shaped like the part, with its grid axis
           replaced by one entry per target;
         - a FieldList gives a :class:`list` with one such result per field, in
@@ -351,30 +296,23 @@ def nearest_values(
           covering the geographical variables selected by the loader
           (auxiliary, non-geographical variables are skipped).
 
-        With ``k`` greater than 1, or a ``radius`` and ``k=None``, each result
-        is instead a :class:`list` with one array per target, holding the
-        values at its ``k`` nearest points (or at all the points found within
-        ``radius``, which may be none at all); the per-target arrays may have
-        different lengths (they are not stacked).
-
     Raises
     ------
     ValueError
-        If the targets, ``radius`` or ``k`` are invalid (see the parameters),
-        if ``data`` is a grid spec or a ``Grid`` and so has no values, if
-        ``data`` is a NumPy array and ``in_grid`` is missing or does not match
-        the size of its last axis, if ``data`` is of an unsupported type, or if
-        ``in_dims`` is given and ``data`` is not xarray data.
+        If the targets are invalid (see the parameters), if ``data`` is a grid
+        spec or a ``Grid`` and so has no values, if ``data`` is a NumPy array
+        and ``in_grid`` is missing or does not match the size of its last axis,
+        if ``data`` is of an unsupported type, or if ``in_dims`` is given and
+        ``data`` is not xarray data.
 
     Notes
     -----
-    ``radius`` and ``k`` are validated but ignored for now: the search is
-    emulated by :func:`_search_nearest`, which finds the single nearest grid
-    point of each target with
-    :func:`~earthkit.geo.distance.nearest_point_haversine`, so every result is
-    always the ``k=1`` form. The indices are memoised per grid (``grid.uid``)
-    within one call, so parts sharing a grid are searched only once. Empty
-    targets are valid and give empty results.
+    One nearest point per target is returned: the search is emulated by
+    :func:`_search_nearest`, which finds the single nearest grid point of each
+    target with :func:`~earthkit.geo.distance.nearest_point_haversine`. The
+    indices are memoised per grid (``grid.uid``) within one call, so parts
+    sharing a grid are searched only once. Empty targets are valid and give
+    empty results.
 
     Examples
     --------
@@ -414,7 +352,7 @@ def nearest_values(
         {'t': array([145.])}  # doctest: +SKIP
 
     """
-    latitudes, longitudes, radius, k = _validate_nearest_args("nearest_values", target_latlons, radius, k)
+    latitudes, longitudes = _validate_nearest_args("nearest_values", target_latlons)
 
     from earthkit.geo.grids._data import map_values_from_data
 
@@ -424,14 +362,8 @@ def nearest_values(
         try:
             indices = indices_per_grid[grid.uid]
         except KeyError:
-            indices = _search_nearest(grid, latitudes, longitudes, radius, k)
+            indices = _search_nearest(grid, latitudes, longitudes)
             indices_per_grid[grid.uid] = indices
-
-        if isinstance(indices, (list, tuple)):
-            # The list form of the contract: one index array per target, which
-            # may have different lengths (ragged), so the gathered values stay
-            # in a list and are not stacked.
-            return [values[..., i] for i in indices]
 
         return values[..., indices]
 

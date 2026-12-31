@@ -10,16 +10,14 @@
 """Tests for the public :func:`earthkit.geo.search.nearest_values` entry point.
 
 ``nearest_values`` searches the grid of each (grid, values) part of the data for
-the points nearest to the targets and returns the values of that part at those
+the point nearest to each target and returns the values of that part at those
 points, in a container mirroring the structure of the data. The search is the
 haversine emulation of ``_search_nearest`` for now, so the expected values are
 checked against the known nearest indices of the 10-degree grid. FieldList and
 xarray data are covered by their own integration tests; multi-part behaviour is
-exercised here through a dummy data handler, the ragged (list) result form
-through a monkeypatched ``_search_nearest`` returning one index array per
-target, and the ``in_dims`` plumbing through a recording stand-in for the xarray
-handler's ``map_values`` (the non-xarray ``ValueError`` through the real
-handlers).
+exercised here through a dummy data handler, and the ``in_dims`` plumbing
+through a recording stand-in for the xarray handler's ``map_values`` (the
+non-xarray ``ValueError`` through the real handlers).
 """
 
 import numpy as np
@@ -76,8 +74,8 @@ def searches(monkeypatch):
     """Replace ``_search_nearest`` with a recorder and return the recorded calls."""
     recorded = []
 
-    def fake(grid, target_latitudes, target_longitudes, radius, k):
-        recorded.append((grid, target_latitudes, target_longitudes, radius, k))
+    def fake(grid, target_latitudes, target_longitudes):
+        recorded.append((grid, target_latitudes, target_longitudes))
         return EXPECTED_INDICES
 
     monkeypatch.setattr(search, "_search_nearest", fake)
@@ -144,36 +142,19 @@ def test_empty_targets_with_leading_dim():
     assert result.shape == (3, 0)
 
 
-def test_radius_and_k_are_ignored_for_now():
-    # the emulation always gives the single nearest point per target
-    data = np.arange(N, dtype=float)
-    np.testing.assert_array_equal(
-        nearest_values(data, (TARGET_LATS, TARGET_LONS), radius=1e6, k=3, in_grid=GRID_SPEC),
-        [145.0, 446.0],
-    )
-    np.testing.assert_array_equal(
-        nearest_values(data, (TARGET_LATS, TARGET_LONS), radius=1e6, k=None, in_grid=GRID_SPEC),
-        [145.0, 446.0],
-    )
-
-
 # --- the arguments reach the search step --------------------------------------------------------------------
 
 
 def test_arguments_reach_the_search_step(searches):
-    result = nearest_values(
-        np.arange(N, dtype=float), ([[50, -35]], TARGET_LONS), radius=1e6, k=None, in_grid=JSON_SPEC
-    )
+    result = nearest_values(np.arange(N, dtype=float), ([[50, -35]], TARGET_LONS), in_grid=JSON_SPEC)
 
     assert len(searches) == 1
-    grid, latitudes, longitudes, radius, k = searches[0]
+    grid, latitudes, longitudes = searches[0]
     assert isinstance(grid, Grid)
     assert grid.size() == N
     assert latitudes.ndim == 1 and latitudes.dtype == np.dtype("float64")
     assert latitudes.tolist() == [50.0, -35.0]
     assert longitudes.tolist() == [10.0, 140.0]
-    assert radius == 1e6
-    assert k is None
     np.testing.assert_array_equal(result, [145.0, 446.0])
 
 
@@ -217,72 +198,6 @@ def test_indices_memoised_per_grid(dummy_handler, searches):
     np.testing.assert_array_equal(result[0], [145.0, 446.0])
     np.testing.assert_array_equal(result[1], EXPECTED_INDICES + N)
     np.testing.assert_array_equal(result[2], np.zeros(2))
-
-
-# --- the ragged list form of the contract ----------------------------------------------------------------------
-
-
-PER_TARGET = [np.array([3, 0], dtype=np.intp), np.array([N - 1], dtype=np.intp)]
-
-
-@pytest.fixture
-def list_form_search(monkeypatch):
-    """``_search_nearest`` returning one (ragged) index array per target."""
-    monkeypatch.setattr(search, "_search_nearest", lambda grid, lats, lons, radius, k: PER_TARGET)
-
-
-def test_list_form_of_indices(list_form_search):
-    data = np.arange(N, dtype=float)
-    result = nearest_values(data, (TARGET_LATS, TARGET_LONS), in_grid=GRID_SPEC)
-
-    assert isinstance(result, list) and len(result) == 2
-    np.testing.assert_array_equal(result[0], data[[3, 0]])
-    np.testing.assert_array_equal(result[1], data[[N - 1]])
-
-
-def test_list_form_with_leading_dim(list_form_search):
-    data = np.arange(2 * N, dtype=float).reshape(2, N)
-    result = nearest_values(data, (TARGET_LATS, TARGET_LONS), in_grid=GRID_SPEC)
-
-    # ragged lengths, so the per-target arrays are kept in a list and not stacked
-    assert [r.shape for r in result] == [(2, 2), (2, 1)]
-    np.testing.assert_array_equal(result[0], data[:, [3, 0]])
-    np.testing.assert_array_equal(result[1], data[:, [N - 1]])
-
-
-def test_list_form_with_empty_index_array(monkeypatch):
-    # one target has no points at all (e.g. a radius search that found none): the
-    # ragged form keeps it as an empty array, of shape (..., 0)
-    per_target = [np.array([3, 5], dtype=np.intp), np.array([], dtype=np.intp)]
-    monkeypatch.setattr(search, "_search_nearest", lambda grid, lats, lons, radius, k: per_target)
-
-    data = np.arange(N, dtype=float)
-    result = nearest_values(data, (TARGET_LATS, TARGET_LONS), in_grid=GRID_SPEC)
-
-    assert isinstance(result, list) and len(result) == 2
-    np.testing.assert_array_equal(result[0], data[[3, 5]])
-    assert isinstance(result[1], np.ndarray)
-    assert result[1].shape == (0,)
-
-    # with a leading dimension the empty target gives a (n_leading, 0) array
-    data = np.arange(2 * N, dtype=float).reshape(2, N)
-    result = nearest_values(data, (TARGET_LATS, TARGET_LONS), in_grid=GRID_SPEC)
-
-    assert [r.shape for r in result] == [(2, 2), (2, 0)]
-    np.testing.assert_array_equal(result[0], data[:, [3, 5]])
-    np.testing.assert_array_equal(result[1], np.empty((2, 0)))
-
-
-def test_list_form_memoised(dummy_handler, list_form_search):
-    grid = Grid(GRID_SPEC)
-    data = DummyMultiPart([(grid, np.arange(N, dtype=float)), (Grid(GRID_SPEC), np.arange(N, 2 * N, dtype=float))])
-
-    result = nearest_values(data, (TARGET_LATS, TARGET_LONS))
-
-    # one list result per part, each with one array per target
-    assert len(result) == 2
-    assert all(isinstance(part, list) and len(part) == 2 for part in result)
-    np.testing.assert_array_equal(result[1][0], np.array([3.0, 0.0]) + N)
 
 
 # --- grid-only data has no values --------------------------------------------------------------------------------
@@ -330,39 +245,12 @@ def test_target_latlons_not_a_pair(searches, target_latlons):
     assert searches == []
 
 
-def test_negative_radius(searches):
-    with pytest.raises(ValueError, match="radius must be greater than or equal to 0"):
-        nearest_values(np.zeros(N), ([50.0], [10.0]), radius=-1, in_grid=GRID_SPEC)
-    assert searches == []
-
-
-def test_not_a_number_radius(searches):
-    with pytest.raises(ValueError, match="radius must be None or a number"):
-        nearest_values(np.zeros(N), ([50.0], [10.0]), radius="10km", in_grid=GRID_SPEC)
-    assert searches == []
-
-
-def test_k_zero(searches):
-    with pytest.raises(ValueError, match="k must be greater than or equal to 1"):
-        nearest_values(np.zeros(N), ([50.0], [10.0]), k=0, in_grid=GRID_SPEC)
-    assert searches == []
-
-
-def test_k_not_an_integer(searches):
-    with pytest.raises(ValueError, match="k must be an integer"):
-        nearest_values(np.zeros(N), ([50.0], [10.0]), k=1.5, in_grid=GRID_SPEC)
-    assert searches == []
-
-
-def test_k_bool(searches):
-    with pytest.raises(ValueError, match="k must be an integer"):
-        nearest_values(np.zeros(N), ([50.0], [10.0]), k=True, in_grid=GRID_SPEC)
-    assert searches == []
-
-
-def test_k_none_without_radius(searches):
-    with pytest.raises(ValueError, match="k cannot be None unless"):
-        nearest_values(np.zeros(N), ([50.0], [10.0]), k=None, in_grid=GRID_SPEC)
+def test_k_and_radius_are_rejected(searches):
+    # the k and radius keyword arguments were removed from the signature
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        nearest_values(np.zeros(N), ([50.0], [10.0]), k=1, in_grid=GRID_SPEC)
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        nearest_values(np.zeros(N), ([50.0], [10.0]), radius=1e6, in_grid=GRID_SPEC)
     assert searches == []
 
 
