@@ -507,7 +507,7 @@ def test_regrid_xarray_laea_dataset_to_ll():
     detected on a ``regular_xy`` grid in the plane of the PROJ projection of that mapping.
     MIR cannot read that gridspec as an input grid, so the xarray regrid handler hands the
     backend the same points as an unstructured lat/lon grid (via
-    :func:`~earthkit.geo.grids._regrid.data.utils.scatter_projected_grid`). This checks
+    :func:`~earthkit.geo.grids._data.utils.scatter_projected_grid`). This checks
     that the scattered points are the grid of the data: every finite output point carries
     the value of its nearest input point, with the input points read from the file's own 2D
     coordinates, like the CORDEX test below. The output grid covers the area of the sample
@@ -562,7 +562,7 @@ def test_regrid_xarray_polar_stereo_north_to_ll():
     PROJ projection. Like the efas Dataset above, MIR cannot read that gridspec as an input
     grid, so the xarray regrid handler hands the backend the same points as an
     unstructured lat/lon grid (via
-    :func:`~earthkit.geo.grids._regrid.data.utils.scatter_projected_grid`). A
+    :func:`~earthkit.geo.grids._data.utils.scatter_projected_grid`). A
     ``xr.DataArray`` only keeps the grid when the mapping variable travels with it as a
     scalar coordinate: without it nothing interprets the projected axes any more and the
     detection raises ``NotImplementedError``, as it does for the x/y files with no grid
@@ -653,7 +653,7 @@ def test_regrid_xarray_swiss_lv95_dataset_to_ll(interpolation, regrid_kwargs):
     test_xarray_grid_swiss_lv95 in tests/xarray_grid/test_xarray_grid.py). Like the
     LAEA and polar stereographic Datasets above, this spec is scattered into the
     unstructured lat/lon points of its grid for the backend:
-    :func:`~earthkit.geo.grids._regrid.data.utils.scatter_projected_grid` scatters a
+    :func:`~earthkit.geo.grids._data.utils.scatter_projected_grid` scatters a
     ``regular_xy`` grid whose projection names a PROJ definition, which is what a CRS
     target is, and MIR reads no ``regular_xy`` grid spec at all. The mapping is a data
     variable of the file, so only the whole Dataset keeps it: a bare ``ds["PS"]``
@@ -1208,8 +1208,8 @@ def _recording_backend(out_spec):
     """
     import numpy as np
 
+    from earthkit.geo.grids._data.utils import create_grid_object
     from earthkit.geo.grids._regrid.backends import Backend
-    from earthkit.geo.grids._regrid.data.utils import create_grid_object
 
     class _StubBackend(Backend):
         name = "recording-stub"

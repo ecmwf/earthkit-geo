@@ -9,7 +9,7 @@
 
 import logging
 
-from ...utils.spec_form import eckit_spec_form
+from ..utils.spec_form import eckit_spec_form
 
 LOG = logging.getLogger(__name__)
 

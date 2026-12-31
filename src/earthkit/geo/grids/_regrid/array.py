@@ -12,7 +12,7 @@
 """Array-oriented entry point for the regrid point-to-point interpolation.
 
 Exposes :func:`regrid`, which dispatches a raw NumPy array to the
-``numpy`` :mod:`~earthkit.geo.grids._regrid.data` handler for
+``numpy`` :mod:`~earthkit.geo.grids._data` handler for
 point-to-point interpolation onto a target grid.
 """
 
@@ -90,7 +90,7 @@ def regrid(
     - :ref:`/how-tos/precomputed/precomp_numpy_array.ipynb`
 
     """
-    from earthkit.geo.grids._regrid.data.numpy import handler
+    from earthkit.geo.grids._data.numpy import handler
 
     h = handler()
     kwargs = kwargs.copy()

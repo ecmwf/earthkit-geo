@@ -142,7 +142,7 @@ def regrid(
     - :ref:`/how-tos/precomputed/precomp_octahedral_fieldlist.ipynb`
 
     """
-    from earthkit.geo.grids._regrid.data import get_data_handler
+    from earthkit.geo.grids._data import get_data_handler
 
     grid = kwargs.pop("grid", None)
     if grid is not None:

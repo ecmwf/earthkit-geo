@@ -11,7 +11,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from earthkit.geo.grids._regrid.data.utils import create_grid_object
+from earthkit.geo.grids._data.utils import create_grid_object
 
 LOG = logging.getLogger(__name__)
 

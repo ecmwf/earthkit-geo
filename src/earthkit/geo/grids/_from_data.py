@@ -22,10 +22,10 @@ projection -- readable as a dict, and reports it as the clear error of
 
 The machinery here reuses the detection of
 :mod:`earthkit.geo.grids.xarray.loader` per data variable, and the metadata
-paths of :mod:`earthkit.geo.grids._regrid.data.fieldlist`; neither module is
+paths of :mod:`earthkit.geo.grids._data.fieldlist`; neither module is
 changed by it. A GRIB message is wrapped into an earthkit-data field and read
 as one, exactly as the field fallback of
-:meth:`earthkit.geo.grids._regrid.data.grib.GribMessageDataHandler.regrid`
+:meth:`earthkit.geo.grids._data.grib.GribMessageDataHandler.regrid`
 does, which is also what gives it the increment check of a field.
 ``earthkit.data`` is never imported at module level: it is an optional
 dependency, and an object of its classes can only have been built when the
@@ -352,7 +352,7 @@ def _build_grid(spec: Dict[str, Any]) -> Grid:
     ValueError
         If ``eckit.geo.Grid`` cannot be built from the spec.
     """
-    from ._regrid.data.utils import normalise_grid_spec
+    from ._data.utils import normalise_grid_spec
     from .utils.spec_form import eckit_grid_from_spec
 
     try:
@@ -529,7 +529,7 @@ def _is_grib_message(data: Any) -> bool:
     """Whether ``data`` is a raw GRIB message: ``bytes`` or an ``io.BytesIO``.
 
     The same two buffers
-    :class:`earthkit.geo.grids._regrid.data.grib.GribMessageDataHandler`
+    :class:`earthkit.geo.grids._data.grib.GribMessageDataHandler`
     matches on, so that what regrid reads as a message is a message here too:
     any other holder of the same bytes -- a ``bytearray``, a ``memoryview``, a
     plain ``str`` of them -- is not one, and neither is anything else which is
@@ -544,7 +544,7 @@ def _grib_message_field(message: Any) -> Any:
     """The earthkit-data field a raw GRIB message is read as.
 
     The wrapping which
-    :meth:`earthkit.geo.grids._regrid.data.grib.GribMessageDataHandler.regrid`
+    :meth:`earthkit.geo.grids._data.grib.GribMessageDataHandler.regrid`
     does for such an input when its backend has no ``regrid_grib``: nothing is
     made of the buffer here but the handle ecCodes reads a field out of, and a
     buffer of more than one message is the first of them.

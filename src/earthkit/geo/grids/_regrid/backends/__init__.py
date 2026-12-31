@@ -28,7 +28,7 @@ from importlib import import_module
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Hashable, Tuple, Type, Union
 
-from earthkit.geo.grids._regrid.data.utils import normalise_grid_spec as normalise_grid_spec
+from earthkit.geo.grids._data.utils import normalise_grid_spec as normalise_grid_spec
 
 if TYPE_CHECKING:
     from eckit.geo import Grid as EckitGeoGrid

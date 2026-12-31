@@ -114,7 +114,7 @@ def test_regrid_matrix_xarray_projected_input_no_weights(tmp_path):
 
     The xarray regrid handler converts a ``regular_xy`` input grid with a PROJ source
     projection into the unstructured lat/lon grid of its points before calling the
-    backend (see :func:`~earthkit.geo.grids._regrid.data.utils.scatter_projected_grid`).
+    backend (see :func:`~earthkit.geo.grids._data.utils.scatter_projected_grid`).
     The precomputed backend then looks that grid up in the (empty, synthetic) matrix
     inventory and raises for the missing weights: the failure is about the inventory,
     not about parsing the ``+proj=...`` grid. The recorded input grid shows the

@@ -52,7 +52,7 @@ from regrid_common import (
 )
 
 from earthkit.geo import regrid
-from earthkit.geo.grids._regrid.data.utils import create_grid_object
+from earthkit.geo.grids._data.utils import create_grid_object
 from earthkit.geo.grids.xarray import promote_grid_mappings
 from earthkit.geo.grids.xarray import variables as get_variables
 
@@ -703,7 +703,7 @@ class TestInputMappingIsGone:
 
     def test_the_cleanup_of_a_variable_named_as_a_mapping(self):
         """Only a coordinate goes when a reference names it: a data variable never does."""
-        from earthkit.geo.grids._regrid.data.xarray.handler import XarrayDataHandler
+        from earthkit.geo.grids._data.xarray.handler import XarrayDataHandler
 
         ds = _ll_input("coordinate")
         assert MAPPING in ds.coords  # the mapping the fields refer to, as a coordinate

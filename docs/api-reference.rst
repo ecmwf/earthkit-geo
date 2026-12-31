@@ -67,22 +67,25 @@ and classes in `earthkit-geo`.
 - :doc:`autoapi/earthkit/geo/grids/xarray/index`
 - :doc:`autoapi/earthkit/geo/polyline/index`
 - :doc:`autoapi/earthkit/geo/rotate/index`
+- :doc:`autoapi/earthkit/geo/search/index`
 
 .. The toctree below puts the generated API pages into the navigation. It starts at
    the ``earthkit.geo`` package index, which lists the modules linked above. The
    ``_regrid`` and ``_grid_box_areas`` subpackages are implicit namespace packages, so
    autoapi generates no index page for them and their packages are listed here instead.
+   Unlike them, ``_data`` is a regular package (it has an ``__init__.py``), so its own
+   index page is listed.
 
 .. toctree::
    :hidden:
    :maxdepth: 1
 
    autoapi/earthkit/geo/index
+   autoapi/earthkit/geo/grids/_data/index
    autoapi/earthkit/geo/grids/_grid_box_areas/array/index
    autoapi/earthkit/geo/grids/_grid_box_areas/fieldlist/index
    autoapi/earthkit/geo/grids/_grid_box_areas/grid_box_areas/index
    autoapi/earthkit/geo/grids/_grid_box_areas/xarray/index
    autoapi/earthkit/geo/grids/_regrid/array/index
    autoapi/earthkit/geo/grids/_regrid/backends/index
-   autoapi/earthkit/geo/grids/_regrid/data/index
    autoapi/earthkit/geo/grids/_regrid/regrid/index

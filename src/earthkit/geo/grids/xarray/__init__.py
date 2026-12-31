@@ -17,7 +17,7 @@ builds the grid a variable lives on (see :mod:`~.grid` and the grid specs in
 with their grids (see :func:`~.loader.variables`).
 
 It is used by the regrid xarray data handler (see
-:mod:`earthkit.geo.grids._regrid.data.xarray.handler`) and is meant to be
+:mod:`earthkit.geo.grids._data.xarray.handler`) and is meant to be
 imported by other earthkit packages. Unlike the rest of ``earthkit.geo``,
 importing it does import ``xarray``; it never imports ``earthkit.data``.
 """

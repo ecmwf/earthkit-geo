@@ -16,7 +16,11 @@ an ``xarray.Dataset`` or ``xarray.DataArray``. It uses
 variables and their input grid, builds the output geography via
 :class:`XarrayGeographyBuilder`, and regrids each variable
 with ``xarray.apply_ufunc`` (dask-aware) delegating the actual point-to-point
-interpolation to ``..numpy.NumpyDataHandler``.
+interpolation to ``..numpy.NumpyDataHandler``. It also implements the grid
+discovery (:meth:`XarrayDataHandler.get_grid`) and the value access
+(:meth:`XarrayDataHandler.map_values`) used by :mod:`earthkit.geo.search`.
+The value access runs on the variables and grids the loader finds; the grid
+discovery delegates to :func:`earthkit.geo.grids._from_data.grid_object`.
 """
 
 import functools
@@ -28,6 +32,235 @@ from ..handler import DataHandler
 from ..utils import create_grid_object, scatter_projected_grid
 
 LOG = logging.getLogger(__name__)
+
+# The variable name given to an unnamed DataArray when converting it to a
+# Dataset for grid discovery (xr.DataArray.to_dataset() needs a name). It is
+# chosen so it is unlikely to clash with a name in the data itself.
+TMP_DATAARRAY_NAME = "_earthkit_geo_data"
+
+
+def _check_in_dims(in_dims):
+    """Normalise and validate the geographical dimension names given as ``in_dims``.
+
+    Parameters
+    ----------
+    in_dims : Any
+        The dimension names as given by the user: a single name, a list or
+        tuple of names, or None for the dimensions detected from the data.
+
+    Returns
+    -------
+    Optional[List[str]]
+        None when ``in_dims`` is None, otherwise its names as a list, in the
+        order they are given in.
+
+    Raises
+    ------
+    ValueError
+        If ``in_dims`` names no dimension, or one of its entries is not a
+        non-empty string, or a name is given more than once.
+    """
+    if in_dims is None:
+        return None
+
+    dims = list(ensure_list(in_dims))
+
+    if not dims:
+        raise ValueError("'in_dims' must name at least one dimension")
+
+    for d in dims:
+        if not isinstance(d, str):
+            raise ValueError(f"'in_dims' must be one or several dimension names: {d!r} is of type {type(d).__name__}")
+        if not d:
+            raise ValueError("'in_dims' must be one or several dimension names: one of them is an empty string")
+
+    duplicates = sorted({d for d in dims if dims.count(d) > 1})
+    if duplicates:
+        raise ValueError(f"'in_dims' names the same dimension more than once: {duplicates}")
+
+    return dims
+
+
+def _referenced_names(ds, names) -> list:
+    """The variables of a dataset which a group of its variables refer to by name.
+
+    The four CF referring attributes (``coordinates``, ``bounds``,
+    ``climatology`` and ``grid_mapping``, see
+    :data:`earthkit.geo.grids.xarray.guesser.CF_REFERENCES`) name,
+    whitespace-separated, the variables which describe the referring one, the
+    grid mapping in its plain or in its expanded form (see
+    :func:`earthkit.geo.grids.xarray.guesser.parse_grid_mapping`). A reduced
+    Gaussian grid mapping names the table counting the points of its latitudes
+    among its own attributes (see
+    :meth:`earthkit.geo.grids.xarray.guesser.CoordinateGuesser._points_per_latitude`).
+    The loader resolves every such reference against the dataset it is given:
+    a variable cut out of it keeps the names but loses what they describe, so
+    the referring names have to travel with it. Only names the dataset holds
+    are returned, in reference order, without duplicates and never one of
+    ``names`` itself.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        The dataset to read the references in.
+    names : List
+        The names of the variables whose references to read.
+
+    Returns
+    -------
+    List
+        The other variables of ``ds`` which those variables name.
+    """
+    from earthkit.geo.grids.xarray.guesser import (
+        _POINTS_PER_LATITUDE,
+        CF_REFERENCES,
+        cf_reference,
+        parse_grid_mapping,
+    )
+
+    given = set(names)
+    found = []
+    for name in names:
+        holder = ds[name]
+        for attr in CF_REFERENCES:
+            value = cf_reference(holder, attr)
+            if not value:
+                continue
+            if attr == "grid_mapping":
+                referred = [mapping for mapping, _coords in parse_grid_mapping(value)]
+            else:
+                referred = value.split()
+            for what in referred:
+                if what in ds.variables and what not in given and what not in found:
+                    found.append(what)
+        # a grid mapping names the table of points per latitude among its own attributes
+        for attr, _accumulated in _POINTS_PER_LATITUDE:
+            what = holder.attrs.get(attr)
+            if isinstance(what, str) and what in ds.variables and what not in given and what not in found:
+                found.append(what)
+
+    return found
+
+
+def _map_values_variables(ds, in_grid, in_dims):
+    """The geographical variables of :meth:`XarrayDataHandler.map_values`, and their grids.
+
+    Without ``in_dims`` this is the detection of
+    :func:`earthkit.geo.grids.xarray.loader.variables`, with ``in_grid`` as
+    the grid of every variable it finds. With ``in_dims``, the override mode
+    this branch's old loader called ``user_geo_dims``, rebuilt on top of that
+    detection: every non-auxiliary data variable defined on all the given
+    dimensions is kept, with its ``geo_dims`` set to them in the order given,
+    even a variable whose coordinates cannot be guessed or turned into a grid
+    (its grid is then simply None, and the caller decides what to make of
+    that). The grid of a selected variable is detected when no grid is given;
+    as in the old loader, and as decision A8 of the loader does for an
+    explicitly given grid, nothing is detected when one is (by ``in_grid`` or
+    by an earthkit-data accessor): the values then number that grid exactly as
+    they stand, so coordinates the guesser raises on cannot defeat them. The
+    detection which then remains is asked of the whole dataset first, where a
+    CF grid mapping and the tables it names still sit next to the field which
+    refers to them, and only the variables it does not return, or all of them
+    when one bad variable defeats it, are retried variable by variable on the
+    dataset reduced to the variable and the variables its CF references name.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        The dataset to take the variables from.
+    in_grid : Any
+        The user's ``in_grid``, or None when no grid was given.
+    in_dims : Optional[List[str]]
+        The user's ``in_dims`` as validated and normalised by
+        :func:`_check_in_dims`: None, or the dimension names in the order the
+        points of their grid are laid out in.
+
+    Returns
+    -------
+    List[Variable]
+        The geographical variables, in dataset order, each carrying its
+        ``ek_grid`` (possibly None when it could not be detected), its
+        ``geo_dims`` and, for a detected grid, the ``point_order`` and
+        ``repeated_lon_dim`` that lay its values on that grid (see
+        :class:`earthkit.geo.grids.xarray.loader.Variable`).
+    """
+    from earthkit.geo.grids.xarray.loader import (
+        Variable,
+        auxiliary_names,
+        grid_from_earthkit,
+    )
+    from earthkit.geo.grids.xarray.loader import variables as get_variables
+    from earthkit.geo.grids.xarray.patch import patch_dataset
+
+    if in_dims is None:
+        return get_variables(ds, user_ek_grid=in_grid)
+
+    ds = patch_dataset(ds, {"latlon": None})
+
+    # the grid given rather than detected: by the caller, or by an earthkit-data
+    # accessor; it takes the data exactly as it stands, so nothing is guessed
+    grid = create_grid_object(in_grid)
+    if grid is None:
+        grid = grid_from_earthkit(ds)
+
+    # the variables defined on all the given dimensions, and not auxiliary
+    # data of some other variable (as the loader itself skips them, whichever
+    # dimensions happen to index them)
+    skip = auxiliary_names(ds)
+    wanted = [name for name in ds.data_vars if name not in skip and set(in_dims) <= set(ds[name].dims)]
+
+    # with no grid given, the grid of every selected variable is detected: the
+    # whole dataset goes to the loader first, because a CF grid mapping and the
+    # tables it names are variables of the dataset which describes them, not of
+    # the field they locate. What that pass does not return is then tried
+    # variable by variable, tolerantly and on the dataset reduced to the
+    # variable and what its references name (see _referenced_names): the user
+    # has said which dimensions hold the grid, so coordinates the guesser
+    # cannot make sense of must not defeat them; the grid of such a variable is
+    # simply left unknown
+    detected = {}
+    if grid is None:
+        wanted_set = set(wanted)
+        try:
+            for v in get_variables(ds):
+                if v.name in wanted_set and v.ek_grid is not None:
+                    detected[v.name] = v
+        except Exception as e:
+            LOG.debug("Could not detect the grids of the dataset (%s), trying it variable by variable", e)
+
+        for name in wanted:
+            if name in detected:
+                continue
+            # two reference hops: the variables the selected one names (its CF
+            # grid mapping among them) and the variables those name in their
+            # turn (the table of points per latitude of a reduced Gaussian one)
+            names = [name, *_referenced_names(ds, [name])]
+            names += [n for n in _referenced_names(ds, names) if n not in names]
+            try:
+                for v in get_variables(ds[names]):
+                    if v.name == name and v.ek_grid is not None:
+                        detected[name] = v
+            except Exception as e:
+                LOG.debug("Could not detect the grid of %s (%s), leaving it unknown", name, e)
+
+    result = []
+    for name in wanted:
+        v = Variable(ds[name])
+        if grid is not None:
+            v.ek_grid = grid
+        else:
+            d = detected.get(name)
+            if d is not None:
+                v.ek_grid = d.ek_grid
+                v.xr_grid = d.xr_grid
+                v.point_order = d.point_order
+                v.repeated_lon_dim = d.repeated_lon_dim
+        # the dimensions are the user's, in the order given: they override the
+        # order the grid, if one was detected, was built from
+        v.geo_dims = list(in_dims)
+        result.append(v)
+
+    return result
 
 
 def _cf_indexed_message(names) -> str:
@@ -586,6 +819,217 @@ class XarrayDataHandler(DataHandler):
         ds_out = self.update_attributes(ds_out, out_grid)
 
         return ds_out
+
+    def get_grid(self, data, in_grid=None, **kwargs):
+        """Return the grid an xarray Dataset or DataArray is defined on.
+
+        When ``in_grid`` is given it takes precedence over the data, exactly
+        as in :meth:`regrid`: it is returned as a ``Grid`` object (see
+        :func:`~earthkit.geo.grids._data.utils.create_grid_object`)
+        without inspecting ``data``. Otherwise the grid is determined with
+        :func:`earthkit.geo.grids._from_data.grid_object`: it inspects every
+        geographic data variable (a DataArray is taken as its single
+        variable), requires all of them to describe one grid and builds that
+        grid with eckit. Unlike ``regrid``, a projected grid is kept as it
+        is: it is not scattered to its lat/lon points.
+
+        Parameters
+        ----------
+        data : xr.Dataset or xr.DataArray
+            The data to find the grid for.
+        in_grid : Any, optional
+            The input grid or grid spec. When given, it is returned as a
+            ``Grid`` without inspecting ``data``.
+        **kwargs : dict
+            Unused, accepted for the uniform handler interface.
+
+        Returns
+        -------
+        eckit.geo.Grid
+            The grid ``data`` is defined on.
+
+        Raises
+        ------
+        ValueError
+            When the grid is taken from the data, i.e. ``in_grid`` is not
+            given: if no data variable of it describes a grid; if its
+            variables are not on a single grid; if the points an unstructured
+            variable falls back to hold a non-finite latitude or longitude
+            (e.g. the off-disk pixels of a projection); or if eckit cannot
+            build a grid from the spec they agree on.
+        """
+        # An explicitly given grid takes precedence over the data and needs no
+        # inspection of it (a grid is read off the data only when none is given).
+        if in_grid is not None:
+            return create_grid_object(in_grid)
+
+        # Lazy import: this keeps the grids package free of a module-level
+        # cycle through _from_data's own lazy imports.
+        from earthkit.geo.grids._from_data import grid_object
+
+        return grid_object(data)
+
+    def map_values(self, data, func, in_grid=None, in_dims=None, **kwargs):
+        """Call ``func`` with the grid and the values of each variable of xarray data.
+
+        The geographical variables are discovered with
+        :func:`earthkit.geo.grids.xarray.loader.variables` through
+        :func:`_map_values_variables` (a DataArray is converted to a Dataset
+        first, under a temporary name when it is unnamed) and ``func`` is
+        called once per variable as ``func(grid, values)``. Each variable uses
+        its own grid: unlike :meth:`get_grid`, variables on different grids are
+        supported. ``values`` is a NumPy array with the points of the grid on
+        its LAST axis, flattened in the order of the variable's ``geo_dims``
+        (the same point order :meth:`regrid` gives the backends); leading
+        dimensions such as time or level are kept. A grid detected from a CF
+        reduced Gaussian sub-area, or whose longitude axis holds both edges of
+        the globe, is laid out through the variable's ``point_order`` and
+        ``repeated_lon_dim``, so the values number the points of the grid in
+        its own order (see :meth:`_regrid_variable`, which consumes the two
+        the same way for the backends). Auxiliary, non-geographical variables
+        are skipped. Unlike ``regrid``, no backend is involved and a projected
+        grid is kept as it is (it is not scattered, see :meth:`get_grid`).
+
+        When ``in_grid`` is given it takes precedence over the grid detected
+        from the data and is used as the grid of every selected variable, with
+        its number of points checked against the grid dimensions of each of
+        them.
+
+        When ``in_dims`` is given it takes precedence over the grid dimensions
+        detected from the data, as ``in_grid`` does for the grid: every variable
+        defined on all of them is selected, even one whose grid dimensions
+        cannot be detected, and its values are flattened in the order the names
+        are given in, which therefore must be the point order of its grid. A
+        variable missing any of them is left out, which is only an error when no
+        variable has them all (see :func:`_map_values_variables`).
+
+        Parameters
+        ----------
+        data : xr.Dataset or xr.DataArray
+            The data to take the grids and the values from.
+        func : callable
+            Called once per geographical variable as ``func(grid, values)``.
+            Its return value is the result for that variable.
+        in_grid : Any, optional
+            The input grid or grid spec. When given, it is used as the grid of
+            every selected variable instead of the grid detected from it.
+        in_dims : str, List[str] or None, optional
+            The names of the geographical dimensions of the data, in the order
+            the points of their grid are laid out in. When given, they are used
+            for every selected variable instead of the dimensions detected from
+            it.
+        **kwargs : dict
+            Unused, accepted for the uniform handler interface.
+
+        Returns
+        -------
+        Any
+            The single result of ``func`` for a DataArray, or, for a Dataset, a
+            dict keyed by variable name with the result of ``func`` for each
+            geographical variable (auxiliary variables do not appear).
+
+        Raises
+        ------
+        ValueError
+            If ``in_dims`` is not one or several distinct dimension names, if no
+            geographical variable can be determined from ``data`` (an
+            ``in_grid`` argument is suggested), if no variable of ``data`` is
+            defined on all the ``in_dims`` dimensions, if the grid of a variable
+            cannot be determined, or if the number of points a variable spans in
+            its grid dimensions does not match the grid it is defined on.
+        """
+        import numpy as np
+        import xarray as xr
+
+        in_dims = _check_in_dims(in_dims)
+
+        ds = data
+        input_is_dataset = isinstance(ds, xr.Dataset)
+        if isinstance(ds, xr.DataArray):
+            # a bare to_dataset() fails for an unnamed DataArray
+            if ds.name is None:
+                ds = ds.to_dataset(name=TMP_DATAARRAY_NAME)
+            else:
+                ds = ds.to_dataset()
+
+        # the loader takes in_grid as the grid of every variable it finds, and,
+        # unless in_dims names the grid dimensions, only returns the variables
+        # whose grid dimensions it can identify
+        variables = _map_values_variables(ds, in_grid, in_dims)
+
+        if not variables:
+            if in_dims is not None:
+                available = sorted({str(d) for name in ds.data_vars for d in ds[name].dims})
+                raise ValueError(
+                    "None of the variables of the xarray data is defined on all the dimensions of "
+                    f"'in_dims'={in_dims}. Dimensions available in its data variables: {available or 'none'}"
+                )
+            if in_grid is None:
+                raise ValueError(
+                    "Could not determine a grid from the xarray data: no geographical variable was found. "
+                    "Please provide an 'in_grid' argument."
+                )
+            raise ValueError(
+                "Could not map values over the xarray data: no geographical variable with grid "
+                "dimensions was found, even with the given 'in_grid' argument"
+            )
+
+        results = []
+        for v in variables:
+            if v.ek_grid is None:
+                raise ValueError(
+                    f"Could not determine grid for variable {v.name} from dataset. Please provide an "
+                    f"'in_grid' argument."
+                )
+            if not v.geo_dims:
+                raise ValueError(
+                    f"Could not determine the grid dimensions of variable {v.name} from dataset: its values "
+                    "cannot be laid out on a grid. Please provide an 'in_grid' argument."
+                )
+
+            var = v.variable
+            geo_dims = list(v.geo_dims)
+
+            # the values must number the points of the grid in the order the
+            # grid scans them, as _regrid_variable arranges it for the
+            # backends: a detected grid whose longitude axis holds both edges
+            # of the globe repeats its first meridian as its last column, which
+            # the grid counts as that meridian rather than as one of its own
+            # points (see the loader's repeated_lon_dim), and the points of a
+            # detected CF reduced Gaussian sub-area sit in the order of the
+            # file's index, which the grid may scan in another one (its
+            # point_order). Both only come with a detected grid: an explicitly
+            # given one takes the data as it stands (decision A8).
+            if v.repeated_lon_dim is not None:
+                var = var.isel({v.repeated_lon_dim: slice(0, -1)})
+            if v.point_order is not None:
+                if len(geo_dims) != 1:
+                    raise ValueError(
+                        f"Variable '{v.name}' is reordered onto its grid along its single grid "
+                        f"dimension, but is laid out along {len(geo_dims)} dimensions {geo_dims}."
+                    )
+                var = var.isel({geo_dims[0]: v.point_order})
+
+            leading_dims = [d for d in var.dims if d not in geo_dims]
+            n_points = int(np.prod([var.sizes[d] for d in geo_dims]))
+            if n_points != v.ek_grid.size():
+                raise ValueError(
+                    f"Variable {v.name} has {n_points} points in its grid dimensions {geo_dims}, which does "
+                    f"not match the {v.ek_grid.size()} points of the grid it is defined on"
+                )
+
+            # the geo dims are flattened in the order of geo_dims, as regrid does,
+            # with the leading dimensions (e.g. time) kept in front of them
+            values = var.transpose(*leading_dims, *geo_dims).values
+            values = values.reshape(*(var.sizes[d] for d in leading_dims), n_points)
+
+            results.append(func(v.ek_grid, values))
+
+        if input_is_dataset:
+            return {v.name: result for v, result in zip(variables, results)}
+
+        # for a DataArray input a single result is returned, as in regrid
+        return results[0]
 
     @staticmethod
     def drop_grid_mapping(ds, mappings=()):

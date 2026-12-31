@@ -25,7 +25,7 @@ from typing import Hashable, List
 
 import xarray as xr
 
-from earthkit.geo.grids._regrid.data.utils import create_grid_object, create_unstructured_grid_object
+from earthkit.geo.grids._data.utils import create_grid_object, create_unstructured_grid_object
 from earthkit.geo.utils import ensure_list
 
 from .guesser import CF_REFERENCES, cf_reference, parse_grid_mapping

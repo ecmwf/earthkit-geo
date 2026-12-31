@@ -15,7 +15,8 @@ regrid a raw GRIB message given as ``bytes`` or a ``BytesIO``.
 
 import logging
 
-from earthkit.geo.grids._regrid.data.handler import DataHandler
+from earthkit.geo.grids._data.handler import DataHandler
+from earthkit.geo.grids._data.utils import create_grid_object
 from earthkit.geo.utils import is_module_loaded
 
 LOG = logging.getLogger(__name__)
@@ -109,6 +110,98 @@ class GribMessageDataHandler(DataHandler):
             raise ValueError(
                 f"regrid() does not support GRIB message input for {backend=} when no earthkit.data is available!"
             )
+
+    def get_grid(self, data, in_grid=None, **kwargs):
+        """Return the grid a raw GRIB message is defined on.
+
+        When ``in_grid`` is given it is returned as a ``Grid`` directly,
+        without reading the message. Otherwise the grid is determined with
+        :func:`earthkit.geo.grids._from_data.grid_object`: it wraps the
+        message into an earthkit-data field and builds the grid from the
+        spec that field answers.
+
+        Parameters
+        ----------
+        data : bytes or io.BytesIO
+            The GRIB message to find the grid for.
+        in_grid : Any, optional
+            Input grid or grid spec. When given it takes precedence over the
+            grid of the message.
+        **kwargs : dict
+            Unused, accepted for the uniform handler interface.
+
+        Returns
+        -------
+        eckit.geo.Grid
+            The grid of the message, or ``in_grid`` when given.
+
+        Raises
+        ------
+        ImportError
+            If ``earthkit.data`` cannot be imported to read the message
+            (only when the grid is taken from the message).
+        ValueError
+            When the grid is taken from the message: if it answers no grid
+            spec, or if eckit cannot build a grid from its spec (e.g. a
+            ``reduced_ll`` message without its ``pl``, or grid increments
+            contradicting the message).
+        """
+        if in_grid is not None:
+            return create_grid_object(in_grid)
+
+        # Lazy import: this keeps the grids package free of a module-level
+        # cycle through _from_data's own lazy imports.
+        from earthkit.geo.grids._from_data import grid_object
+
+        return grid_object(data)
+
+    def map_values(self, data, func, in_grid=None, **kwargs):
+        """Call ``func`` with the grid and the values of a raw GRIB message.
+
+        The message is wrapped into an earthkit-data ``Field`` (as in the
+        :meth:`regrid` fallback) and mapped via
+        :meth:`~.fieldlist.FieldDataHandler.map_values`, so ``func`` is called
+        once and its result is returned as it is.
+
+        Parameters
+        ----------
+        data : bytes or io.BytesIO
+            The GRIB message to take the grid and the values from.
+        func : callable
+            Called once as ``func(grid, values)``, with the grid of the message
+            and its values as a 1-D NumPy array.
+        in_grid : Any, optional
+            Input grid or grid spec. When given it takes precedence over the grid
+            of the message.
+        **kwargs : dict
+            Unused, accepted for the uniform handler interface.
+
+        Returns
+        -------
+        Any
+            Whatever ``func(grid, values)`` returned, unchanged.
+
+        Raises
+        ------
+        ValueError
+            If ``earthkit.data`` is not available to decode the message.
+        """
+        if not is_module_loaded("earthkit.data"):
+            raise ValueError("map_values() cannot read a GRIB message when no earthkit.data is available!")
+
+        if not isinstance(data, bytes):
+            from io import BytesIO
+
+            if isinstance(data, BytesIO):
+                data = data.getvalue()
+
+        from earthkit.data.field.grib.create import create_grib_field_from_message
+
+        field = create_grib_field_from_message(data)
+
+        from .fieldlist import FieldDataHandler
+
+        return FieldDataHandler().map_values(field, func, in_grid=in_grid, **kwargs)
 
 
 handler = GribMessageDataHandler

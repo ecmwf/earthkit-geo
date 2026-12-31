@@ -28,7 +28,7 @@ from typing import Any, Iterator, List
 from earthkit.utils.decorators import experimental
 from eckit.geo import Grid
 
-from .._regrid.data.utils import create_grid_object
+from .._data.utils import create_grid_object
 
 # Latitudes and longitudes are compared to this many decimals (a degree is
 # 111 km, so 1e-6 is about a decimetre) when the areas of a grid are looked up

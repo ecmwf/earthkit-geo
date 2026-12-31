@@ -28,7 +28,7 @@ import pytest
 
 xarray = pytest.importorskip("xarray")
 
-from earthkit.geo.grids._regrid.data.utils import create_grid_object  # noqa: E402
+from earthkit.geo.grids._data.utils import create_grid_object  # noqa: E402
 from earthkit.geo.grids.xarray import promote_grid_mappings, variables  # noqa: E402
 from earthkit.geo.grids.xarray.output import (  # noqa: E402
     CF_HEALPIX_INDEX_NAME,
