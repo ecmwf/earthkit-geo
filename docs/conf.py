@@ -234,6 +234,11 @@ def _skip_autoapi_member(app, what, name, obj, skip, options):
     """Leave out the autoapi members listed in ``_AUTOAPI_SKIP_MEMBERS``."""
     if name in _AUTOAPI_SKIP_MEMBERS.get(what, ()):
         return True
+    if what in ("package", "module") and name == "earthkit.geo.grids._data":
+        # ``_data`` is a private regular package (it has an ``__init__.py``), so
+        # sphinx-autoapi leaves it out, with all its submodules, unless we keep it. Its
+        # index page is listed in api-reference.rst and the handlers are documented there.
+        return False
     # no opinion, let sphinx-autoapi decide
     return None
 
